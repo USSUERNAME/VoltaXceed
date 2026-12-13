@@ -22,13 +22,17 @@
 #endif
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 
 #if defined(_MSC_VER)
 #define VX_E2_FINLINE __forceinline
+#define VX_E2_LFINLINE
 #elif defined(__GNUC__) || defined(__clang__)
 #define VX_E2_FINLINE inline __attribute__((always_inline))
+#define VX_E2_LFINLINE __attribute__((always_inline))
 #else
 #define VX_E2_FINLINE inline
+#define VX_E2_LFINLINE
 #endif
 
 namespace vx::cpu::avx2 {
@@ -558,6 +562,53 @@ VX_E2_FINLINE void chunk_sb_scalar(__m256i g, __m256i s, int m0, const Rows<T>& 
 #endif
 }
 
+#if VX_K_ISA < 2
+template <int T>
+VX_E2_FINLINE void load_act(const Rows<T>& R, int off, __m256i* av) {
+    for (int tk = 0; tk < T; ++tk) av[tk] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(R.aq[tk] + off));
+}
+
+template <int T>
+VX_E2_FINLINE void chunk_sb_act(__m256i g, __m256i s, __m256i sc, const __m256i* av, __m256i* acc) {
+#if VX_K_ISA != 0
+    const __m256i sc32 = _mm256_srai_epi32(sc, 16);
+#endif
+    for (int tk = 0; tk < T; ++tk) {
+#if VX_K_ISA == 0
+        acc[tk] = _mm256_add_epi32(acc[tk], _mm256_madd_epi16(_mm256_maddubs_epi16(g, _mm256_sign_epi8(av[tk], s)), sc));
+#else
+        acc[tk] = _mm256_add_epi32(acc[tk], _mm256_mullo_epi32(dpbusd_32(g, _mm256_sign_epi8(av[tk], s)), sc32));
+#endif
+    }
+}
+
+template <int T>
+VX_E2_FINLINE void sb_finish4(const __m256i (*acc)[T], const uint8_t* const* b, float dmul,
+                              const Rows<T>& R, int sb, __m256 (*accf)[T]) {
+    const uint64_t h64 = static_cast<uint64_t>(rd16(b[0])) | (static_cast<uint64_t>(rd16(b[1])) << 16) |
+                         (static_cast<uint64_t>(rd16(b[2])) << 32) | (static_cast<uint64_t>(rd16(b[3])) << 48);
+    const __m128 dw4 = _mm_mul_ps(_mm_cvtph_ps(_mm_cvtsi64_si128(static_cast<long long>(h64))), _mm_set1_ps(dmul));
+    for (int tk = 0; tk < T; ++tk) {
+        const __m256 base = _mm256_castps128_ps256(_mm_mul_ps(dw4, _mm_set1_ps(R.ad[tk][sb])));
+        for (int i = 0; i < 4; ++i)
+            accf[i][tk] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc[i][tk]), _mm256_permutevar8x32_ps(base, _mm256_set1_epi32(i)), accf[i][tk]);
+    }
+}
+
+template <int T>
+VX_E2_FINLINE void row_store4(const __m256 (*accf)[T], float* y, int ldy, int r0) {
+    for (int tk = 0; tk < T; ++tk) {
+        __m128 s0 = _mm_add_ps(_mm256_castps256_ps128(accf[0][tk]), _mm256_extractf128_ps(accf[0][tk], 1));
+        __m128 s1 = _mm_add_ps(_mm256_castps256_ps128(accf[1][tk]), _mm256_extractf128_ps(accf[1][tk], 1));
+        __m128 s2 = _mm_add_ps(_mm256_castps256_ps128(accf[2][tk]), _mm256_extractf128_ps(accf[2][tk], 1));
+        __m128 s3 = _mm_add_ps(_mm256_castps256_ps128(accf[3][tk]), _mm256_extractf128_ps(accf[3][tk], 1));
+        _MM_TRANSPOSE4_PS(s0, s1, s2, s3);
+        _mm_storeu_ps(y + static_cast<size_t>(tk) * static_cast<size_t>(ldy) + static_cast<size_t>(r0),
+                      _mm_add_ps(_mm_add_ps(s0, s2), _mm_add_ps(s1, s3)));
+    }
+}
+#endif  // VX_K_ISA < 2
+
 #if VX_K_ISA >= 2
 // Full 64-byte (2 x 32 elements simultaneously) ZMM AVX512-VNNI dot product + AVX512-VBMI LUT helpers.
 VX_E2_FINLINE __m512i dpbusd_64_avx512vnni(__m512i u64, __m512i s64) {
@@ -639,6 +690,80 @@ VX_E2_FINLINE void row_store(const __m256* accf, float* y, int ldy, int r) {
     for (int tk = 0; tk < T; ++tk) y[static_cast<size_t>(tk) * static_cast<size_t>(ldy) + static_cast<size_t>(r)] = hsum8(accf[tk]);
 }
 
+#if VX_K_ISA < 2
+template <int T, int R_, int SB_BYTES, typename Body>
+VX_E2_FINLINE void run_sb_tile(const uint8_t* W, size_t rb, int nrows, int r0, int nsb,
+                               const Rows<T>& R, float dmul, float* y, int ldy, Body&& body) {
+    const uint8_t* row[R_];
+    __m256 accf[R_][T];
+    for (int i = 0; i < R_; ++i) {
+        row[i] = W + static_cast<size_t>(r0 + i) * rb;
+        for (int tk = 0; tk < T; ++tk) accf[i][tk] = _mm256_setzero_ps();
+    }
+    for (int sb = 0; sb < nsb; ++sb) {
+        const uint8_t* b[R_];
+        __m256i acc[R_][T];
+        for (int i = 0; i < R_; ++i) {
+            b[i] = row[i] + static_cast<size_t>(sb) * SB_BYTES;
+            if constexpr (R_ > 1) if (r0 + R_ + i < nrows) {
+                _mm_prefetch(reinterpret_cast<const char*>(b[i] + static_cast<size_t>(R_) * rb), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(b[i] + static_cast<size_t>(R_) * rb + 64), _MM_HINT_T0);
+            }
+            for (int tk = 0; tk < T; ++tk) acc[i][tk] = _mm256_setzero_si256();
+        }
+        auto run_ibs = [&](auto&& eval_ib) VX_E2_LFINLINE {
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 8
+#endif
+            for (int ib = 0; ib < 8; ++ib) {
+                __m256i av[T];
+                load_act<T>(R, sb * 256 + ib * 32, av);
+                for (int i = 0; i < R_; ++i) eval_ib(ib, i, av, acc[i]);
+            }
+        };
+        body(b, std::integral_constant<int, R_>{}, run_ibs);
+        if constexpr (R_ == 4) sb_finish4<T>(acc, b, dmul, R, sb, accf);
+        else for (int i = 0; i < R_; ++i) sb_finish<T>(acc[i], h2f(b[i]) * dmul, R, sb, accf[i]);
+    }
+    if constexpr (R_ == 4) row_store4<T>(accf, y, ldy, r0);
+    else for (int i = 0; i < R_; ++i) row_store<T>(accf[i], y, ldy, r0 + i);
+}
+
+template <int T, int SB_BYTES, typename Body>
+VX_E2_FINLINE void run_sb_tiles(const uint8_t* W, size_t rb, int nrows, int nsb,
+                                const Rows<T>& R, float dmul, float* y, int ldy, Body&& body) {
+    constexpr int RT = (T == 1) ? 4 : 2;
+    int r = 0;
+    for (; r + RT <= nrows; r += RT) run_sb_tile<T, RT, SB_BYTES>(W, rb, nrows, r, nsb, R, dmul, y, ldy, body);
+    for (; r < nrows; ++r) run_sb_tile<T, 1, SB_BYTES>(W, rb, nrows, r, nsb, R, dmul, y, ldy, body);
+}
+
+template <int T, int R_, int BB, typename Body>
+VX_E2_FINLINE void run_f32_tile(const uint8_t* W, size_t rb, int nrows, int r0, int nb, int pf,
+                                float* y, int ldy, Body&& body) {
+    const uint8_t* row[R_];
+    __m256 acc[R_][T];
+    for (int i = 0; i < R_; ++i) {
+        row[i] = W + static_cast<size_t>(r0 + i) * rb;
+        if (pf > 0 ? (pf < nrows - (r0 + i)) : (R_ > 1 && rb >= 256 && r0 + 2 * R_ <= nrows))
+            pf_row(row[i] + static_cast<size_t>(pf > 0 ? pf : R_) * rb, static_cast<size_t>(nb) * BB);
+        for (int tk = 0; tk < T; ++tk) acc[i][tk] = _mm256_setzero_ps();
+    }
+    for (int bi = 0; bi < nb; ++bi) body(row, bi, acc, std::integral_constant<int, R_>{});
+    if constexpr (R_ == 4) row_store4<T>(acc, y, ldy, r0);
+    else for (int i = 0; i < R_; ++i) row_store<T>(acc[i], y, ldy, r0 + i);
+}
+
+template <int T, int BB, typename Body>
+VX_E2_FINLINE void run_f32_tiles(const uint8_t* W, size_t rb, int nrows, int nb, int pf,
+                                 float* y, int ldy, Body&& body) {
+    constexpr int RT = (T == 1) ? 4 : 2;
+    int r = 0;
+    for (; r + RT <= nrows; r += RT) run_f32_tile<T, RT, BB>(W, rb, nrows, r, nb, pf, y, ldy, body);
+    for (; r < nrows; ++r) run_f32_tile<T, 1, BB>(W, rb, nrows, r, nb, pf, y, ldy, body);
+}
+#endif
+
 // 8 u32 grid words -> lanes 0..7
 VX_E2_FINLINE __m256i merge8_u32(const uint32_t* G, uint32_t i0, uint32_t i1, uint32_t i2, uint32_t i3, uint32_t i4,
                                  uint32_t i5, uint32_t i6, uint32_t i7) {
@@ -676,6 +801,7 @@ inline void rows_iq3xxs(const uint8_t* W, size_t rb, int nrows, int ncols, const
                                     static_cast<int>(G[q[1]]), static_cast<int>(G[q[0]]));
         }
     };
+#if VX_K_ISA >= 2
     for (int r = 0; r < nrows; ++r) {
         const uint8_t* row = W + static_cast<size_t>(r) * rb;
         __m256 accf[T];
@@ -698,7 +824,6 @@ inline void rows_iq3xxs(const uint8_t* W, size_t rb, int nrows, int ncols, const
             alignas(32) uint32_t sw[8], scw[8];
             _mm256_store_si256(reinterpret_cast<__m256i*>(sw), s);
             _mm256_store_si256(reinterpret_cast<__m256i*>(scw), sc);
-#if VX_K_ISA >= 2
             __m512i acc512[T];
             for (int tk = 0; tk < T; ++tk) acc512[tk] = _mm512_setzero_si512();
 #if defined(__GNUC__) && !defined(__clang__)
@@ -711,21 +836,34 @@ inline void rows_iq3xxs(const uint8_t* W, size_t rb, int nrows, int ncols, const
                                           R, sb * 256 + ib * 32, acc512);
             }
             sb_finish_64<T>(acc512, h2f(b) * 0.25f, R, sb, accf);
-#else
-            __m256i acc[T];
-            for (int tk = 0; tk < T; ++tk) acc[tk] = _mm256_setzero_si256();
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC unroll 8
-#endif
-            for (int ib = 0; ib < 8; ++ib) {
-                chunk_sb_scalar<T>(dec32(qs, ib), sgn_vec(sw[ib]), static_cast<int>(scw[ib] & 0xffff),
-                                   R, sb * 256 + ib * 32, acc);
-            }
-            sb_finish<T>(acc, h2f(b) * 0.25f, R, sb, accf);
-#endif
         }
         row_store<T>(accf, y, ldy, r);
     }
+#else
+    run_sb_tiles<T, 98>(W, rb, nrows, nsb, R, 0.25f, y, ldy, [&](const auto* b, [[maybe_unused]] auto r_tag, auto&& run_ibs) VX_E2_LFINLINE {
+        constexpr int R_ = decltype(r_tag)::value;
+        alignas(32) uint32_t sw[R_][8], scw[R_][8];
+        for (int i = 0; i < R_; ++i) {
+            const __m256i aux = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b[i] + 66));
+            __m256i s = _mm256_or_si256(
+                _mm256_or_si256(_mm256_and_si256(aux, _mm256_set1_epi32(0x7f)),
+                                _mm256_and_si256(_mm256_slli_epi32(aux, 1), _mm256_set1_epi32(0x7f00))),
+                _mm256_or_si256(_mm256_and_si256(_mm256_slli_epi32(aux, 2), _mm256_set1_epi32(0x7f0000)),
+                                _mm256_and_si256(_mm256_slli_epi32(aux, 3), _mm256_set1_epi32(0x7f000000))));
+            __m256i p = _mm256_xor_si256(s, _mm256_srli_epi32(s, 4));
+            p = _mm256_xor_si256(p, _mm256_srli_epi32(p, 2));
+            p = _mm256_xor_si256(p, _mm256_srli_epi32(p, 1));
+            s = _mm256_or_si256(s, _mm256_slli_epi32(_mm256_and_si256(p, _mm256_set1_epi32(0x01010101)), 7));
+            __m256i sc = _mm256_or_si256(_mm256_slli_epi32(_mm256_srli_epi32(aux, 28), 1), _mm256_set1_epi32(1));
+            sc = _mm256_or_si256(sc, _mm256_slli_epi32(sc, 16));
+            _mm256_store_si256(reinterpret_cast<__m256i*>(sw[i]), s);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(scw[i]), sc);
+        }
+        run_ibs([&](int ib, int i, const __m256i* av, __m256i* acc_i) VX_E2_LFINLINE {
+            chunk_sb_act<T>(dec32(b[i] + 2, ib), sgn_vec(sw[i][ib]), _mm256_set1_epi16(static_cast<int16_t>(scw[i][ib])), av, acc_i);
+        });
+    });
+#endif
 }
 
 // ---------------------------------------------------------------- IQ3_S
@@ -968,6 +1106,7 @@ inline void rows_iq3s_v2(const uint8_t* W, size_t rb, int nrows, int ncols, cons
                                           static_cast<int>(G[i6]), static_cast<int>(G[i7]));
         }
     };
+#if VX_K_ISA >= 2
     for (int r = 0; r < nrows; ++r) {
         const uint8_t* row = W + static_cast<size_t>(r) * rb;
         __m256 accf[T];
@@ -994,7 +1133,6 @@ inline void rows_iq3s_v2(const uint8_t* W, size_t rb, int nrows, int ncols, cons
             sc = _mm256_or_si256(sc, _mm256_slli_epi32(sc, 16));
             alignas(32) uint32_t scw[8];
             _mm256_store_si256(reinterpret_cast<__m256i*>(scw), sc);
-#if VX_K_ISA >= 2
             __m512i acc512[T];
             for (int tk = 0; tk < T; ++tk) acc512[tk] = _mm512_setzero_si512();
 #if defined(__GNUC__) && !defined(__clang__)
@@ -1007,21 +1145,38 @@ inline void rows_iq3s_v2(const uint8_t* W, size_t rb, int nrows, int ncols, cons
                                           R, sb * 256 + ib * 32, acc512);
             }
             sb_finish_64<T>(acc512, h2f(b), R, sb, accf);
-#else
-            __m256i acc[T];
-            for (int tk = 0; tk < T; ++tk) acc[tk] = _mm256_setzero_si256();
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC unroll 8
-#endif
-            for (int ib = 0; ib < 8; ++ib) {
-                chunk_sb_scalar<T>(dec32(ix, ib), sgn_vec(rd32(sg + 4 * ib)),
-                                   static_cast<int>(scw[ib] & 0xffff), R, sb * 256 + ib * 32, acc);
-            }
-            sb_finish<T>(acc, h2f(b), R, sb, accf);
-#endif
         }
         row_store<T>(accf, y, ldy, r);
     }
+#else
+    run_sb_tiles<T, 110>(W, rb, nrows, nsb, R, 1.0f, y, ldy, [&](const auto* b, [[maybe_unused]] auto r_tag, auto&& run_ibs) VX_E2_LFINLINE {
+        constexpr int R_ = decltype(r_tag)::value;
+        alignas(32) uint16_t ix[R_][64];
+        alignas(32) uint32_t scw[R_][8];
+        for (int i = 0; i < R_; ++i) {
+            const uint8_t* qs = b[i] + 2;
+            const __m256i bq = _mm256_set1_epi64x(static_cast<long long>(rd64(b[i] + 66)));
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 4
+#endif
+            for (int j = 0; j < 4; ++j) {
+                const __m256i lo = _mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(qs + 16 * j)));
+                const __m256i h = _mm256_shuffle_epi8(bq, _mm256_add_epi8(c0, _mm256_set1_epi8(static_cast<char>(2 * j))));
+                const __m256i hb = _mm256_mullo_epi16(_mm256_and_si256(h, bitk), mulk);
+                _mm256_store_si256(reinterpret_cast<__m256i*>(ix[i] + 16 * j), _mm256_or_si256(lo, hb));
+            }
+            __m256i sc = _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(static_cast<int>(rd32(b[i] + 106))),
+                                                            _mm256_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28)),
+                                          _mm256_set1_epi32(15));
+            sc = _mm256_or_si256(_mm256_slli_epi32(sc, 1), _mm256_set1_epi32(1));
+            sc = _mm256_or_si256(sc, _mm256_slli_epi32(sc, 16));
+            _mm256_store_si256(reinterpret_cast<__m256i*>(scw[i]), sc);
+        }
+        run_ibs([&](int ib, int i, const __m256i* av, __m256i* acc_i) VX_E2_LFINLINE {
+            chunk_sb_act<T>(dec32(ix[i], ib), sgn_vec(rd32(b[i] + 74 + 4 * ib)), _mm256_set1_epi16(static_cast<int16_t>(scw[i][ib])), av, acc_i);
+        });
+    });
+#endif
 }
 
 template <int T, bool BLEND = true>
@@ -1041,6 +1196,7 @@ inline void rows_iq2s_v2(const uint8_t* W, size_t rb, int nrows, int ncols, cons
         else return _mm256_setr_epi64x(static_cast<long long>(G[i0]), static_cast<long long>(G[i1]),
                                        static_cast<long long>(G[i2]), static_cast<long long>(G[i3]));
     };
+#if VX_K_ISA >= 2
     for (int r = 0; r < nrows; ++r) {
         const uint8_t* row = W + static_cast<size_t>(r) * rb;
         __m256 accf[T];
@@ -1058,7 +1214,6 @@ inline void rows_iq2s_v2(const uint8_t* W, size_t rb, int nrows, int ncols, cons
             const __m256i hB = _mm256_mullo_epi16(_mm256_and_si256(_mm256_shuffle_epi8(bq, cB), mk), ml);
             _mm256_store_si256(reinterpret_cast<__m256i*>(ix), _mm256_or_si256(loA, hA));
             _mm256_store_si256(reinterpret_cast<__m256i*>(ix + 4), _mm256_or_si256(loB, hB));
-#if VX_K_ISA >= 2
             __m512i acc512[T];
             for (int tk = 0; tk < T; ++tk) acc512[tk] = _mm512_setzero_si512();
 #if defined(__GNUC__) && !defined(__clang__)
@@ -1072,21 +1227,29 @@ inline void rows_iq2s_v2(const uint8_t* W, size_t rb, int nrows, int ncols, cons
                                    _mm512_srai_epi32(pack256i(sc0, sc1), 16), R, sb * 256 + ib * 32, acc512);
             }
             sb_finish_64<T>(acc512, h2f(b) * 0.125f, R, sb, accf);
-#else
-            __m256i acc[T];
-            for (int tk = 0; tk < T; ++tk) acc[tk] = _mm256_setzero_si256();
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC unroll 8
-#endif
-            for (int ib = 0; ib < 8; ++ib) {
-                const __m256i sc = _mm256_load_si256(reinterpret_cast<const __m256i*>(kSc2.t[scl[ib]].v));
-                chunk_sb<T>(dec32(ix[ib]), sgn_vec(rd32(sg + 4 * ib)), sc, R, sb * 256 + ib * 32, acc);
-            }
-            sb_finish<T>(acc, h2f(b) * 0.125f, R, sb, accf);
-#endif
         }
         row_store<T>(accf, y, ldy, r);
     }
+#else
+    run_sb_tiles<T, 82>(W, rb, nrows, nsb, R, 0.125f, y, ldy, [&](const auto* b, [[maybe_unused]] auto r_tag, auto&& run_ibs) VX_E2_LFINLINE {
+        constexpr int R_ = decltype(r_tag)::value;
+        alignas(32) uint64_t ix[R_][8];
+        for (int i = 0; i < R_; ++i) {
+            const uint8_t* qs = b[i] + 2;
+            const __m256i bq = _mm256_set1_epi64x(static_cast<long long>(rd64(b[i] + 66)));
+            const __m256i loA = _mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(qs)));
+            const __m256i loB = _mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(qs + 16)));
+            const __m256i hA = _mm256_mullo_epi16(_mm256_and_si256(_mm256_shuffle_epi8(bq, cA), mk), ml);
+            const __m256i hB = _mm256_mullo_epi16(_mm256_and_si256(_mm256_shuffle_epi8(bq, cB), mk), ml);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(ix[i]), _mm256_or_si256(loA, hA));
+            _mm256_store_si256(reinterpret_cast<__m256i*>(ix[i] + 4), _mm256_or_si256(loB, hB));
+        }
+        run_ibs([&](int ib, int i, const __m256i* av, __m256i* acc_i) VX_E2_LFINLINE {
+            const __m256i sc = _mm256_load_si256(reinterpret_cast<const __m256i*>(kSc2.t[b[i][74 + ib]].v));
+            chunk_sb_act<T>(dec32(ix[i][ib]), sgn_vec(rd32(b[i] + 34 + 4 * ib)), sc, av, acc_i);
+        });
+    });
+#endif
 }
 
 // ---------------------------------------------------------------- IQ4_XS: d | scales_h u16 | scales_l[4] | qs[128]
@@ -1126,30 +1289,17 @@ inline void rows_iq4xs(const uint8_t* W, size_t rb, int nrows, int ncols, const 
     const __m256i KV = bcast128(reinterpret_cast<const uint8_t*>(tbl::kvalues_iq4nl));
     const __m256i sh04 = _mm256_setr_epi32(0, 0, 0, 0, 4, 4, 4, 4);
     const __m256i m4 = _mm256_set1_epi8(0x0f);
-    for (int r = 0; r < nrows; ++r) {
-        const uint8_t* row = W + static_cast<size_t>(r) * rb;
-        __m256 accf[T];
-        for (int tk = 0; tk < T; ++tk) accf[tk] = _mm256_setzero_ps();
-        for (int sb = 0; sb < nsb; ++sb) {
-            const uint8_t* b = row + static_cast<size_t>(sb) * 136;
-            const uint32_t shi = rd16(b + 2);
-            const uint8_t* sl = b + 4;
-            const uint8_t* qs = b + 8;
-            __m256i acc[T];
-            for (int tk = 0; tk < T; ++tk) acc[tk] = _mm256_setzero_si256();
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC unroll 8
-#endif
-            for (int ib = 0; ib < 8; ++ib) {
-                const int ls = static_cast<int>(((sl[ib / 2] >> (4 * (ib % 2))) & 0xf) | (((shi >> (2 * ib)) & 3u) << 4));
-                const __m256i nib = _mm256_and_si256(_mm256_srlv_epi32(bcast128(qs + 16 * ib), sh04), m4);
-                const __m256i w = _mm256_shuffle_epi8(KV, nib);
-                chunk_sb_scalar<T>(_mm256_abs_epi8(w), w, ls - 32, R, sb * 256 + ib * 32, acc);
-            }
-            sb_finish<T>(acc, h2f(b), R, sb, accf);
-        }
-        row_store<T>(accf, y, ldy, r);
-    }
+    run_sb_tiles<T, 136>(W, rb, nrows, nsb, R, 1.0f, y, ldy, [&](const auto* b, [[maybe_unused]] auto r_tag, auto&& run_ibs) VX_E2_LFINLINE {
+        constexpr int R_ = decltype(r_tag)::value;
+        uint32_t shi[R_];
+        for (int i = 0; i < R_; ++i) shi[i] = rd16(b[i] + 2);
+        run_ibs([&](int ib, int i, const __m256i* av, __m256i* acc_i) VX_E2_LFINLINE {
+            const int ls = static_cast<int>(((b[i][4 + ib / 2] >> (4 * (ib % 2))) & 0xf) | (((shi[i] >> (2 * ib)) & 3u) << 4));
+            const __m256i nib = _mm256_and_si256(_mm256_srlv_epi32(bcast128(b[i] + 8 + 16 * ib), sh04), m4);
+            const __m256i w = _mm256_shuffle_epi8(KV, nib);
+            chunk_sb_act<T>(_mm256_abs_epi8(w), w, _mm256_set1_epi16(static_cast<int16_t>(ls - 32)), av, acc_i);
+        });
+    });
 #endif
 }
 
@@ -1160,6 +1310,7 @@ inline void rows_b32(const uint8_t* W, size_t rb, int nrows, int ncols, const Ac
     const int nb = ncols / 32;
     constexpr int BB = NL ? 18 : 34;
     [[maybe_unused]] const __m256i KV = bcast128(reinterpret_cast<const uint8_t*>(tbl::kvalues_iq4nl));
+#if VX_K_ISA >= 2
     [[maybe_unused]] const __m256i sh04 = _mm256_setr_epi32(0, 0, 0, 0, 4, 4, 4, 4);
     [[maybe_unused]] const __m256i m4 = _mm256_set1_epi8(0x0f);
     auto block = [&](const uint8_t* b, int bi, __m256* acc) {
@@ -1174,7 +1325,6 @@ inline void rows_b32(const uint8_t* W, size_t rb, int nrows, int ncols, const Ac
             acc[tk] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i32), _mm256_mul_ps(dw, _mm256_set1_ps(R.ad[tk][bi])), acc[tk]);
         }
     };
-#if VX_K_ISA >= 2
     [[maybe_unused]] const __m512i KV512 = _mm512_broadcast_i32x4(_mm_loadu_si128(reinterpret_cast<const __m128i*>(tbl::kvalues_iq4nl)));
     for (int r = 0; r < nrows; ++r) {
         const uint8_t* row = W + static_cast<size_t>(r) * rb;
@@ -1215,20 +1365,39 @@ inline void rows_b32(const uint8_t* W, size_t rb, int nrows, int ncols, const Ac
         row_store<T>(acc0, y, ldy, r);
     }
 #else
-    for (int r = 0; r < nrows; ++r) {
-        const uint8_t* row = W + static_cast<size_t>(r) * rb;
-        if (pf > 0 && pf < nrows - r) pf_row(row + static_cast<size_t>(pf) * rb, static_cast<size_t>(nb) * BB);
-        __m256 acc0[T], acc1[T];
-        for (int tk = 0; tk < T; ++tk) acc0[tk] = acc1[tk] = _mm256_setzero_ps();
-        int bi = 0;
-        for (; bi + 1 < nb; bi += 2) {
-            block(row + static_cast<size_t>(bi) * BB, bi, acc0);
-            block(row + static_cast<size_t>(bi + 1) * BB, bi + 1, acc1);
+    [[maybe_unused]] const __m128i m4_128 = _mm_set1_epi8(0x0f);
+    auto dec_w = [&](const uint8_t* p) VX_E2_LFINLINE -> __m256i {
+        if constexpr (!NL) return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
+        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+        return _mm256_shuffle_epi8(KV, _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(v, 4), m4_128), _mm_and_si128(v, m4_128)));
+    };
+    run_f32_tiles<T, BB>(W, rb, nrows, nb, pf, y, ldy, [&](const auto* row, int bi, auto* acc, [[maybe_unused]] auto r_tag) VX_E2_LFINLINE {
+        constexpr int R_ = decltype(r_tag)::value;
+        __m256i xv[T];
+        load_act<T>(R, bi * 32, xv);
+        const size_t off = static_cast<size_t>(bi) * BB;
+        if constexpr (R_ == 4 && T == 1) {
+            const uint64_t h64 = static_cast<uint64_t>(rd16(row[0] + off)) | (static_cast<uint64_t>(rd16(row[1] + off)) << 16) |
+                                 (static_cast<uint64_t>(rd16(row[2] + off)) << 32) | (static_cast<uint64_t>(rd16(row[3] + off)) << 48);
+            const __m256 sc_base = _mm256_castps128_ps256(_mm_mul_ps(_mm_cvtph_ps(_mm_cvtsi64_si128(static_cast<long long>(h64))), _mm_set1_ps(R.ad[0][bi])));
+            for (int i = 0; i < 4; ++i) {
+                const __m256i w = dec_w(row[i] + off + 2);
+                acc[i][0] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dpbusd_32(_mm256_abs_epi8(w), _mm256_sign_epi8(xv[0], w))),
+                                            _mm256_permutevar8x32_ps(sc_base, _mm256_set1_epi32(i)), acc[i][0]);
+            }
+        } else {
+            for (int i = 0; i < R_; ++i) {
+                const uint8_t* b = row[i] + off;
+                const __m256i w = dec_w(b + 2);
+                const __m256i g = _mm256_abs_epi8(w);
+                const __m256 dw = _mm256_set1_ps(h2f(b));
+                for (int tk = 0; tk < T; ++tk) {
+                    const __m256i i32 = dpbusd_32(g, _mm256_sign_epi8(xv[tk], w));
+                    acc[i][tk] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i32), _mm256_mul_ps(dw, _mm256_set1_ps(R.ad[tk][bi])), acc[i][tk]);
+                }
+            }
         }
-        if (bi < nb) block(row + static_cast<size_t>(bi) * BB, bi, acc0);
-        for (int tk = 0; tk < T; ++tk) acc0[tk] = _mm256_add_ps(acc0[tk], acc1[tk]);
-        row_store<T>(acc0, y, ldy, r);
-    }
+    });
 #endif
 }
 
@@ -1332,12 +1501,12 @@ inline void rows_q2_0(const uint8_t* W, size_t rb, int nrows, int ncols, const A
 #if VX_K_ISA == 0
     const __m256i ones16 = _mm256_set1_epi16(1);
 #endif
+#if VX_K_ISA >= 2
     auto block = [&](const uint8_t* b, int bi, __m256* acc) {
         const __m256i bc = bcast128(b + 2);
         const __m256i A = _mm256_and_si256(_mm256_srlv_epi32(bc, shA), m2);
         const __m256i B = _mm256_and_si256(_mm256_srlv_epi32(bc, shB), m2);
         const __m256 dw = _mm256_set1_ps(h2f(b));
-#if VX_K_ISA >= 2
         const __m512i AB64 = pack256i(A, B);
         for (int tk = 0; tk < T; ++tk) {
             const __m512i a01_64 = _mm512_loadu_si512(R.aq[tk] + bi * 64);
@@ -1346,28 +1515,6 @@ inline void rows_q2_0(const uint8_t* W, size_t rb, int nrows, int ncols, const A
             const __m256i i32 = _mm256_sub_epi32(sum32, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(R.abs_[tk] + bi * 8)));
             acc[tk] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i32), _mm256_mul_ps(dw, _mm256_set1_ps(R.ad[tk][bi])), acc[tk]);
         }
-#elif VX_K_ISA == 1
-        for (int tk = 0; tk < T; ++tk) {
-            const __m256i a0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(R.aq[tk] + bi * 64));
-            const __m256i a1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(R.aq[tk] + bi * 64 + 32));
-#if defined(_MSC_VER) && !defined(__clang__)
-            const __m256i sum32 = _mm256_dpbusd_avx_epi32(_mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), A, a0), B, a1);
-#else
-            const __m256i sum32 = _mm256_dpbusd_epi32(_mm256_dpbusd_epi32(_mm256_setzero_si256(), A, a0), B, a1);
-#endif
-            const __m256i i32 = _mm256_sub_epi32(sum32, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(R.abs_[tk] + bi * 8)));
-            acc[tk] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i32), _mm256_mul_ps(dw, _mm256_set1_ps(R.ad[tk][bi])), acc[tk]);
-        }
-#else
-        for (int tk = 0; tk < T; ++tk) {
-            const __m256i a0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(R.aq[tk] + bi * 64));
-            const __m256i a1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(R.aq[tk] + bi * 64 + 32));
-            const __m256i p = _mm256_add_epi16(_mm256_maddubs_epi16(A, a0), _mm256_maddubs_epi16(B, a1));
-            const __m256i i32 = _mm256_sub_epi32(_mm256_madd_epi16(p, ones16),
-                                                 _mm256_loadu_si256(reinterpret_cast<const __m256i*>(R.abs_[tk] + bi * 8)));
-            acc[tk] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i32), _mm256_mul_ps(dw, _mm256_set1_ps(R.ad[tk][bi])), acc[tk]);
-        }
-#endif
     };
     for (int r = 0; r < nrows; ++r) {
         const uint8_t* row = W + static_cast<size_t>(r) * rb;
@@ -1383,6 +1530,35 @@ inline void rows_q2_0(const uint8_t* W, size_t rb, int nrows, int ncols, const A
         for (int tk = 0; tk < T; ++tk) acc0[tk] = _mm256_add_ps(acc0[tk], acc1[tk]);
         row_store<T>(acc0, y, ldy, r);
     }
+#else
+    run_f32_tiles<T, 18>(W, rb, nrows, nb, pf, y, ldy, [&](const auto* row, int bi, auto* acc, [[maybe_unused]] auto r_tag) VX_E2_LFINLINE {
+        constexpr int R_ = decltype(r_tag)::value;
+        __m256i a0[T], a1[T];
+        load_act<T>(R, bi * 64, a0);
+        load_act<T>(R, bi * 64 + 32, a1);
+        for (int i = 0; i < R_; ++i) {
+            const uint8_t* b = row[i] + static_cast<size_t>(bi) * 18;
+            const __m256i bc = bcast128(b + 2);
+            const __m256i A = _mm256_and_si256(_mm256_srlv_epi32(bc, shA), m2);
+            const __m256i B = _mm256_and_si256(_mm256_srlv_epi32(bc, shB), m2);
+            const __m256 dw = _mm256_set1_ps(h2f(b));
+            for (int tk = 0; tk < T; ++tk) {
+#if VX_K_ISA == 1
+#if defined(_MSC_VER) && !defined(__clang__)
+                const __m256i sum32 = _mm256_dpbusd_avx_epi32(_mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), A, a0[tk]), B, a1[tk]);
+#else
+                const __m256i sum32 = _mm256_dpbusd_epi32(_mm256_dpbusd_epi32(_mm256_setzero_si256(), A, a0[tk]), B, a1[tk]);
+#endif
+#else
+                const __m256i p = _mm256_add_epi16(_mm256_maddubs_epi16(A, a0[tk]), _mm256_maddubs_epi16(B, a1[tk]));
+                const __m256i sum32 = _mm256_madd_epi16(p, ones16);
+#endif
+                const __m256i i32 = _mm256_sub_epi32(sum32, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(R.abs_[tk] + bi * 8)));
+                acc[i][tk] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i32), _mm256_mul_ps(dw, _mm256_set1_ps(R.ad[tk][bi])), acc[i][tk]);
+            }
+        }
+    });
+#endif
 }
 
 // ---------------------------------------------------------------- per-ISA rows_dot_t

@@ -27,6 +27,9 @@ extern "C" char** environ;
 #include "quant/nl3.h"
 #include "quant/nl4.h"
 #include "quant/nvfp4.h"
+#if defined(__x86_64__) || defined(_M_X64)
+#include "offload/e2cpu/vx_kernels_avx2.hpp"
+#endif
 
 namespace {
 
@@ -1269,6 +1272,60 @@ void test_independent_golden_vectors(CheckState& ck) {
   }
 }
 
+#if defined(__x86_64__) || defined(_M_X64)
+void test_e2_avx2_unaligned_tails(CheckState& ck, bool hw_avx2, std::mt19937& rng) {
+  if (!hw_avx2) return;
+  using Q = vx::cpu::QType;
+  const struct { Q qt; uint32_t ft; } fmts[] = {
+      {Q::IQ3_XXS, T_IQ3_XXS}, {Q::IQ3_S, T_IQ3_S}, {Q::IQ2_S, T_IQ2_S}, {Q::IQ4_XS, T_IQ4_XS},
+      {Q::IQ4_NL, T_IQ4_NL},   {Q::Q8_0, T_Q8_0},   {Q::Q2_0, T_Q2_0}};
+  constexpr int kMaxT = 4, kCols = 512;
+  std::normal_distribution<float> nd(0.f, 1.f);
+  std::vector<float> x(kMaxT * kCols), aq_dec(kMaxT * kCols), w_f(kCols);
+  for (float& v : x) v = nd(rng);
+  vx::cpu::ActBuf abuf(kMaxT, kCols);
+  for (auto [qt, ft] : fmts) {
+    double worst_rel = 0.0;
+    bool ok = true;
+    for (int T : {1, 2, 4}) {
+      vx::cpu::quantize_act(x.data(), kCols, T, kCols, vx::cpu::act_kind(qt), abuf.a);
+      for (int t = 0; t < T; ++t) vx::cpu::dequant_act_row(abuf.a, t, aq_dec.data() + static_cast<size_t>(t) * kCols);
+      for (int nrows : {1, 2, 3, 5, 7, 11, 13}) {
+        std::vector<uint8_t> w;
+        build_synthetic_matrix(ft, nrows, kCols, rng, w);
+        const size_t rb = static_cast<size_t>(*ggml_tensor_bytes(ft, kCols));
+        w.resize(static_cast<size_t>(nrows) * rb);
+        const int ldy = nrows + 3;
+        std::vector<float> y(static_cast<size_t>(T) * ldy), ref(static_cast<size_t>(T) * nrows, 0.0f);
+        double max_abs = 1e-3;
+        for (int r = 0; r < nrows; ++r) {
+          quant::dequant_row(ft, w.data() + static_cast<size_t>(r) * rb, w_f.data(), kCols);
+          for (int t = 0; t < T; ++t) {
+            double acc = 0.0;
+            for (int k = 0; k < kCols; ++k) acc += static_cast<double>(w_f[k]) * static_cast<double>(aq_dec[static_cast<size_t>(t) * kCols + k]);
+            max_abs = std::max(max_abs, std::fabs(static_cast<double>(ref[static_cast<size_t>(t) * nrows + r] = static_cast<float>(acc))));
+          }
+        }
+        for (int pf : {0, 2}) {
+          if (pf && qt != Q::IQ4_NL && qt != Q::Q8_0 && qt != Q::Q2_0) break;
+          std::fill(y.begin(), y.end(), -777.0f);
+          vx::cpu::avx2::rows_dot(qt, vx::cpu::avx2::kDefaultVar, w.data(), rb, nrows, kCols, abuf.a, y.data(), ldy, pf);
+          for (int t = 0; t < T; ++t) {
+            for (int r = 0; r < nrows; ++r) {
+              const float got = y[static_cast<size_t>(t) * ldy + r], rv = ref[static_cast<size_t>(t) * nrows + r];
+              ok = ok && std::isfinite(got);
+              worst_rel = std::max(worst_rel, std::fabs(static_cast<double>(got) - static_cast<double>(rv)) / (std::max(std::fabs(static_cast<double>(rv)), 0.1 * max_abs) + 1e-4));
+            }
+            for (int r = nrows; r < ldy; ++r) ok = ok && (y[static_cast<size_t>(t) * ldy + r] == -777.0f);
+          }
+        }
+      }
+    }
+    ck.check(ok && worst_rel <= 1e-5, std::format("e2cpu avx2 unaligned tails {}: ok={}, rel={:.2e}", ggml_type_name(ft), ok, worst_rel));
+  }
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -1821,6 +1878,9 @@ int main() {
     }
   }
 
+#if defined(__x86_64__) || defined(_M_X64)
+  test_e2_avx2_unaligned_tails(ck, hw_avx2, rng);
+#endif
   if (ck.fails != 0) {
     std::fprintf(stderr, "quant_30fmt_fixture FAILED (%d checks)\n", ck.fails);
     return 1;
