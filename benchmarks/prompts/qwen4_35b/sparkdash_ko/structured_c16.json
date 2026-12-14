@@ -1,0 +1,85 @@
+{
+  "name": "sparkdash-ko-structured-c16",
+  "items": [
+    {
+      "id": "sd_ko_structured_1",
+      "kind": "struct",
+      "p": "1부터 200까지 순서대로 세어 출력해 주세요. 숫자만 공백으로 구분해서 출력하고, 다른 설명이나 텍스트는 절대 쓰지 마세요."
+    },
+    {
+      "id": "sd_ko_structured_2",
+      "kind": "struct",
+      "p": "Request ID: decode-2\n1부터 200까지 순서대로 세어 출력해 주세요. 숫자만 공백으로 구분해서 출력하고, 다른 설명이나 텍스트는 절대 쓰지 마세요."
+    },
+    {
+      "id": "sd_ko_structured_3",
+      "kind": "struct",
+      "p": "Request ID: decode-3\n1부터 200까지 순서대로 세어 출력해 주세요. 숫자만 공백으로 구분해서 출력하고, 다른 설명이나 텍스트는 절대 쓰지 마세요."
+    },
+    {
+      "id": "sd_ko_structured_4",
+      "kind": "struct",
+      "p": "Request ID: decode-4\n1부터 200까지 순서대로 세어 출력해 주세요. 숫자만 공백으로 구분해서 출력하고, 다른 설명이나 텍스트는 절대 쓰지 마세요."
+    },
+    {
+      "id": "sd_ko_structured_5",
+      "kind": "struct",
+      "p": "Request ID: decode-5\n1부터 200까지 순서대로 세어 출력해 주세요. 숫자만 공백으로 구분해서 출력하고, 다른 설명이나 텍스트는 절대 쓰지 마세요."
+    },
+    {
+      "id": "sd_ko_structured_6",
+      "kind": "struct",
+      "p": "Request ID: decode-6\n1부터 200까지 순서대로 세어 출력해 주세요. 숫자만 공백으로 구분해서 출력하고, 다른 설명이나 텍스트는 절대 쓰지 마세요."
+    },
+    {
+      "id": "sd_ko_structured_7",
+      "kind": "struct",
+      "p": "Request ID: decode-7\n1부터 200까지 순서대로 세어 출력해 주세요. 숫자만 공백으로 구분해서 출력하고, 다른 설명이나 텍스트는 절대 쓰지 마세요."
+    },
+    {
+      "id": "sd_ko_structured_8",
+      "kind": "struct",
+      "p": "Request ID: decode-8\n1부터 200까지 순서대로 세어 출력해 주세요. 숫자만 공백으로 구분해서 출력하고, 다른 설명이나 텍스트는 절대 쓰지 마세요."
+    },
+    {
+      "id": "sd_ko_structured_9",
+      "kind": "struct",
+      "p": "Request ID: decode-9\n1부터 200까지 순서대로 세어 출력해 주세요. 숫자만 공백으로 구분해서 출력하고, 다른 설명이나 텍스트는 절대 쓰지 마세요."
+    },
+    {
+      "id": "sd_ko_structured_10",
+      "kind": "struct",
+      "p": "Request ID: decode-10\n1부터 200까지 순서대로 세어 출력해 주세요. 숫자만 공백으로 구분해서 출력하고, 다른 설명이나 텍스트는 절대 쓰지 마세요."
+    },
+    {
+      "id": "sd_ko_structured_11",
+      "kind": "struct",
+      "p": "Request ID: decode-11\n1부터 200까지 순서대로 세어 출력해 주세요. 숫자만 공백으로 구분해서 출력하고, 다른 설명이나 텍스트는 절대 쓰지 마세요."
+    },
+    {
+      "id": "sd_ko_structured_12",
+      "kind": "struct",
+      "p": "Request ID: decode-12\n1부터 200까지 순서대로 세어 출력해 주세요. 숫자만 공백으로 구분해서 출력하고, 다른 설명이나 텍스트는 절대 쓰지 마세요."
+    },
+    {
+      "id": "sd_ko_structured_13",
+      "kind": "struct",
+      "p": "Request ID: decode-13\n1부터 200까지 순서대로 세어 출력해 주세요. 숫자만 공백으로 구분해서 출력하고, 다른 설명이나 텍스트는 절대 쓰지 마세요."
+    },
+    {
+      "id": "sd_ko_structured_14",
+      "kind": "struct",
+      "p": "Request ID: decode-14\n1부터 200까지 순서대로 세어 출력해 주세요. 숫자만 공백으로 구분해서 출력하고, 다른 설명이나 텍스트는 절대 쓰지 마세요."
+    },
+    {
+      "id": "sd_ko_structured_15",
+      "kind": "struct",
+      "p": "Request ID: decode-15\n1부터 200까지 순서대로 세어 출력해 주세요. 숫자만 공백으로 구분해서 출력하고, 다른 설명이나 텍스트는 절대 쓰지 마세요."
+    },
+    {
+      "id": "sd_ko_structured_16",
+      "kind": "struct",
+      "p": "Request ID: decode-16\n1부터 200까지 순서대로 세어 출력해 주세요. 숫자만 공백으로 구분해서 출력하고, 다른 설명이나 텍스트는 절대 쓰지 마세요."
+    }
+  ]
+}

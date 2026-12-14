@@ -1249,6 +1249,7 @@ class GpuBackend final : public Backend {
     sc.mtp_resident = parse_strict_int(get(o, "mtp-resident", "-1"), "--mtp-resident");
     sc.after_late = get(o, "after-late", "1") == "1";
     sc.commit_sync = get(o, "commit-sync", "0") != "0";
+    if (const char* cs_e = std::getenv("VX_COMMIT_SYNC"); cs_e && *cs_e) sc.commit_sync = (std::atoi(cs_e) != 0);
     sc.s3_prune = get(o, "s3-prune", "1") != "0";
     sc.ple_ahead = parse_strict_int(get(o, "ple-ahead", "2"), "--ple-ahead");
     if (sc.ple_ahead < 0) fail("--ple-ahead {}: expected >= 0", sc.ple_ahead);
@@ -1737,15 +1738,6 @@ class GpuBackend final : public Backend {
     require_awake();
     const auto t0 = std::chrono::steady_clock::now();
     const size_t N = items.size();
-    std::vector<int> rs(N);
-    std::vector<int32_t> roots(N);
-    std::vector<spec::TreePolicy> pols(N);
-    std::vector<const spec::SamplerConfig*> cfgs(N);
-    std::vector<const spec::SamplerConfig*> draft_cfgs(N);
-    std::vector<spec::SamplerConfig> draft_cfg_storage;
-    draft_cfg_storage.reserve(N);
-    spec::SamplerConfig unshaped_draft_cfg{};
-    std::vector<const spec::SamplerState*> sts(N);
     struct HostOnlyDecider final : public spec::Decider {
       explicit HostOnlyDecider(spec::Decider& d) : d_(d) {}
       bool coin(double a, int32_t p, int32_t n, int32_t r) override { return d_.coin(a, p, n, r); }
@@ -1757,12 +1749,33 @@ class GpuBackend final : public Backend {
      private:
       spec::Decider& d_;
     };
-    std::vector<spec::PhiloxDecider> decs;
+    thread_local std::vector<int> rs;
+    thread_local std::vector<int32_t> roots;
+    thread_local std::vector<spec::TreePolicy> pols;
+    thread_local std::vector<const spec::SamplerConfig*> cfgs;
+    thread_local std::vector<const spec::SamplerConfig*> draft_cfgs;
+    thread_local std::vector<spec::SamplerConfig> draft_cfg_storage;
+    thread_local std::vector<const spec::SamplerState*> sts;
+    thread_local std::vector<spec::PhiloxDecider> decs;
+    thread_local std::vector<HostOnlyDecider> host_decs;
+    thread_local std::vector<spec::Decider*> dps;
+    thread_local std::vector<uint8_t> greedy, host;
+    rs.resize(N);
+    roots.resize(N);
+    pols.resize(N);
+    cfgs.resize(N);
+    draft_cfgs.resize(N);
+    draft_cfg_storage.clear();
+    draft_cfg_storage.reserve(N);
+    spec::SamplerConfig unshaped_draft_cfg{};
+    sts.resize(N);
+    decs.clear();
     decs.reserve(N);
-    std::vector<HostOnlyDecider> host_decs;
+    host_decs.clear();
     host_decs.reserve(N);
-    std::vector<spec::Decider*> dps(N);
-    std::vector<uint8_t> greedy(N), host(N);
+    dps.resize(N);
+    greedy.assign(N, 0);
+    host.assign(N, 0);
     bool any_suppress_overlap = false;
     const bool pph_active = !scfg_.draft_pph.empty();
     const int ds_cap = std::max(scfg_.max_req, 1);
@@ -1805,7 +1818,8 @@ class GpuBackend final : public Backend {
       }
     }
     auto trees = se_->draft(rs, roots, pols, draft_cfgs, sts, dps);
-    std::vector<spec::VerifyItem> vi(N);
+    thread_local std::vector<spec::VerifyItem> vi;
+    vi.assign(N, spec::VerifyItem{});
     for (size_t k = 0; k < N; ++k) {
       vi[k].req = rs[k];
       vi[k].tree = &trees[k];
@@ -1825,13 +1839,31 @@ class GpuBackend final : public Backend {
       fail_request(rs.back(), "injected decode window request error (VX_TEST_INJECT_DECODE_ERR)");
     }
 #endif
-    std::vector<std::vector<int32_t>> paths(N);
-    std::vector<int32_t> finals(N, 0);
-    // Prepare all host results before the engine commit. SamplerState::committed() appends to a shared base vector,
-    // so calling it here would expose history even when a later request or the engine commit throws.
-    std::vector<spec::SamplerState> next_states(N);
-    std::vector<std::vector<int32_t>> next_tokens(N);
-    std::vector<uint32_t> next_flags(N, 0);
+    thread_local std::vector<std::vector<int32_t>> paths;
+    thread_local std::vector<int32_t> finals;
+    thread_local std::vector<spec::SamplerState> next_states;
+    thread_local std::vector<std::vector<int32_t>> next_tokens;
+    thread_local std::vector<uint32_t> next_flags;
+    struct ScratchRelease {
+      ~ScratchRelease() noexcept {
+        cfgs.clear();
+        draft_cfgs.clear();
+        draft_cfg_storage.clear();
+        sts.clear();
+        decs.clear();
+        host_decs.clear();
+        dps.clear();
+        vi.clear();
+        next_states.clear();
+      }
+    } scratch_release;
+    paths.resize(N);
+    for (auto& p_v : paths) p_v.clear();
+    finals.assign(N, 0);
+    next_states.resize(N);
+    next_tokens.resize(N);
+    for (auto& nt_v : next_tokens) nt_v.clear();
+    next_flags.assign(N, 0);
     bool any_item_error = false;
     auto record_item_error = [&](size_t k, int status, std::string msg) {
       items[k].error_status = status > 0 ? status : 500;

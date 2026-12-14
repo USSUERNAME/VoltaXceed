@@ -37,13 +37,15 @@ void invalidate_req(Session*, int) {}
 void on_commit(Session*, int, const void*, const int*, const int*, const int32_t*, int, bool, cudaStream_t) {}
 void on_bonus_token(Session*, int, int, int32_t) {}
 
-bool propose_chain(Session*, const DraftReq&, std::vector<int32_t>&, std::vector<float>&, double*) { return false; }
+bool propose_chain(Session*, const DraftReq&, std::vector<int32_t>&, std::vector<float>&, double*,
+                   std::vector<DmtpFreeSlotBranch>*, int, int) { return false; }
 int standalone_max_batch_slots(const Session*) { return 0; }
 bool propose_standalone_batch(Session*, const std::vector<DraftReq>&,
                               std::vector<std::vector<int32_t>>&,
                               std::vector<std::vector<float>>&,
                               std::vector<uint8_t>&, double*,
-                              std::vector<std::vector<int32_t>>*) { return false; }
+                              std::vector<std::vector<int32_t>>*,
+                              std::vector<DmtpFreeSlotBranch>*, int, int) { return false; }
 int try_handoff(Session*, int, int32_t, int, const int32_t*, int, double, int, int32_t, bool,
                 std::vector<int32_t>&, std::vector<float>&, double*) { return -1; }
 int hybrid_handoff_depth() { return 0; }

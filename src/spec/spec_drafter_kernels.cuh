@@ -937,7 +937,8 @@
             R, d_hdr, rlog, shl, l, E->d_vram_ptr, E->tp_ep_lo, ep_n,
             chosen, wts, sg, cell_ptr, E->stats, hc3_sc[0], mixed, D, st,
             vx::quant::fitq::is_fitq(static_cast<int>(w.t_gu)),
-            inline_shg ? w.shg.d : nullptr, inline_shg ? static_cast<int>(w.shg.type) : 0, rp_gum == 2);
+            inline_shg ? w.shg.d : nullptr, inline_shg ? static_cast<int>(w.shg.type) : 0, rp_gum == 2,
+            vx::quant::vtq::is_vtq(static_cast<int>(w.t_gu)));
         ck();
         fused_rp = true;
       } else if (E->cfg.sel.mode != kern::Mode::Exact) {
@@ -1196,7 +1197,8 @@
           R, d_hdr, rlog, shl, l, svp, 0, D.n_expert,
           chosen, wts, sg, cell_ptr, E->stats, hc3_sc[0], mixed, D, st,
           vx::quant::fitq::is_fitq(static_cast<int>(w.t_gu)), true, rp_gum == 2,
-          fuse_shg ? w.shg.d : nullptr, fuse_shg ? static_cast<int>(w.shg.type) : T_F32);
+          fuse_shg ? w.shg.d : nullptr, fuse_shg ? static_cast<int>(w.shg.type) : T_F32,
+          vx::quant::vtq::is_vtq(static_cast<int>(w.t_gu)));
       ck();
       fused_rp = true;
     }
@@ -1266,7 +1268,7 @@
     const int fs = w.gate_sh.nrows;
     if (fs > 640 * 4) fail("spec: shared expert width {} exceeds the buffer", fs);
 #if defined(CX_ARCH_PACK_VOLTA)
-    if (R >= 1 && R <= 8 && E && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance) {
+    if (R >= 1 && R <= 16 && E && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance) {
       const int dt_g = w.gate_sh.dense_q8s ? T_Q8S : static_cast<int>(w.gate_sh.type);
       const int dt_u = w.up_sh.dense_q8s ? T_Q8S : static_cast<int>(w.up_sh.type);
       if (dense::try_launch_shared_gu_silu_q8_r1(
@@ -1318,7 +1320,7 @@
     if (fs > 640 * 4) fail("spec: shared expert width {} exceeds the buffer", fs);
     bool gu_fused = false;
 #if defined(CX_ARCH_PACK_VOLTA)
-    if (R >= 1 && R <= 8 && E && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance) {
+    if (R >= 1 && R <= 16 && E && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance) {
       const int dt_g = g.dense_q8s ? T_Q8S : static_cast<int>(g.type);
       const int dt_u = u.dense_q8s ? T_Q8S : static_cast<int>(u.type);
       gu_fused = dense::try_launch_shared_gu_silu_q8_r1(

@@ -1244,7 +1244,9 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
                       static_cast<int>(T_Q2_K), static_cast<int>(T_Q3_K), static_cast<int>(T_Q8_K),
                       static_cast<int>(T_IQ1_S), static_cast<int>(T_IQ1_M), static_cast<int>(T_TQ1_0), static_cast<int>(T_TQ2_0),
                       static_cast<int>(T_FITQ_T2), static_cast<int>(T_FITQ_T2P5), static_cast<int>(T_FITQ_T3),
-                      static_cast<int>(T_FITQ_T3P5), static_cast<int>(T_FITQ_T4), static_cast<int>(T_FITQ_T5)}) {
+                      static_cast<int>(T_FITQ_T3P5), static_cast<int>(T_FITQ_T4), static_cast<int>(T_FITQ_T5),
+                      static_cast<int>(T_VTQ_T2), static_cast<int>(T_VTQ_T2P5), static_cast<int>(T_VTQ_T3),
+                      static_cast<int>(T_VTQ_T3P5), static_cast<int>(T_VTQ_T4), static_cast<int>(T_VTQ_T5)}) {
       const auto info = ggml_type_info(static_cast<uint32_t>(ftype));
       const int64_t rb = static_cast<int64_t>(*ggml_tensor_bytes(static_cast<uint32_t>(ftype), ncols));
       const int nblk = ncols / static_cast<int>(info->block_elems);
@@ -1261,7 +1263,7 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
           const uint16_t h1 = static_cast<uint16_t>(0xb000u + ((r * 13 + blk * 29) & 0x03ffu));
           if (ftype == T_Q4_0 || ftype == T_Q5_0 || ftype == T_IQ1_S || ftype == T_Q1_0) {
             put_u16(b, h0);
-          } else if (quant::fitq::is_fitq(ftype)) {
+          } else if (quant::fitq::is_fitq(ftype) || quant::vtq::is_vtq(ftype)) {
             const uint16_t hfq = static_cast<uint16_t>(0x2000u + ((r * 31 + blk * 17) & 0x03ffu));
             put_u16(b, hfq);
           } else if (ftype == T_GGML_NVFP4) {
@@ -1558,7 +1560,9 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
     };
     const hc3::Scratch sc = hc3::make_scratch(sc_alloc, R, fd);
     for (int ftype : {static_cast<int>(T_FITQ_T2), static_cast<int>(T_FITQ_T2P5), static_cast<int>(T_FITQ_T3),
-                      static_cast<int>(T_FITQ_T3P5), static_cast<int>(T_FITQ_T4), static_cast<int>(T_FITQ_T5)}) {
+                      static_cast<int>(T_FITQ_T3P5), static_cast<int>(T_FITQ_T4), static_cast<int>(T_FITQ_T5),
+                      static_cast<int>(T_VTQ_T2), static_cast<int>(T_VTQ_T2P5), static_cast<int>(T_VTQ_T3),
+                      static_cast<int>(T_VTQ_T3P5), static_cast<int>(T_VTQ_T4), static_cast<int>(T_VTQ_T5)}) {
       const int64_t gu_rb = static_cast<int64_t>(*ggml_tensor_bytes(static_cast<uint32_t>(ftype), n_embd));
       const int64_t dn_rb = static_cast<int64_t>(*ggml_tensor_bytes(static_cast<uint32_t>(ftype), n_ff));
       const int64_t slab = static_cast<int64_t>(n_ff) * gu_rb;
@@ -1742,8 +1746,11 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
         for (size_t i = 0; i < r4_ref.size(); ++i)
           sp_nb4 = std::max(sp_nb4, std::fabs(static_cast<double>(r4_sp[i]) - r4_ref[i]));
         cudaFree(db4); cudaFree(db4_sp); cudaFree(dcp4); cudaFree(dcp4_sp);
-        ck.line(sp_err4 == 0.0 && sp_err1 == 0.0 && d2_err == 0.0 && sp_nb4 == 0.0,
-                std::format("fitq-sp {:8} vs canon: nb5(nc4={:.2e},nc1={:.2e}), d2={:.2e}, nb4={:.2e}",
+        const bool is_vtq_fmt = quant::vtq::is_vtq(ftype);
+        const bool sp_ok = is_vtq_fmt ? (sp_err4 < 2e-4 && sp_err1 < 1e-4 && d2_err < 1e-4 && sp_nb4 < 2e-4)
+                                      : (sp_err4 == 0.0 && sp_err1 == 0.0 && d2_err == 0.0 && sp_nb4 == 0.0);
+        ck.line(sp_ok,
+                std::format("fitq/vtq-sp {:8} vs canon: nb5(nc4={:.2e},nc1={:.2e}), d2={:.2e}, nb4={:.2e}",
                             ggml_type_name(static_cast<uint32_t>(ftype)), sp_err4, sp_err1, d2_err, sp_nb4));
       }
       cudaFree(dblob0);

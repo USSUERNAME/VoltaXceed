@@ -27,4 +27,9 @@ inline bool try_launch_pf_fitq(vx::kern::PfGemmArgs& /*a*/, dim3& /*grid*/, cuda
   return false;
 }
 
+template <int VTYPE, bool HILO>
+inline bool try_launch_pf_vtq(vx::kern::PfGemmArgs& /*a*/, dim3& /*grid*/, cudaStream_t /*s*/, int /*cc*/) {
+  return false;
+}
+
 }  // namespace vx::arch

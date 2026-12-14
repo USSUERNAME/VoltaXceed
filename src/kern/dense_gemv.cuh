@@ -28,6 +28,7 @@
 #include "core/error.h"
 #include "kern/fitq_kernels.cuh"
 #include "kern/gemv.cuh"
+#include "kern/vtq_kernels.cuh"
 
 namespace vx::kern::dense {
 
@@ -1612,6 +1613,7 @@ inline bool gemv2_supported(int type, int ncols) {
     case T_GGML_NVFP4: return ncols % 64 == 0;
     case T_Q1_0: return ncols % 128 == 0;
     case T_FITQ_T2: case T_FITQ_T2P5: case T_FITQ_T3: case T_FITQ_T3P5: case T_FITQ_T4: case T_FITQ_T5:
+    case T_VTQ_T2: case T_VTQ_T2P5: case T_VTQ_T3: case T_VTQ_T3P5: case T_VTQ_T4: case T_VTQ_T5:
       return ncols % 128 == 0;
     case T_NVFP4: return ncols % 32 == 0 && (ncols % 512 != 0 || (ncols / 32 * 18) % 4 == 0);
     case T_NVFP3: return ncols % 32 == 0 && (ncols % 512 != 0 || (ncols / 32 * 14) % 4 == 0);
@@ -1796,6 +1798,12 @@ inline void launch_gemv2(int type, const GemvArgs& a, int T, cudaStream_t st) {
     case T_FITQ_T3P5: fitq_k::launch_fitq_gemv2<T_FITQ_T3P5>(a, T, st, EpStore{}); break;
     case T_FITQ_T4: fitq_k::launch_fitq_gemv2<T_FITQ_T4>(a, T, st, EpStore{}); break;
     case T_FITQ_T5: fitq_k::launch_fitq_gemv2<T_FITQ_T5>(a, T, st, EpStore{}); break;
+    case T_VTQ_T2: vtq_k::launch_vtq_gemv2<T_VTQ_T2>(a, T, st, EpStore{}); break;
+    case T_VTQ_T2P5: vtq_k::launch_vtq_gemv2<T_VTQ_T2P5>(a, T, st, EpStore{}); break;
+    case T_VTQ_T3: vtq_k::launch_vtq_gemv2<T_VTQ_T3>(a, T, st, EpStore{}); break;
+    case T_VTQ_T3P5: vtq_k::launch_vtq_gemv2<T_VTQ_T3P5>(a, T, st, EpStore{}); break;
+    case T_VTQ_T4: vtq_k::launch_vtq_gemv2<T_VTQ_T4>(a, T, st, EpStore{}); break;
+    case T_VTQ_T5: vtq_k::launch_vtq_gemv2<T_VTQ_T5>(a, T, st, EpStore{}); break;
     default: vx::fail("launch_gemv2: no gemv2 kernel for ggml type {} (K {}, rows {})", type, a.ncols, a.total_rows);
   }
 }
@@ -1836,6 +1844,12 @@ inline void launch_gemv2_ep(int type, const GemvArgs& a, int T, const EP& ep, cu
     case T_FITQ_T3P5: fitq_k::launch_fitq_gemv2<T_FITQ_T3P5, EP>(a, T, st, ep); break;
     case T_FITQ_T4: fitq_k::launch_fitq_gemv2<T_FITQ_T4, EP>(a, T, st, ep); break;
     case T_FITQ_T5: fitq_k::launch_fitq_gemv2<T_FITQ_T5, EP>(a, T, st, ep); break;
+    case T_VTQ_T2: vtq_k::launch_vtq_gemv2<T_VTQ_T2, EP>(a, T, st, ep); break;
+    case T_VTQ_T2P5: vtq_k::launch_vtq_gemv2<T_VTQ_T2P5, EP>(a, T, st, ep); break;
+    case T_VTQ_T3: vtq_k::launch_vtq_gemv2<T_VTQ_T3, EP>(a, T, st, ep); break;
+    case T_VTQ_T3P5: vtq_k::launch_vtq_gemv2<T_VTQ_T3P5, EP>(a, T, st, ep); break;
+    case T_VTQ_T4: vtq_k::launch_vtq_gemv2<T_VTQ_T4, EP>(a, T, st, ep); break;
+    case T_VTQ_T5: vtq_k::launch_vtq_gemv2<T_VTQ_T5, EP>(a, T, st, ep); break;
     default: vx::fail("launch_gemv2_ep: no gemv2 kernel with an output stage for ggml type {} (K {}, rows {})", type, a.ncols, a.total_rows);
   }
 }
@@ -1976,6 +1990,93 @@ static __global__ void __launch_bounds__(256) shared_gu_silu_q8_rn_kernel(
   }
 }
 
+inline bool sh_gu_split8_on() {
+  static const bool on = [] {
+    const char* v = std::getenv("VX_VTQ_SH_SPLIT8");
+    return (!v || !*v) ? true : (std::atoi(v) != 0);
+  }();
+  return on;
+}
+
+template <int F, int NR>
+static __global__ void __launch_bounds__(256) shared_gu_silu_q8_split8_rn_kernel(
+    const exec::WindowHeader* __restrict__ hdr,
+    const uint8_t* __restrict__ wg, const uint8_t* __restrict__ wu, int64_t row_bytes,
+    int ncols, int fs, const float* __restrict__ x, float* __restrict__ hs) {
+  const int n_live = hdr ? hdr->n_rows : NR;
+  if (n_live <= 0) return;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int ks = static_cast<int>(threadIdx.x) >> 5;  // 0..7 (8-warp Split-K, 1 step/warp for K=2048!)
+  const int j = static_cast<int>(blockIdx.x);         // 1 output row per CTA -> 128 CTAs across 80 SMs in 1 wave!
+  if (j >= fs) return;
+  using D = Dec<F>;
+  const typename D::Lane L = D::lane_init(lane);
+  const uint8_t* rg = wg + static_cast<int64_t>(j) * row_bytes;
+  const uint8_t* ru = wu + static_cast<int64_t>(j) * row_bytes;
+  const int nsteps = ncols / D::SC;
+  float ag[NR], au[NR];
+#pragma unroll
+  for (int r = 0; r < NR; ++r) { ag[r] = 0.f; au[r] = 0.f; }
+  for (int st = ks; st < nsteps; st += 8) {
+    typename D::Raw raw_g, raw_u;
+    D::load(rg + st * D::STEP_BYTES, L, raw_g);
+    D::load(ru + st * D::STEP_BYTES, L, raw_u);
+    typename D::Sc sc_g, sc_u;
+    D::scales(raw_g, L, sc_g);
+    D::scales(raw_u, L, sc_u);
+    const uint32_t gv0 = raw_g.q.x ^ 0x80808080u, gv1 = raw_g.q.y ^ 0x80808080u;
+    const uint32_t uv0 = raw_u.q.x ^ 0x80808080u, uv1 = raw_u.q.y ^ 0x80808080u;
+    const float g0 = u8f_minus<128>(gv0, 0), g1 = u8f_minus<128>(gv0, 1),
+                g2 = u8f_minus<128>(gv0, 2), g3 = u8f_minus<128>(gv0, 3),
+                g4 = u8f_minus<128>(gv1, 0), g5 = u8f_minus<128>(gv1, 1),
+                g6 = u8f_minus<128>(gv1, 2), g7 = u8f_minus<128>(gv1, 3);
+    const float u0 = u8f_minus<128>(uv0, 0), u1 = u8f_minus<128>(uv0, 1),
+                u2 = u8f_minus<128>(uv0, 2), u3 = u8f_minus<128>(uv0, 3),
+                u4 = u8f_minus<128>(uv1, 0), u5 = u8f_minus<128>(uv1, 1),
+                u6 = u8f_minus<128>(uv1, 2), u7 = u8f_minus<128>(uv1, 3);
+#pragma unroll
+    for (int r = 0; r < NR; ++r) {
+      if (r < n_live) {
+        const float* xr = x + static_cast<int64_t>(r) * ncols;
+        const float4 xv0 = __ldg(reinterpret_cast<const float4*>(xr + st * D::SC + L.col[0]));
+        const float4 xv1 = __ldg(reinterpret_cast<const float4*>(xr + st * D::SC + L.col[1]));
+        float pg = fmaf(g0, xv0.x, 0.f);
+        pg = fmaf(g1, xv0.y, pg); pg = fmaf(g2, xv0.z, pg); pg = fmaf(g3, xv0.w, pg);
+        pg = fmaf(g4, xv1.x, pg); pg = fmaf(g5, xv1.y, pg); pg = fmaf(g6, xv1.z, pg); pg = fmaf(g7, xv1.w, pg);
+        ag[r] = fmaf(pg, sc_g.d, ag[r]);
+        float pu = fmaf(u0, xv0.x, 0.f);
+        pu = fmaf(u1, xv0.y, pu); pu = fmaf(u2, xv0.z, pu); pu = fmaf(u3, xv0.w, pu);
+        pu = fmaf(u4, xv1.x, pu); pu = fmaf(u5, xv1.y, pu); pu = fmaf(u6, xv1.z, pu); pu = fmaf(u7, xv1.w, pu);
+        au[r] = fmaf(pu, sc_u.d, au[r]);
+      }
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < NR; ++r) {
+    if (r < n_live) {
+      ag[r] = group_sum<32>(ag[r]);
+      au[r] = group_sum<32>(au[r]);
+    }
+  }
+  __shared__ float sm_g[8][NR], sm_u[8][NR];
+  if (lane == 0) {
+#pragma unroll
+    for (int r = 0; r < NR; ++r) {
+      sm_g[ks][r] = ag[r];
+      sm_u[ks][r] = au[r];
+    }
+  }
+  __syncthreads();
+  const int r_out = static_cast<int>(threadIdx.x);
+  if (r_out < NR && r_out < n_live) {
+    const float g = ((sm_g[0][r_out] + sm_g[1][r_out]) + (sm_g[2][r_out] + sm_g[3][r_out])) +
+                    ((sm_g[4][r_out] + sm_g[5][r_out]) + (sm_g[6][r_out] + sm_g[7][r_out]));
+    const float u = ((sm_u[0][r_out] + sm_u[1][r_out]) + (sm_u[2][r_out] + sm_u[3][r_out])) +
+                    ((sm_u[4][r_out] + sm_u[5][r_out]) + (sm_u[6][r_out] + sm_u[7][r_out]));
+    hs[static_cast<int64_t>(r_out) * fs + j] = (g / (1.f + __expf(-g))) * u;
+  }
+}
+
 template <int F>
 inline bool launch_shared_gu_silu_q8_f(
     const exec::WindowHeader* hdr, const uint8_t* wg, const uint8_t* wu,
@@ -1983,6 +2084,19 @@ inline bool launch_shared_gu_silu_q8_f(
   if (R == 1) {
     const unsigned grid_r1 = static_cast<unsigned>((fs + 1) / 2);
     shared_gu_silu_q8_r1_kernel<F><<<grid_r1, 256, 0, st>>>(hdr, wg, wu, rb, ncols, fs, x, hs);
+    return true;
+  }
+  if (sh_gu_split8_on() && R <= 16) {
+    const unsigned grid_s8 = static_cast<unsigned>(fs);
+    if (R == 2) {
+      shared_gu_silu_q8_split8_rn_kernel<F, 2><<<grid_s8, 256, 0, st>>>(hdr, wg, wu, rb, ncols, fs, x, hs);
+    } else if (R <= 4) {
+      shared_gu_silu_q8_split8_rn_kernel<F, 4><<<grid_s8, 256, 0, st>>>(hdr, wg, wu, rb, ncols, fs, x, hs);
+    } else if (R <= 8) {
+      shared_gu_silu_q8_split8_rn_kernel<F, 8><<<grid_s8, 256, 0, st>>>(hdr, wg, wu, rb, ncols, fs, x, hs);
+    } else {
+      shared_gu_silu_q8_split8_rn_kernel<F, 16><<<grid_s8, 256, 0, st>>>(hdr, wg, wu, rb, ncols, fs, x, hs);
+    }
     return true;
   }
   if (R > 8) return false;
@@ -2000,7 +2114,8 @@ inline bool launch_shared_gu_silu_q8_f(
 inline bool try_launch_shared_gu_silu_q8_r1(
     const exec::WindowHeader* hdr, int t_g, int t_u, const uint8_t* wg, const uint8_t* wu,
     int64_t rb_g, int64_t rb_u, int ncols, int fs, int R, const float* x, float* hs, cudaStream_t st) {
-  if (R < 1 || R > 8 || t_g != t_u || rb_g != rb_u || ncols <= 0 || (ncols % 256) != 0 || fs <= 0)
+  const int max_r = sh_gu_split8_on() ? 16 : 8;
+  if (R < 1 || R > max_r || t_g != t_u || rb_g != rb_u || ncols <= 0 || (ncols % 256) != 0 || fs <= 0)
     return false;
   if (t_g == T_Q8S) return launch_shared_gu_silu_q8_f<T_Q8S>(hdr, wg, wu, rb_g, ncols, fs, R, x, hs, st);
   if (t_g == T_Q8_0) return launch_shared_gu_silu_q8_f<T_Q8_0>(hdr, wg, wu, rb_g, ncols, fs, R, x, hs, st);

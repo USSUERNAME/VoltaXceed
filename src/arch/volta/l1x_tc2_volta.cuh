@@ -347,7 +347,7 @@ __device__ __forceinline__ float4 load_inj_w4(const uint8_t* wr, int inj_type, i
 // hc_down_q8s_tc_kernel<NP, S_TPL, H_DIM>: WARPS=4 (128 threads, M_TILE=32), ALL STACK:0!
 //   H=2560: M=320 (10 tiles), K=10240 (40 sb), S=20 -> 200+20 CTAs
 //   H=2048: M=256 ( 8 tiles), K= 8192 (32 sb), S=16 -> 128+16 CTAs (1 wave!)
-template <int NP, int S_TPL, int H_DIM = 2560>
+template <int NP, int S_TPL, int H_DIM = 2560, bool DEFER_SUM = false>
 __global__ void __launch_bounds__(128, NP <= 2 ? 4 : 3) hc_down_q8s_tc_kernel(
     const WindowHeader* hdr, int row_off, int rc, int slot, float eps,
     const uint8_t* __restrict__ wdn_q8s, const uint8_t* __restrict__ winj, int inj_type, int64_t inj_rb,
@@ -541,6 +541,7 @@ __global__ void __launch_bounds__(128, NP <= 2 ? 4 : 3) hc_down_q8s_tc_kernel(
       }
     }
   }
+  if constexpr (DEFER_SUM) return;
   __syncthreads();
   if (tid == 0) {
     __threadfence();
@@ -563,7 +564,7 @@ __global__ void __launch_bounds__(128, NP <= 2 ? 4 : 3) hc_down_q8s_tc_kernel(
 
 // Patch 15e: 1-wave R=9..16 hc_down_q8s (H=2560: S=20 -> 220 CTAs; H=2048: S=16 -> 144 CTAs,
 // 128-col chunked SMEM = 8.7 KB + 784 B = 9.5 KB -> 28.5 KB <= 48 KB DEFAULT carveout, ZERO carveout switch, STACK:0!)
-template <int H_DIM = 2560>
+template <int H_DIM = 2560, bool DEFER_SUM = false>
 __global__ void __launch_bounds__(128, 3) hc_down_q8s_r16_kernel(
     const WindowHeader* hdr, int row_off, int rc, int slot, float eps,
     const uint8_t* __restrict__ wdn_q8s, const uint8_t* __restrict__ winj, int inj_type, int64_t inj_rb,
@@ -765,6 +766,7 @@ __global__ void __launch_bounds__(128, 3) hc_down_q8s_r16_kernel(
       }
     }
   }
+  if constexpr (DEFER_SUM) return;
   __syncthreads();
   if (tid == 0) {
     __threadfence();
@@ -983,6 +985,8 @@ __global__ void __launch_bounds__(WARPS * 32, (WARPS == 4 && NP <= 2) ? 4 : 2) h
     mixed_off[static_cast<size_t>(t) * H + gi] = m;
   }
 }
+
+#include "hc_reduce.cuh"
 
 inline bool hc_q8s_supported(int dn_nc, int dn_nr, int up_nc, int up_nr, int H, int HC,
                              bool has_inject = false, int inj_type = T_F16, int inj_nc = 10240, int inj_nr = 4) {
@@ -1255,6 +1259,18 @@ inline void launch_hc_q8s_impl(
     float* mixed_off = mixed + static_cast<size_t>(row_off) * H_DIM;
     const int np = rc <= 4 ? 1 : (rc <= 8 ? 2 : 4);
     const int inj_blks = has_inject ? S : 0;
+    if constexpr (H_DIM == 2048) {
+      if (R >= 2 && R <= 16 && vtq_hc_reduce_on(np)) {
+        auto project = [&]<int P>() {
+          vtq_hc_reduce_launch<P>(hdr, row_off, rc, slot, eps, wdn_q8s, wup_q8s, has_inject ? winj : nullptr,
+              inj_type, inj_rb, hyp4s, t320_off, inj_off, mixed_off, eff_ffn, eff_clr, has_inject, st);
+        };
+        if (np == 4) project.template operator()<4>();
+        else if (np == 2) project.template operator()<2>();
+        else project.template operator()<1>();
+        continue;
+      }
+    }
     if (np == 1) {
       const size_t dn_sm = static_cast<size_t>(8 * 1) * (512 + 8) * sizeof(__half);
       const size_t up_sm = static_cast<size_t>(8 * 1) * (M + 8) * sizeof(__half);
@@ -2101,6 +2117,9 @@ __global__ void __launch_bounds__(128, 3) l1x_q8s_tc2_128_kernel(
   }
 }
 
+#include "local_split.cuh"
+#include "q8_prep.cuh"
+
 inline void l1x_prep(const WindowHeader* hdr, int R, int K, int ldx, const float* x, bool do_sxt, int x_slot, cudaStream_t st) {
   if (R <= 4) prep_x_packed_kernel<1><<<4, 256, 0, st>>>(hdr, R, K, ldx, x, x_slot, do_sxt);
   else if (R <= 8) prep_x_packed_kernel<2><<<8, 256, 0, st>>>(hdr, R, K, ldx, x, x_slot, do_sxt);
@@ -2134,7 +2153,8 @@ inline void l1x_launch_q8(const GemvArgs& a, int R, cudaStream_t st) {
   const int ntiles = a.total_rows >> 5;
   const int cap_grid = (np <= 2 ? 320 : 240);
   const int grid = (S == 1 && ntiles > cap_grid) ? cap_grid : (ntiles * S);
-  l1x_prep(a.hdr, R, a.ncols, a.ldx, a.x, false, slot, st);
+  if (!vtq_try_q8_prep(a, R, slot, st)) l1x_prep(a.hdr, R, a.ncols, a.ldx, a.x, false, slot, st);
+  if (try_local_split<false>(a, np, S, slot, st)) return;
   if (np == 1) l1x_q8_tc2_kernel<1><<<grid, 128, 0, st>>>(a, S, slot, slot);
   else if (np == 2) l1x_q8_tc2_kernel<2><<<grid, 128, 0, st>>>(a, S, slot, slot);
   else l1x_q8_tc2_kernel<4><<<grid, 128, 0, st>>>(a, S, slot, slot);
@@ -2193,7 +2213,8 @@ inline void l1x_launch_q8s(const GemvArgs& a, int R, cudaStream_t st) {
   const int ntiles = a.total_rows >> 5;
   const int cap_grid = (np <= 2 ? 320 : 240);
   const int grid = (S == 1 && ntiles > cap_grid) ? cap_grid : (ntiles * S);
-  l1x_prep(a.hdr, R, a.ncols, a.ldx, a.x, false, slot, st);
+  if (!vtq_try_q8_prep(a, R, slot, st)) l1x_prep(a.hdr, R, a.ncols, a.ldx, a.x, false, slot, st);
+  if (try_local_split<true>(a, np, S, slot, st)) return;
   if (np == 1) l1x_q8s_tc2_kernel<1><<<grid, 128, 0, st>>>(a, S, slot, slot);
   else if (np == 2) l1x_q8s_tc2_kernel<2><<<grid, 128, 0, st>>>(a, S, slot, slot);
   else l1x_q8s_tc2_128_kernel<4><<<grid, 128, 0, st>>>(a, S, slot, slot);

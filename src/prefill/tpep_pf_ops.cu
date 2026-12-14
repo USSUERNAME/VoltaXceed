@@ -22,6 +22,7 @@
 #include "core/error.h"
 #include "kern/fitq_sp.cuh"
 #include "quant/fitq.h"
+#include "quant/vtq.h"
 
 namespace vx::gpu {
 using namespace vx::kern;
@@ -3989,7 +3990,7 @@ __global__ void __launch_bounds__(256, 4) pf_fitq_cublas_gather_rot_f16_kernel(
     const float* __restrict__ raw_x, int64_t raw_ldx,
     const int32_t* __restrict__ order, const int32_t* __restrict__ n_tiles,
     int npos, int cells, int H, int k_keep,
-    __half* __restrict__ x_f16, int32_t* __restrict__ inv_pos) {
+    __half* __restrict__ x_f16, int32_t* __restrict__ inv_pos, bool vtq_rot = false) {
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -4006,7 +4007,8 @@ __global__ void __launch_bounds__(256, 4) pf_fitq_cublas_gather_rot_f16_kernel(
   for (int b = 0; b < nb; ++b) {
     const float4 v = __ldg(reinterpret_cast<const float4*>(src + b * 128) + lane);
     float v0 = v.x, v1 = v.y, v2 = v.z, v3 = v.w;
-    pf_fwht128_sign_reg(v0, v1, v2, v3, lane);
+    if (vtq_rot) quant::vtq::rot128_2x64_in_reg(v0, v1, v2, v3, lane);
+    else pf_fwht128_sign_reg(v0, v1, v2, v3, lane);
     const __half2 h01 = __floats2half2_rn(v0, v1);
     const __half2 h23 = __floats2half2_rn(v2, v3);
     reinterpret_cast<uint2*>(dst + b * 128)[lane] = make_uint2(
@@ -4326,6 +4328,111 @@ __global__ void __launch_bounds__(256, 6) pf_deq_fitq_sp_experts_rot_f16_kernel(
   }
 }
 
+// Zero-SMEM, Zero-Shuffle, Zero-IMUL, Direct-0x6000 FP16x2 VTQ Quadpair Super-Tile Dequantizer!
+template <int VTYPE>
+__global__ void __launch_bounds__(256, 6) pf_deq_vtq_qp_experts_rot_f16_kernel(
+    const uint64_t* __restrict__ eptr_act, int64_t w_off, int64_t mat_stride,
+    int sub_M, int M, int nb, int nb_shift, __half* __restrict__ dst_f16) {
+  constexpr int TB = quant::vtq::Traits<VTYPE>::kTileBytes;
+  const int g = static_cast<int>(blockIdx.y);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int q = quant::vtq::lane_quadpair(lane);
+  const int j = quant::vtq::lane_row(lane);
+
+  const uint8_t* base = reinterpret_cast<const uint8_t*>(eptr_act[g]) + w_off;
+  __half* dst_g = dst_f16 + static_cast<int64_t>(g) * static_cast<int64_t>(M) * static_cast<int64_t>(nb << 7);
+  const int m_tiles = M >> 3;
+  const int sub_mt = sub_M >> 3;
+  const int total_tiles = m_tiles * nb;
+  const int stride = static_cast<int>(gridDim.x) * 8;
+  const int nb_mask = nb - 1;
+  const bool pow2_nb = (nb_shift >= 0);
+
+  __shared__ quant::vtq::VtqSmemLut<VTYPE> sm_lut;
+  quant::vtq::init_vtq_smem_lut<VTYPE>(sm_lut, tid, 256);
+  __syncthreads();
+
+  for (int ti = static_cast<int>(blockIdx.x) * 8 + warp; ti < total_tiles; ti += stride) {
+    const int mt = pow2_nb ? (ti >> nb_shift) : (ti / nb);
+    const int b  = pow2_nb ? (ti & nb_mask) : (ti - mt * nb);
+    const bool is_up = (mat_stride != 0) && (mt >= sub_mt);
+    const uint8_t* mat = is_up ? (base + mat_stride) : base;
+    const int mt_loc = is_up ? (mt - sub_mt) : mt;
+    const uint8_t* tile_ptr = mat + static_cast<int64_t>(mt_loc * nb + b) * TB;
+
+    float d_row_j;
+    uint32_t mw[8];
+    quant::vtq::vtq_load_decode_lane_qp_lut<VTYPE, true>(tile_ptr, lane, sm_lut, d_row_j, mw);
+    const __half dh = __float2half_rn(d_row_j);
+    const __half2 dh2 = __halves2half2(dh, dh);
+    __half* dst_row = dst_g + static_cast<int64_t>(mt * 8 + j) * (nb << 7) + b * 128;
+
+#pragma unroll
+    for (int st = 0; st < 4; ++st) {
+      uint32_t h01, h23, h45, h67;
+      quant::vtq::bytes4_to_half2x2_0x6000(mw[2 * st],     h01, h23);
+      quant::vtq::bytes4_to_half2x2_0x6000(mw[2 * st + 1], h45, h67);
+      *reinterpret_cast<__half2*>(&h01) = __hmul2(*reinterpret_cast<const __half2*>(&h01), dh2);
+      *reinterpret_cast<__half2*>(&h23) = __hmul2(*reinterpret_cast<const __half2*>(&h23), dh2);
+      *reinterpret_cast<__half2*>(&h45) = __hmul2(*reinterpret_cast<const __half2*>(&h45), dh2);
+      *reinterpret_cast<__half2*>(&h67) = __hmul2(*reinterpret_cast<const __half2*>(&h67), dh2);
+      const int col_base = (st < 2) ? (16 * q + 8 * st) : (64 + 16 * q + 8 * (st - 2));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+      asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};"
+                   :: "l"(dst_row + col_base), "r"(h01), "r"(h23), "r"(h45), "r"(h67));
+#else
+      *reinterpret_cast<uint4*>(dst_row + col_base) = make_uint4(h01, h23, h45, h67);
+#endif
+    }
+  }
+}
+
+template <int VTYPE>
+__global__ void __launch_bounds__(256, 6) pf_deq_vtq_canon_experts_rot_f16_kernel(
+    const uint64_t* __restrict__ eptr_act, int64_t w_off, int64_t row_bytes,
+    int M, int nb, int nb_shift, __half* __restrict__ dst_f16) {
+  constexpr int BB = quant::vtq::Traits<VTYPE>::kBlockBytes;
+  __shared__ uint8_t sm_w[8][BB + 16];
+  const int g = static_cast<int>(blockIdx.y);
+  const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+  const uint8_t* base = reinterpret_cast<const uint8_t*>(eptr_act[g]) + w_off;
+  __half* dst_g = dst_f16 + static_cast<int64_t>(g) * static_cast<int64_t>(M) * static_cast<int64_t>(nb << 7);
+  const int expert_blks = M * nb;
+  const int stride = static_cast<int>(gridDim.x) * 8;
+  const int nb_mask = nb - 1;
+  const bool pow2_nb = (nb_shift >= 0);
+  for (int bi = static_cast<int>(blockIdx.x) * 8 + warp; bi < expert_blks; bi += stride) {
+    const int row = pow2_nb ? (bi >> nb_shift) : (bi / nb);
+    const int b   = pow2_nb ? (bi & nb_mask) : (bi - row * nb);
+    const uint8_t* blk = base + static_cast<int64_t>(row) * row_bytes + static_cast<int64_t>(b) * BB;
+    for (int i = lane * 2; i < BB; i += 64)
+      *reinterpret_cast<uint16_t*>(sm_w[warp] + i) = __ldg(reinterpret_cast<const uint16_t*>(blk + i));
+    __syncwarp();
+    if (lane < 4) {
+      const float d = quant::vtq::f16_to_f32(quant::vtq::rd_u16_le(sm_w[warp]));
+      const __half dh = __float2half_rn(d);
+      const __half2 dh2 = __halves2half2(dh, dh);
+      uint32_t mw[8];
+      quant::vtq::decode_slice_canonical<VTYPE>(sm_w[warp] + 2, lane, mw);
+      __half* dst = dst_g + static_cast<int64_t>(bi) * 128;
+      for (int st = 0; st < 4; ++st) {
+        uint32_t h01, h23, h45, h67;
+        quant::vtq::bytes4_to_half2x2_0x6000(mw[2 * st],     h01, h23);
+        quant::vtq::bytes4_to_half2x2_0x6000(mw[2 * st + 1], h45, h67);
+        *reinterpret_cast<__half2*>(&h01) = __hmul2(*reinterpret_cast<const __half2*>(&h01), dh2);
+        *reinterpret_cast<__half2*>(&h23) = __hmul2(*reinterpret_cast<const __half2*>(&h23), dh2);
+        *reinterpret_cast<__half2*>(&h45) = __hmul2(*reinterpret_cast<const __half2*>(&h45), dh2);
+        *reinterpret_cast<__half2*>(&h67) = __hmul2(*reinterpret_cast<const __half2*>(&h67), dh2);
+        const int col = (st < 2) ? (16 * lane + 8 * st) : (64 + 16 * lane + 8 * (st - 2));
+        *reinterpret_cast<uint4*>(dst + col) = make_uint4(h01, h23, h45, h67);
+      }
+    }
+    __syncwarp();
+  }
+}
+
 static void launch_deq_fitq_experts_rot_f16(uint32_t ftype, const uint64_t* eptr_act, int64_t w_off,
                                             int64_t row_bytes, int n_act, int M, int K,
                                             __half* dst_f16, cudaStream_t s,
@@ -4335,6 +4442,39 @@ static void launch_deq_fitq_experts_rot_f16(uint32_t ftype, const uint64_t* eptr
   if (nb > 0 && (nb & (nb - 1)) == 0) {
     nb_shift = 0;
     while ((1 << nb_shift) < nb) ++nb_shift;
+  }
+  if (quant::vtq::is_vtq(static_cast<int>(ftype))) {
+    const int eff_sub_m = (sub_M > 0) ? sub_M : M;
+    if (fitq_sp && ((M % 8) == 0) && ((eff_sub_m % 8) == 0)) {
+      const int total_tiles = (M >> 3) * nb;
+      const unsigned gx = static_cast<unsigned>(std::clamp<int>((total_tiles + 7) / 8, 1, 65535));
+      const dim3 grid_qp(gx, static_cast<unsigned>(n_act));
+      switch (static_cast<int>(ftype)) {
+#define XVTQ_PF_QP(T)                                                                            \
+  case T:                                                                                        \
+    pf_deq_vtq_qp_experts_rot_f16_kernel<T><<<grid_qp, 256, 0, s>>>(                              \
+        eptr_act, w_off, mat_stride, eff_sub_m, M, nb, nb_shift, dst_f16);                       \
+    return;
+        XVTQ_PF_QP(quant::vtq::kVTQ_T2) XVTQ_PF_QP(quant::vtq::kVTQ_T2P5) XVTQ_PF_QP(quant::vtq::kVTQ_T3)
+        XVTQ_PF_QP(quant::vtq::kVTQ_T3P5) XVTQ_PF_QP(quant::vtq::kVTQ_T4) XVTQ_PF_QP(quant::vtq::kVTQ_T5)
+#undef XVTQ_PF_QP
+        default: break;
+      }
+    }
+    const int expert_blks = M * nb;
+    const unsigned gx = static_cast<unsigned>(std::clamp<int>((expert_blks + 7) / 8, 1, 65535));
+    const dim3 grid_cn(gx, static_cast<unsigned>(n_act));
+    switch (static_cast<int>(ftype)) {
+#define XVTQ_PF_CN(T)                                                                            \
+  case T:                                                                                        \
+    pf_deq_vtq_canon_experts_rot_f16_kernel<T><<<grid_cn, 256, 0, s>>>(                           \
+        eptr_act, w_off, row_bytes, M, nb, nb_shift, dst_f16);                                   \
+    return;
+      XVTQ_PF_CN(quant::vtq::kVTQ_T2) XVTQ_PF_CN(quant::vtq::kVTQ_T2P5) XVTQ_PF_CN(quant::vtq::kVTQ_T3)
+      XVTQ_PF_CN(quant::vtq::kVTQ_T3P5) XVTQ_PF_CN(quant::vtq::kVTQ_T4) XVTQ_PF_CN(quant::vtq::kVTQ_T5)
+#undef XVTQ_PF_CN
+      default: fail("prefill: unsupported VTQ type {} in cuBLAS MoE dequant", ftype);
+    }
   }
   const int expert_blks = M * nb;
   const unsigned gx = static_cast<unsigned>(std::clamp<int>((expert_blks + 7) / 8, 1, 65535));
@@ -4390,7 +4530,7 @@ static void launch_deq_fitq_experts_rot_f16(uint32_t ftype, const uint64_t* eptr
 
 __global__ void __launch_bounds__(256, 4) pf_fitq_cublas_silu_rot_f16_kernel(
     const __half* __restrict__ gu_f16, const int32_t* __restrict__ order,
-    const int32_t* __restrict__ n_tiles, int npos, int ff, __half* __restrict__ h_f16) {
+    const int32_t* __restrict__ n_tiles, int npos, int ff, __half* __restrict__ h_f16, bool vtq_rot = false) {
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -4412,7 +4552,8 @@ __global__ void __launch_bounds__(256, 4) pf_fitq_cublas_silu_rot_f16_kernel(
     float v1 = __fdividef(g01.y, 1.0f + __expf(-g01.y)) * u01.y;
     float v2 = __fdividef(g23.x, 1.0f + __expf(-g23.x)) * u23.x;
     float v3 = __fdividef(g23.y, 1.0f + __expf(-g23.y)) * u23.y;
-    pf_fwht128_sign_reg(v0, v1, v2, v3, lane);
+    if (vtq_rot) quant::vtq::rot128_2x64_in_reg(v0, v1, v2, v3, lane);
+    else pf_fwht128_sign_reg(v0, v1, v2, v3, lane);
     const __half2 h01 = __floats2half2_rn(v0, v1);
     const __half2 h23 = __floats2half2_rn(v2, v3);
     reinterpret_cast<uint2*>(h_row + b * 128)[lane] = make_uint2(
@@ -5018,7 +5159,9 @@ bool pf_fitq_cublas_moe_available(int dev, int cc_major, uint32_t t_gu, uint32_t
   if (pf_tpep_device_shared(dev)) return false;
   if (n_f <= 0 || n_local <= 0 || n_local > 512 || H <= 0 || ff <= 0 || k_keep <= 0 || npos <= 0) return false;
   if ((H & 127) != 0 || (ff & 127) != 0) return false;
-  if (!quant::fitq::is_fitq(static_cast<int>(t_gu)) || !quant::fitq::is_fitq(static_cast<int>(t_down))) return false;
+  const bool gu_rot_ok = quant::fitq::is_fitq(static_cast<int>(t_gu)) || quant::vtq::is_vtq(static_cast<int>(t_gu));
+  const bool dn_rot_ok = quant::fitq::is_fitq(static_cast<int>(t_down)) || quant::vtq::is_vtq(static_cast<int>(t_down));
+  if (!gu_rot_ok || !dn_rot_ok) return false;
   if (!pf_fitq_cublas_env_on() || n_f < 64) return false;
   if (!g_cublas_api.load() || !g_cublas_api.gemm_grouped_batched_ex_fn) return false;
   auto& D = g_cublas_dev[dev];
@@ -5054,7 +5197,8 @@ bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
   VX_CK(cudaMemcpyAsync(S.h_off, off, static_cast<size_t>(n_local) * sizeof(int32_t), cudaMemcpyDeviceToHost, s));
   VX_CK(cudaMemcpyAsync(S.h_eptr, eptr + ep_lo, static_cast<size_t>(n_local) * sizeof(uint64_t), cudaMemcpyDeviceToHost, s));
   pf_fitq_cublas_gather_rot_f16_kernel<<<(npos + 7) / 8, 256, 0, s>>>(
-      raw_x, raw_ldx, order, n_tiles, npos, cells, H, k_keep, S.x_f16, S.inv_pos);
+      raw_x, raw_ldx, order, n_tiles, npos, cells, H, k_keep, S.x_f16, S.inv_pos,
+      quant::vtq::is_vtq(static_cast<int>(t_gu)));
   VX_CK(cudaStreamSynchronize(s));
 
   int n_act = 0;
@@ -5136,7 +5280,8 @@ bool pf_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
   }
 
   pf_fitq_cublas_silu_rot_f16_kernel<<<(npos + 7) / 8, 256, 0, s>>>(
-      reinterpret_cast<const __half*>(S.gu_f32), order, n_tiles, npos, ff, S.h_f16);
+      reinterpret_cast<const __half*>(S.gu_f32), order, n_tiles, npos, ff, S.h_f16,
+      quant::vtq::is_vtq(static_cast<int>(t_down)));
 
   int g = 0;
   for (int e = 0; e < n_local; ++e) {

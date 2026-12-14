@@ -700,10 +700,13 @@ namespace vx::offload {
       if (!ssd_pf_on) D.pred_mode = 0;
       if (cfg.fitq_sp_allowed && !cfg.uma_zerocopy) {
         for (auto& lw : L) {
-          if (!lw.lane_from_canon && quant::fitq::is_fitq(static_cast<int>(lw.t_gu)) &&
+          if (!lw.lane_from_canon &&
+              (quant::fitq::is_fitq(static_cast<int>(lw.t_gu)) ||
+               (quant::vtq::is_vtq(static_cast<int>(lw.t_gu)) && (FF % 8) == 0)) &&
               (H % 128) == 0 && (lw.slab_gu % 8) == 0)
             lw.fitq_sp_gu = true;
-          if (quant::fitq::is_fitq(static_cast<int>(lw.t_down)) &&
+          if ((quant::fitq::is_fitq(static_cast<int>(lw.t_down)) ||
+               (quant::vtq::is_vtq(static_cast<int>(lw.t_down)) && (H % 8) == 0)) &&
               (FF % 128) == 0 && (lw.slab_gu % 8) == 0)
             lw.fitq_sp_dn = true;
         }
@@ -713,7 +716,8 @@ namespace vx::offload {
       const int total_model_layers = cfg.n_model_layers > 0 ? cfg.n_model_layers : NL;
       bool any_fitq_layer = false;
       for (const auto& lw : L) {
-        if (quant::fitq::is_fitq(static_cast<int>(lw.t_gu)) || quant::fitq::is_fitq(static_cast<int>(lw.t_down))) {
+        if (quant::fitq::is_fitq(static_cast<int>(lw.t_gu)) || quant::fitq::is_fitq(static_cast<int>(lw.t_down)) ||
+            quant::vtq::is_vtq(static_cast<int>(lw.t_gu)) || quant::vtq::is_vtq(static_cast<int>(lw.t_down))) {
           any_fitq_layer = true;
           break;
         }
@@ -1373,8 +1377,8 @@ namespace vx::offload {
     const bool fitq_simd_isa = cpu::is_x86_simd(cpu::select_isa()) && cfg.cpu.accum != cpu::Accum::F64 &&
                                (H > 0) && ((H % 128) == 0);
     for (int l = 0; l < NL; ++l) {
-      const bool gu_fitq = quant::fitq::is_fitq(static_cast<int>(L[l].t_gu));
-      const bool dn_fitq = quant::fitq::is_fitq(static_cast<int>(L[l].t_down));
+      const bool gu_fitq = quant::fitq::is_fitq(static_cast<int>(L[l].t_gu)) || quant::vtq::is_vtq(static_cast<int>(L[l].t_gu));
+      const bool dn_fitq = quant::fitq::is_fitq(static_cast<int>(L[l].t_down)) || quant::vtq::is_vtq(static_cast<int>(L[l].t_down));
       if (!gu_fitq && !dn_fitq) continue;
       bool dn_chunks_ok = true;
       if (dn_fitq) {

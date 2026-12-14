@@ -707,6 +707,46 @@ void pf_launch(uint32_t type, const PfGemmArgs& a, dim3 grid, cudaStream_t s) {
       default: break;
     }
   }
+  if (quant::vtq::is_vtq(static_cast<int>(type))) {
+    if (a.K <= 0 || (a.K % 128) != 0 || a.M <= 0)
+      fail("prefill: {} requires K % 128 == 0 and M > 0, got {} x {}", ggml_type_name(type), a.M, a.K);
+    PfGemmArgs af = a;
+    dim3 gf = grid;
+    const bool use_hilo = af.hilo && af.xl;
+    const int cc = pf_device_cc();
+    if (af.tiles) {
+      int dev = 0;
+      if (cudaGetDevice(&dev) == cudaSuccess) pf_tpep_cublas_invalidate_x(dev);
+    }
+    switch (type) {
+#define XPFV_T64(T)                                                                                                  \
+  case T:                                                                                                            \
+    if (use_hilo ? vx::arch::try_launch_pf_vtq<T, true>(af, gf, s, cc)                                               \
+                 : vx::arch::try_launch_pf_vtq<T, false>(af, gf, s, cc)) {                                           \
+      VX_CK(cudaGetLastError());                                                                                     \
+      return;                                                                                                        \
+    }                                                                                                                \
+    break;
+      XPFV_T64(T_VTQ_T2) XPFV_T64(T_VTQ_T2P5) XPFV_T64(T_VTQ_T3) XPFV_T64(T_VTQ_T3P5) XPFV_T64(T_VTQ_T4)
+      XPFV_T64(T_VTQ_T5)
+#undef XPFV_T64
+      default: break;
+    }
+    if (af.fitq_prerot != 0)
+      fail("prefill: fitq_prerot set without active T64 kernel for {}", ggml_type_name(type));
+    if (af.tiles && af.n_tiles && pf_tpep_is_t64_ntiles(af.n_tiles)) pf_tpep_split_t64_to_t32(af, gf, s);
+    switch (type) {
+#define XPFV(T)                                                                                                      \
+  case T:                                                                                                            \
+    if (use_hilo) pf_gemm_vtq_kernel<T, true><<<gf, kPfThreads, 0, s>>>(af);                                         \
+    else pf_gemm_vtq_kernel<T, false><<<gf, kPfThreads, 0, s>>>(af);                                                 \
+    VX_CK(cudaGetLastError());                                                                                       \
+    return;
+      XPFV(T_VTQ_T2) XPFV(T_VTQ_T2P5) XPFV(T_VTQ_T3) XPFV(T_VTQ_T3P5) XPFV(T_VTQ_T4) XPFV(T_VTQ_T5)
+#undef XPFV
+      default: break;
+    }
+  }
   if (lane::is_nl3(static_cast<int>(type)) || lane::is_nl4(static_cast<int>(type))) {
     if (a.K != quant::nl3::kCols || a.M <= 0 || a.M % 4)
       fail("prefill: {} rows are {} wide in groups of 4, got {} rows x {}", ggml_type_name(type), quant::nl3::kCols, a.M, a.K);

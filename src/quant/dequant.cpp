@@ -35,6 +35,7 @@
 #include "quant/nl3.h"
 #include "quant/nl4.h"
 #include "quant/nvfp4.h"
+#include "quant/vtq.h"
 
 namespace vx::quant {
 namespace {
@@ -477,6 +478,8 @@ bool dequant_supported(uint32_t t) {
     case GgmlType::MXFP4: case GgmlType::GGML_NVFP4: case GgmlType::NVFP4: case GgmlType::NVFP3:
     case GgmlType::FITQ_T2: case GgmlType::FITQ_T2P5: case GgmlType::FITQ_T3:
     case GgmlType::FITQ_T3P5: case GgmlType::FITQ_T4: case GgmlType::FITQ_T5:
+    case GgmlType::VTQ_T2: case GgmlType::VTQ_T2P5: case GgmlType::VTQ_T3:
+    case GgmlType::VTQ_T3P5: case GgmlType::VTQ_T4: case GgmlType::VTQ_T5:
       return true;
     default:
       return false;
@@ -541,6 +544,12 @@ void dequant_row(uint32_t t, const uint8_t* src, float* dst, int64_t n) {
     case GgmlType::FITQ_T3P5: fn = fitq::dequant_block_fitq_t3p5; break;
     case GgmlType::FITQ_T4: fn = fitq::dequant_block_fitq_t4; break;
     case GgmlType::FITQ_T5: fn = fitq::dequant_block_fitq_t5; break;
+    case GgmlType::VTQ_T2: fn = vtq::dequant_block_vtq_t2; break;
+    case GgmlType::VTQ_T2P5: fn = vtq::dequant_block_vtq_t2p5; break;
+    case GgmlType::VTQ_T3: fn = vtq::dequant_block_vtq_t3; break;
+    case GgmlType::VTQ_T3P5: fn = vtq::dequant_block_vtq_t3p5; break;
+    case GgmlType::VTQ_T4: fn = vtq::dequant_block_vtq_t4; break;
+    case GgmlType::VTQ_T5: fn = vtq::dequant_block_vtq_t5; break;
     default: fail("dequant: type {} not supported", ggml_type_name(t));
   }
   for (int64_t i = 0; i < nb; ++i) fn(src + i * bb, dst + i * be);

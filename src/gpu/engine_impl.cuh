@@ -995,8 +995,9 @@ struct Engine::Impl {
       w->row_bytes = static_cast<int64_t>(rb);
       if (!gemv_supported(static_cast<int>(t->type))) fail("gpu: {} has format {} (no GEMV)", t->name, ggml_type_name(t->type));
       if (w->ncols % 32) fail("gpu: {} has {} columns (not a multiple of 32)", t->name, w->ncols);
-      if (static_cast<int>(t->type) >= T_FITQ_T2 && static_cast<int>(t->type) <= T_FITQ_T5) {
-        if (w->ncols % 128) fail("gpu: {} has {} columns (FITQ requires a multiple of 128)", t->name, w->ncols);
+      if ((static_cast<int>(t->type) >= T_FITQ_T2 && static_cast<int>(t->type) <= T_FITQ_T5) ||
+          (static_cast<int>(t->type) >= T_VTQ_T2 && static_cast<int>(t->type) <= T_VTQ_T5)) {
+        if (w->ncols % 128) fail("gpu: {} has {} columns (FITQ/VTQ requires a multiple of 128)", t->name, w->ncols);
         has_fitq_dense = true;
       }
     }
@@ -2770,10 +2771,13 @@ struct Engine::Impl {
     if (fitq_sp_ok) {
       for (auto& lw : L) {
         const int eff_ff = lw.exp_ff > 0 ? lw.exp_ff : D.ff;
-        if (!lw.lane_from_canon && quant::fitq::is_fitq(static_cast<int>(lw.t_gu)) &&
+        if (!lw.lane_from_canon &&
+            (quant::fitq::is_fitq(static_cast<int>(lw.t_gu)) ||
+             (quant::vtq::is_vtq(static_cast<int>(lw.t_gu)) && (eff_ff % 8) == 0)) &&
             (D.H % 128) == 0 && (lw.slab_gu % 8) == 0)
           lw.fitq_sp_gu = true;
-        if (quant::fitq::is_fitq(static_cast<int>(lw.t_down)) &&
+        if ((quant::fitq::is_fitq(static_cast<int>(lw.t_down)) ||
+             (quant::vtq::is_vtq(static_cast<int>(lw.t_down)) && (D.H % 8) == 0)) &&
             (eff_ff % 128) == 0 && (lw.slab_gu % 8) == 0)
           lw.fitq_sp_dn = true;
       }
@@ -3127,6 +3131,7 @@ struct Engine::Impl {
       VX_PF_SMEM_CASE(T_NVFP3)
 #undef VX_PF_SMEM_CASE
       case T_FITQ_T2: case T_FITQ_T2P5: case T_FITQ_T3: case T_FITQ_T3P5: case T_FITQ_T4: case T_FITQ_T5:
+      case T_VTQ_T2: case T_VTQ_T2P5: case T_VTQ_T3: case T_VTQ_T3P5: case T_VTQ_T4: case T_VTQ_T5:
         return 0;
       default: return std::numeric_limits<size_t>::max();
     }
@@ -3840,14 +3845,15 @@ struct Engine::Impl {
     kern::hc3::launch_fused_route_prep(
         R, d_hdr, rlog, shl, l, vram_ptr, 0, D.n_expert,
         chosen, wts, sg, cell_ptr, stats, hc3_sc[0], mixed, D, s,
-        vx::quant::fitq::is_fitq(static_cast<int>(w.t_gu)), true, rp_gum == 2, shg_w, shg_type);
+        vx::quant::fitq::is_fitq(static_cast<int>(w.t_gu)), true, rp_gum == 2, shg_w, shg_type,
+        vx::quant::vtq::is_vtq(static_cast<int>(w.t_gu)));
     ck();
     return true;
   }
   void launch_moe_shared_work(const LayerW& w, int fs, int R, bool run_down) {
     bool gu_fused = false;
 #if defined(CX_ARCH_PACK_VOLTA)
-    if (R == 1 && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance) {
+    if (R >= 1 && R <= 16 && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance) {
       const int dt_g = w.gate_sh.dense_q8s ? T_Q8S : static_cast<int>(w.gate_sh.type);
       const int dt_u = w.up_sh.dense_q8s ? T_Q8S : static_cast<int>(w.up_sh.type);
       gu_fused = dense::try_launch_shared_gu_silu_q8_r1(
@@ -3855,7 +3861,7 @@ struct Engine::Impl {
           w.gate_sh.d, w.up_sh.d, w.gate_sh.row_bytes, w.up_sh.row_bytes,
           D.H, fs, R, mixed, hs, st);
       if (gu_fused) {
-        (void)need("gemv", w.gate_sh.type, R);
+        (void)need("gemv", w.gate_sh.type, std::min(R, 8));
         ck();
       }
     }
@@ -3934,7 +3940,8 @@ struct Engine::Impl {
           R, d_hdr, rlog, shl, l, d_vram_ptr, 0, D.n_expert,
           chosen, wts, sg, cell_ptr, stats, hc3_sc[0], mixed, D, st,
           vx::quant::fitq::is_fitq(static_cast<int>(w.t_gu)), true, rp_gum == 2,
-          fuse_shg ? w.shg.d : nullptr, fuse_shg ? static_cast<int>(w.shg.type) : T_F32);
+          fuse_shg ? w.shg.d : nullptr, fuse_shg ? static_cast<int>(w.shg.type) : T_F32,
+          vx::quant::vtq::is_vtq(static_cast<int>(w.t_gu)));
       ck();
       fused_rp = true;
     }
@@ -3990,7 +3997,8 @@ struct Engine::Impl {
     const int base_gu = kern::lane::base(gu_type);
     const bool gu_q8_dis = (base_gu == T_Q8_0) && !kern::hc3::q8_on();
     const bool gu_nvfp4_dis = (base_gu == T_MXFP4 || base_gu == T_NVFP4) && !kern::hc3::nvfp4_on();
-    const int gum = (!gu_q8_dis && !gu_nvfp4_dis && ((gu_mask >> base_gu) & 1ull)) ? gsel : 0;
+    const bool gu_bit_on = quant::vtq::is_vtq(base_gu) ? true : ((base_gu >= 0 && base_gu < 64) && ((gu_mask >> base_gu) & 1ull));
+    const int gum = (!gu_q8_dis && !gu_nvfp4_dis && gu_bit_on) ? gsel : 0;
     if (gum == 0) return false;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) dev = 0;
@@ -4020,13 +4028,18 @@ struct Engine::Impl {
     bps_imma = std::clamp(bps_imma, 1, max_bps);
     const int rows = cells / d.n_used;
     const bool gu_fitq = quant::fitq::is_fitq(gu_type) && ((d.H % 128) == 0);
-    const int64_t nx = gu_fitq ? 0 : (static_cast<int64_t>(rows) * d.H);
+    const bool gu_vtq = quant::vtq::is_vtq(gu_type) && ((d.H % 128) == 0);
+    const int64_t nx = (gu_fitq || gu_vtq) ? 0 : (static_cast<int64_t>(rows) * d.H);
     kern::hc3::prep_kernel<<<1 + static_cast<unsigned>((nx + 255) / 256), 256, 0, s>>>(
         hdr, cp, cells, d.n_used, sc.groups, x, nx, sc.xq, gum == 2 ? sc.xq2 : nullptr);
     if (gu_fitq) {
       const unsigned qblks = static_cast<unsigned>((static_cast<int64_t>(rows) * (d.H / 128) + 7) / 8);
       kern::fitq_k::fitq_hc3_quant_x_kernel<<<qblks, 256, 0, s>>>(
           hdr, x, d.H, rows, reinterpret_cast<kern::fitq_k::FitqAct128*>(sc.xq));
+    } else if (gu_vtq) {
+      const unsigned qblks = static_cast<unsigned>((static_cast<int64_t>(rows) * (d.H / 128) + 7) / 8);
+      kern::vtq_k::vtq_hc3_quant_x_kernel<<<qblks, 256, 0, s>>>(
+          hdr, x, d.H, rows, reinterpret_cast<kern::vtq_k::VtqAct128*>(sc.xq));
     }
     kern::hc3::Layout lay{slab, 2 * slab, slab / d.ff, down_row, d.ff, d.H, kern::lane::base(gu_type), 0};
     const kern::hc3::Groups* G = sc.groups;
@@ -4068,6 +4081,29 @@ struct Engine::Impl {
       VX_HC3_FQ_CASE(T_FITQ_T2) VX_HC3_FQ_CASE(T_FITQ_T2P5) VX_HC3_FQ_CASE(T_FITQ_T3)
       VX_HC3_FQ_CASE(T_FITQ_T3P5) VX_HC3_FQ_CASE(T_FITQ_T4) VX_HC3_FQ_CASE(T_FITQ_T5)
 #undef VX_HC3_FQ_CASE
+#define VX_HC3_VQ_CASE(T)                                                                                            \
+  case T:                                                                                                            \
+    if (fitq_sp_gu && ((lay.n_ff % 8) == 0)) {                                                                       \
+      if (rows <= 2)                                                                                                 \
+        kern::vtq_k::vtq_hc3_gulop_sk4_r1_kernel<T><<<static_cast<unsigned>(3 * sms), 256, 0, s>>>(                  \
+            G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok,                                                      \
+            reinterpret_cast<const kern::vtq_k::VtqAct128*>(sc.xq), lay.up_off, lay.n_ff, lay.n_embd,                \
+            sc.gate, sc.up);                                                                                         \
+      else                                                                                                           \
+        kern::vtq_k::vtq_hc3_gulop_qp_kernel<T><<<static_cast<unsigned>(3 * sms), 256, 0, s>>>(                      \
+            G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok,                                                      \
+            reinterpret_cast<const kern::vtq_k::VtqAct128*>(sc.xq), lay.up_off, lay.n_ff, lay.n_embd,                \
+            sc.gate, sc.up);                                                                                         \
+    } else {                                                                                                         \
+      kern::vtq_k::vtq_hc3_gulop_canon_kernel<T><<<nb, 256, 0, s>>>(                                                 \
+          G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok,                                                        \
+          reinterpret_cast<const kern::vtq_k::VtqAct128*>(sc.xq), lay.up_off, lay.gu_row, lay.n_ff, lay.n_embd,      \
+          sc.gate, sc.up);                                                                                           \
+    }                                                                                                                \
+    break;
+      VX_HC3_VQ_CASE(T_VTQ_T2) VX_HC3_VQ_CASE(T_VTQ_T2P5) VX_HC3_VQ_CASE(T_VTQ_T3)
+      VX_HC3_VQ_CASE(T_VTQ_T3P5) VX_HC3_VQ_CASE(T_VTQ_T4) VX_HC3_VQ_CASE(T_VTQ_T5)
+#undef VX_HC3_VQ_CASE
       default: fail("hc3: no gulop kernel for ggml type {}", gu_type);
     }
     const unsigned sw_blocks = static_cast<unsigned>((static_cast<int64_t>(cells) * d.ff + 255) / 256);

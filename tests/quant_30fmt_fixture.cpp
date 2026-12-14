@@ -177,6 +177,12 @@ void build_synthetic_matrix(uint32_t ftype, int nrows, int ncols, std::mt19937& 
         case T_FITQ_T3P5:
         case T_FITQ_T4:
         case T_FITQ_T5:
+        case T_VTQ_T2:
+        case T_VTQ_T2P5:
+        case T_VTQ_T3:
+        case T_VTQ_T3P5:
+        case T_VTQ_T4:
+        case T_VTQ_T5:
           put_u16(b, static_cast<uint16_t>(0x2000u + ((r * 31 + blk * 17) & 0x03ffu)));
           break;
         case T_IQ2_S:

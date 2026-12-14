@@ -110,7 +110,10 @@ struct DraftReq {
 bool propose_chain(Session* s, const DraftReq& req,
                    std::vector<int32_t>& out_tokens,
                    std::vector<float>& out_q,
-                   double* out_ms);
+                   double* out_ms,
+                   std::vector<DmtpFreeSlotBranch>* out_branches = nullptr,
+                   int max_verify_rows = 16,
+                   int max_save_branches = 0);
 
 // Multi-slot batched standalone DFlash2 (N = 1..16 concurrent requests in ONE GPU pass).
 // When out_topi != nullptr, emits top-16 candidate token IDs per position ([slot][m * 16 + r]) for grammar-guided drafting.
@@ -120,7 +123,10 @@ bool propose_standalone_batch(Session* s, const std::vector<DraftReq>& reqs,
                               std::vector<std::vector<float>>& out_q,
                               std::vector<uint8_t>& out_handled,
                               double* out_ms,
-                              std::vector<std::vector<int32_t>>* out_topi = nullptr);
+                              std::vector<std::vector<int32_t>>* out_topi = nullptr,
+                              std::vector<DmtpFreeSlotBranch>* out_branches0 = nullptr,
+                              int max_verify_rows = 16,
+                              int max_save_branches = 0);
 
 // 4+1 Async MTP + DFlash2 Collaborative Handoff:
 // Called mid-chain after MTP has drafted `mtp_len` tokens (`mtp_toks[0..mtp_len-1]` after `root_token`).
