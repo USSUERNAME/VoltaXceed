@@ -7,6 +7,7 @@
 #include "serve/ollama.h"
 #include "serve/openai.h"
 #include "serve/sched.h"
+#include "serve/selection_opts.h"
 #include "serve/tokenizer.h"
 #include "spec/dmtp_policy.h"
 
@@ -820,6 +821,24 @@ void test_parse_util_and_env_registry() {
   }
   check(seen.size() == vx::kPublicEnvVars.size() && seen.size() >= 45, "env registry populated");
   check(api_key_secret, "VX_API_KEY must be marked secret for redaction");
+
+  // Validate shared Selection builder (`vx serve` + `vx bench`) batch-invariance propagation
+  {
+    const auto s_def = vx::serve::build_serve_selection({});
+    check(!s_def.require_batch_invariance, "default selection leaves require_batch_invariance off");
+
+    const auto s_ci = vx::serve::build_serve_selection({{"check-invariance", "1"}});
+    check(s_ci.require_batch_invariance, "--check-invariance enables require_batch_invariance");
+
+    const auto s_chk = vx::serve::build_serve_selection({{"check", "1"}});
+    check(s_chk.require_batch_invariance, "--check enables require_batch_invariance");
+
+    const auto s_rep = vx::serve::build_serve_selection({{"reproducible", "1"}});
+    check(s_rep.require_batch_invariance, "--reproducible enables require_batch_invariance");
+
+    const auto s_topt = vx::serve::build_serve_selection({{"track-opt", "s2:foo=1|s3:bar=0,repro=1"}});
+    check(s_topt.require_batch_invariance, "--track-opt s3:...repro=1 enables require_batch_invariance");
+  }
 }
 
 }  // namespace

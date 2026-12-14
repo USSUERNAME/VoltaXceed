@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <format>
 #include <limits>
 #include <new>
@@ -41,6 +42,44 @@ void safe_on_done(Sink* s, Finish f, const Usage& u, const std::string& err) noe
     s->on_done(f, u, err);
   } catch (...) {
   }
+}
+
+int cap_multi_spec_fair(int fair_in, int m_act, int tot_rows, int mm, bool is_offload,
+                        bool repro, const BackendInfo& bi) {
+  int f = fair_in;
+  if (!repro && (mm == 1 || (mm < 0 && bi.drafter)) && m_act >= 2) {
+    const char* s_ms = std::getenv("VX_SERVE_MULTI_SPEC");
+    const bool ms_explicit_off = (s_ms && *s_ms && std::atoi(s_ms) == 0);
+    const bool ms_explicit_on = (s_ms && *s_ms && std::atoi(s_ms) != 0);
+    const double f_res = bi.expert_residency;
+    const char* s_d2 = std::getenv("VX_DFLASH2_MODEL");
+    const bool d2_batch_on = (s_d2 && *s_d2);
+    if (!is_offload && (bi.tp_ep || d2_batch_on || (f_res >= 0.95 && !ms_explicit_off))) {
+      static const int env_f2 = [] {
+        const char* s = std::getenv("VX_TPEP_FAIR_M2");
+        return (s && *s) ? std::atoi(s) : -1;
+      }();
+      static const int env_f4 = [] {
+        const char* s = std::getenv("VX_TPEP_FAIR_M4");
+        return (s && *s) ? std::atoi(s) : -1;
+      }();
+      static const int env_f8 = [] {
+        const char* s = std::getenv("VX_TPEP_FAIR_M8");
+        return (s && *s) ? std::atoi(s) : -1;
+      }();
+      const int d2_b_cap = d2_batch_on ? std::clamp(1 + bi.auto_draft_nodes, 8, 16) : 4;
+      const int f2 = (env_f2 >= 0) ? env_f2 : d2_b_cap;
+      const int f4 = (env_f4 >= 0) ? env_f4 : d2_b_cap;
+      const int f8 = (env_f8 >= 0) ? env_f8 : (d2_batch_on ? d2_b_cap : 2);
+      const int cap = (m_act == 2) ? f2 : (m_act <= 4 ? f4 : f8);
+      if (cap > 0) f = std::min(f, cap);
+    } else if (m_act >= 3) {
+      const bool allow_d1 = (!is_offload && ((ms_explicit_on ? m_act <= 8 : m_act <= 4) && tot_rows >= 2 * m_act)) ||
+                            (ms_explicit_on && f_res >= 0.80 && m_act <= 4 && tot_rows >= 8);
+      f = allow_d1 ? std::min(f, 2) : 1;
+    }
+  }
+  return f;
 }
 }  // namespace
 
@@ -2271,39 +2310,7 @@ void Scheduler::decode_window_sync() {
   for (int i = 0; i < m; ++i) {
     Req* r = dec[static_cast<size_t>(i)];
     if (used >= rows) break;
-    int fair = (rows - used) / (m - i);
-    if (!c_.reproducible && (multi_mode == 1 || (multi_mode < 0 && b_.info().drafter)) && m >= 2) {
-      const char* s_ms = std::getenv("VX_SERVE_MULTI_SPEC");
-      const bool ms_explicit_off = (s_ms && *s_ms && std::atoi(s_ms) == 0);
-      const bool ms_explicit_on = (s_ms && *s_ms && std::atoi(s_ms) != 0);
-      const double f_res = b_.info().expert_residency;
-      const char* s_d2 = std::getenv("VX_DFLASH2_MODEL");
-      const bool d2_batch_on = (s_d2 && *s_d2);
-      if (!offload && (b_.info().tp_ep || d2_batch_on || (f_res >= 0.95 && !ms_explicit_off))) {
-        static const int env_f2 = [] {
-          const char* s = std::getenv("VX_TPEP_FAIR_M2");
-          return (s && *s) ? std::atoi(s) : -1;
-        }();
-        static const int env_f4 = [] {
-          const char* s = std::getenv("VX_TPEP_FAIR_M4");
-          return (s && *s) ? std::atoi(s) : -1;
-        }();
-        static const int env_f8 = [] {
-          const char* s = std::getenv("VX_TPEP_FAIR_M8");
-          return (s && *s) ? std::atoi(s) : -1;
-        }();
-        const int d2_b_cap = d2_batch_on ? std::clamp(1 + b_.info().auto_draft_nodes, 8, 16) : 4;
-        const int f2 = (env_f2 >= 0) ? env_f2 : d2_b_cap;
-        const int f4 = (env_f4 >= 0) ? env_f4 : d2_b_cap;
-        const int f8 = (env_f8 >= 0) ? env_f8 : (d2_batch_on ? d2_b_cap : 2);
-        const int cap = (m == 2) ? f2 : (m <= 4 ? f4 : f8);
-        if (cap > 0) fair = std::min(fair, cap);
-      } else if (m >= 3) {
-        const bool allow_d1 = (!offload && ((ms_explicit_on ? m <= 8 : m <= 4) && rows >= 2 * m)) ||
-                              (ms_explicit_on && f_res >= 0.80 && m <= 4 && rows >= 8);
-        fair = allow_d1 ? std::min(fair, 2) : 1;
-      }
-    }
+    int fair = cap_multi_spec_fair((rows - used) / (m - i), m, rows, multi_mode, offload, c_.reproducible, b_.info());
     const int64_t want = 1 + std::max<int64_t>(0, static_cast<int64_t>(r->g.draft_nodes));
     int need = static_cast<int>(std::min<int64_t>({want, static_cast<int64_t>(rows - used), static_cast<int64_t>(std::max(1, fair))}));
     if (need < 1) continue;
@@ -2436,39 +2443,7 @@ void Scheduler::launch_lane(int lane, int n_decoding) {
   for (int i = 0; i < m; ++i) {
     Req* r = dec[static_cast<size_t>(i)];
     if (taken >= share || used >= rows) break;
-    int fair = (rows - used) / (m - i);
-    if (!c_.reproducible && (multi_mode == 1 || (multi_mode < 0 && b_.info().drafter)) && m >= 2) {
-      const char* s_ms = std::getenv("VX_SERVE_MULTI_SPEC");
-      const bool ms_explicit_off = (s_ms && *s_ms && std::atoi(s_ms) == 0);
-      const bool ms_explicit_on = (s_ms && *s_ms && std::atoi(s_ms) != 0);
-      const double f_res = b_.info().expert_residency;
-      const char* s_d2 = std::getenv("VX_DFLASH2_MODEL");
-      const bool d2_batch_on = (s_d2 && *s_d2);
-      if (!offload && (b_.info().tp_ep || d2_batch_on || (f_res >= 0.95 && !ms_explicit_off))) {
-        static const int env_f2 = [] {
-          const char* s = std::getenv("VX_TPEP_FAIR_M2");
-          return (s && *s) ? std::atoi(s) : -1;
-        }();
-        static const int env_f4 = [] {
-          const char* s = std::getenv("VX_TPEP_FAIR_M4");
-          return (s && *s) ? std::atoi(s) : -1;
-        }();
-        static const int env_f8 = [] {
-          const char* s = std::getenv("VX_TPEP_FAIR_M8");
-          return (s && *s) ? std::atoi(s) : -1;
-        }();
-        const int d2_b_cap = d2_batch_on ? std::clamp(1 + b_.info().auto_draft_nodes, 8, 16) : 4;
-        const int f2 = (env_f2 >= 0) ? env_f2 : d2_b_cap;
-        const int f4 = (env_f4 >= 0) ? env_f4 : d2_b_cap;
-        const int f8 = (env_f8 >= 0) ? env_f8 : (d2_batch_on ? d2_b_cap : 2);
-        const int cap = (m == 2) ? f2 : (m <= 4 ? f4 : f8);
-        if (cap > 0) fair = std::min(fair, cap);
-      } else if (m >= 3) {
-        const bool allow_d1 = (!offload && ((ms_explicit_on ? m <= 8 : m <= 4) && rows >= 2 * m)) ||
-                              (ms_explicit_on && f_res >= 0.80 && m <= 4 && rows >= 8);
-        fair = allow_d1 ? std::min(fair, 2) : 1;
-      }
-    }
+    int fair = cap_multi_spec_fair((rows - used) / (m - i), m, rows, multi_mode, offload, c_.reproducible, b_.info());
     const int64_t want = 1 + std::max<int64_t>(0, static_cast<int64_t>(r->g.draft_nodes));
     int need = static_cast<int>(std::min<int64_t>({want, static_cast<int64_t>(rows - used), static_cast<int64_t>(std::max(1, fair))}));
     if (need < 1) continue;

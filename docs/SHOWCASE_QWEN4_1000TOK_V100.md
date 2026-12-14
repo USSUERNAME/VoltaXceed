@@ -22,7 +22,7 @@
 | Component / 구성요소 | Role / 역할 | Repository / Link |
 | :--- | :--- | :--- |
 | **VoltaXceed** | Standalone C++20/CUDA inference engine dedicated to NVIDIA Volta (`sm_70`: Tesla V100 & Titan V) with `TP-EP` and Dual-GPU `DFlash2-B16` speculative lookahead | [github.com/wjsghk7664/VoltaXceed](https://github.com/wjsghk7664/VoltaXceed) |
-| **VTQ 1.0** | Clean-room Volta (`sm_70`) `8×128` Quadpair Tensor-Core Lattice Quantization codec & multi-GPU GGUF v3 converter (`0-ULP` Direct-`HMMA.884` decode/prefill across `VTQ_T2..T5`) | [github.com/wjsghk7664/VTQ](https://github.com/wjsghk7664/VTQ) |
+| **VTQ 1.0** | Clean-room Volta (`sm_70`) `8×128` Quadpair Tensor-Core Lattice Quantization codec & multi-GPU GGUF v3 converter (`0-ULP` Direct-`HMMA.884` parity on `Qwen4-35B-A3B` `n_ff = 512` and `< 1e-3` max relative error on general `n_ff` shapes across `VTQ_T2..T5`) | [github.com/wjsghk7664/VTQ](https://github.com/wjsghk7664/VTQ) |
 | **VTQ-5.1bpw Model** | Pre-quantized `Qwen4-35B-A3B-KO` GGUF v3 weights (`VTQ_T5` `5.1 bpw`, full `2.2 ~ 5.1 bpw` suite available) | [huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw) |
 | **volta-doctor** | Zero-flash Soft-vBIOS power unlock (`300 W`), per-card Zero-SBE HBM2 silicon-yield cliff prober, and real-time thermal/ECC hardware guard for Tesla V100 (`GV100`) | [github.com/wjsghk7664/volta-doctor](https://github.com/wjsghk7664/volta-doctor) |
 
@@ -98,6 +98,9 @@ ninja -C build-volta vx vx-prefill
 # 2. Download Qwen4-35B-A3B-KO VTQ-5.1bpw weights and the Block-16 DFlash2 drafter
 ./build-volta/vx pull karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw --dir ./models/VTQ-5.1bpw --yes
 ./build-volta/vx pull qwen4-dflash2-b16 --dir ./models/DFlash2-B16 --yes
+
+# 3. Generate 16K & 32K long-context prefill token files (`ctx_4k.tok` is included in the repo)
+python3 ./benchmarks/prompts/qwen4_35b/gen_long_ctx.py
 ```
 
 ### Step 2 — (Optional) Apply `volta-doctor` Per-Card Zero-SBE Safe Unlock

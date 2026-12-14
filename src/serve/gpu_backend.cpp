@@ -48,6 +48,7 @@
 #include "serve/backend.h"
 #include "serve/cli.h"
 #include "serve/engine_hooks.h"
+#include "serve/selection_opts.h"
 #include "serve/sha256.h"
 #include "multi/multi_engine.h"
 #include "multi/split_plan.h"
@@ -400,28 +401,8 @@ class GpuBackend final : public Backend {
     if (c.load_threads < 1) fail("--load-threads {}: expected >= 1", c.load_threads);
     parse_cpu_list(get(eff_opts, "load-cpus", ""), "--load-cpus", c.load_cpus);
     const std::string mode = get(eff_opts, "mode", "default");
-    if (mode != "default" && mode != "exact" && mode != "reproducible") {
-      fail("--mode {}: expected default, exact, or reproducible", mode);
-    }
-    c.sel.mode = mode == "exact" ? kern::Mode::Exact : mode == "reproducible" ? kern::Mode::Reproducible : kern::Mode::Default;
-    c.sel.verify = get(eff_opts, "verify", "0") != "0";
-    kern::validate_selection_csv(get(eff_opts, "opt-in", ""), eff_opts.count("opt-in") > 0,
-                                 get(eff_opts, "disable", ""), eff_opts.count("disable") > 0);
-    if (eff_opts.count("disable")) {
-      c.sel.disable = kern::split_selection_csv(eff_opts.at("disable"), "--disable");
-    } else {
-      c.sel.disable = {c.sel.mode == kern::Mode::Default ? "none" : "*/dense2"};
-    }
-    if (c.sel.mode != kern::Mode::Default && !c.sel.has_disable("*/dense2", false)) {
-      if (c.sel.disable.size() == 1 && c.sel.disable[0] == "none") c.sel.disable[0] = "*/dense2";
-      else c.sel.disable.push_back("*/dense2");
-    }
-    if (eff_opts.count("opt-in")) {
-      c.sel.opt_in = kern::split_selection_csv(eff_opts.at("opt-in"), "--opt-in");
-    }
+    c.sel = build_serve_selection(eff_opts);
     {
-      const bool repro_flag = get(eff_opts, "reproducible", "0") != "0";
-      if (repro_flag) c.sel.require_batch_invariance = true;
       const bool exact_or_repro = c.sel.mode != kern::Mode::Default || c.sel.require_batch_invariance;
       const bool no_relax_flag = get(eff_opts, "no-relax", "0") != "0";
       const double explicit_relax_val = eff_opts.count("relax") ? parse_strict_double(eff_opts.at("relax"), "--relax") : 0.0;
@@ -433,10 +414,6 @@ class GpuBackend final : public Backend {
       const bool opt_in_relax = c.sel.has_opt_in("relax") && !dis_relax;
       if (no_relax_flag && (explicit_relax || explicit_relax_prose || opt_in_relax)) {
         fail("--no-relax cannot be combined with --relax / --relax-prose / --opt-in relax");
-      }
-      if (no_relax_flag && !c.sel.has_disable("relax", false)) {
-        if (c.sel.disable.size() == 1 && c.sel.disable[0] == "none") c.sel.disable[0] = "relax";
-        else c.sel.disable.push_back("relax");
       }
       if (explicit_relax || explicit_relax_prose || opt_in_relax) {
         if (exact_or_repro) {

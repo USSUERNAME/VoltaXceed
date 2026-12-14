@@ -61,6 +61,7 @@ extern char** environ;
 #include "serve/notice.h"
 #include "serve/openai.h"
 #include "serve/sched.h"
+#include "serve/selection_opts.h"
 #include "serve/sha256.h"
 #include "serve/tokenizer.h"
 #include "spec/prose.h"
@@ -249,33 +250,7 @@ Args parse(int argc, char** argv, int from) {
 }
 
 kern::Selection parse_selection(const Args& a) {
-  const std::string mode_str = a.get("mode", "default");
-  if (mode_str != "default" && mode_str != "exact" && mode_str != "reproducible") {
-    fail("--mode {}: expected default, exact, or reproducible", mode_str);
-  }
-  kern::validate_selection_csv(a.get("opt-in", ""), a.has("opt-in"), a.get("disable", ""), a.has("disable"));
-  kern::Selection s;
-  s.mode = mode_str == "exact" ? kern::Mode::Exact
-         : mode_str == "reproducible" ? kern::Mode::Reproducible
-         : kern::Mode::Default;
-  s.verify = a.has("verify") && a.get("verify", "0") != "0";
-  s.require_batch_invariance = a.has("reproducible") && a.get("reproducible", "0") != "0";
-  if (a.has("opt-in")) s.opt_in = kern::split_selection_csv(a.get("opt-in"), "--opt-in");
-  if (a.has("disable")) {
-    s.disable = kern::split_selection_csv(a.get("disable"), "--disable");
-  } else {
-    s.disable = {s.mode == kern::Mode::Default ? "none" : "*/dense2"};
-  }
-  if (s.mode != kern::Mode::Default && !s.has_disable("*/dense2", false)) {
-    if (s.disable.size() == 1 && s.disable[0] == "none") s.disable[0] = "*/dense2";
-    else s.disable.push_back("*/dense2");
-  }
-  if (a.has("no-relax") && a.get("no-relax", "0") != "0" && !s.has_disable("relax", false)) {
-    if (s.disable.size() == 1 && s.disable[0] == "none") s.disable[0] = "relax";
-    else s.disable.push_back("relax");
-  }
-  kern::validate_selection_options(s);
-  return s;
+  return build_serve_selection(a.opt);
 }
 
 bool cli_prefill_allowed(const Args& a) {
