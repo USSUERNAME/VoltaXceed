@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 // No-scan direct Volta sm_70 VTQ 1.0 routed-expert projection across all 6 tiers (VTQ_T2..VTQ_T5, types 64..69),
 // arbitrary 128-column / 8-row expert geometries (Qwen4 2048x512, Flash-Next 2560x640, 2048x640, and TP slices),
 // and R = 1..256 multi-request batches (1/2-entry dp4a, 3..8-entry 1-tile HMMA, and 9..16-entry 2-tile HMMA).

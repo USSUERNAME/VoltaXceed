@@ -659,7 +659,7 @@ inline void vtq_hc_reduce_mt_launch(
         hdr, R, slot, slot_mt, eps, hyp, ffn, clear);
     hc_down_q8s_mt_kernel<true><<<nblocks, 128, 0, st>>>(
         hdr, R, slot, slot_mt, eps, wdn, winj, inj_type, inj_rb, hyp, ffn, false);
-    vtq_hc_reduce_pack_mt_kernel<true><<<static_cast<unsigned>(R), 256, 0, st>>>(
+    vtq_hc_reduce_pack_mt_kernel<true><<<act_tiles_host * 16u, 256, 0, st>>>(
         hdr, R, slot_mt, t320, ldt, inj, inject);
     hc_up_q8s_mt_kernel<true><<<128u, 256, 0, st>>>(
         hdr, R, slot, slot_mt, eps, wup, hyp, mixed, ffn);
@@ -668,7 +668,7 @@ inline void vtq_hc_reduce_mt_launch(
         hdr, R, slot, slot_mt, eps, hyp, ffn, clear);
     hc_down_q8s_mt_kernel<false><<<nblocks, 128, 0, st>>>(
         hdr, R, slot, slot_mt, eps, wdn, winj, inj_type, inj_rb, hyp, ffn, false);
-    vtq_hc_reduce_pack_mt_kernel<false><<<static_cast<unsigned>(R), 256, 0, st>>>(
+    vtq_hc_reduce_pack_mt_kernel<false><<<act_tiles_host * 16u, 256, 0, st>>>(
         hdr, R, slot_mt, t320, ldt, inj, inject);
     hc_up_q8s_mt_kernel<false><<<128u, 256, 0, st>>>(
         hdr, R, slot, slot_mt, eps, wup, hyp, mixed, ffn);

@@ -170,8 +170,12 @@ inline void pack_q8_to_q8s_up(const uint8_t* q8, uint8_t* q8s, int M, int K) {
 //    already produced at ~0 us cost inside C*R-CTA tp_ll8_allreduce_[moe_]inject_ss4_kernel!
 // =================================================================================================
 inline constexpr int kQ8sSlots = tc2v3::kTc2Slots;  // 6
-__device__ float g_q8s_ss4[kQ8sSlots][512 * 4 * 10];
-static __device__ float g_q8s_ss4_ffn[kQ8sSlots][512 * 4 * 10];
+inline constexpr int kQ8sSs4MaxRows = 512;
+inline constexpr size_t kQ8sSs4SlotElems = static_cast<size_t>(kQ8sSs4MaxRows) * 4 * 10;
+__device__ float g_q8s_ss4[kQ8sSlots][kQ8sSs4SlotElems];
+static __device__ float g_q8s_ss4_ffn[kQ8sSlots][kQ8sSs4SlotElems];
+static_assert(sizeof(g_q8s_ss4[0]) == kQ8sSs4SlotElems * sizeof(float));
+static_assert(sizeof(g_q8s_ss4_ffn[0]) == kQ8sSs4SlotElems * sizeof(float));
 __device__ float g_q8s_ws[kQ8sSlots][40 * 16 * 320];
 __device__ float g_q8s_ws_inj[kQ8sSlots][20 * 16 * 4];
 __device__ unsigned g_q8s_cnt[kQ8sSlots][16];
@@ -193,7 +197,7 @@ inline float* hc_q8s_ffn_ss4_ptr(int slot) {
     base = reinterpret_cast<uintptr_t>(p);
     s_base[dev].store(base, std::memory_order_relaxed);
   }
-  return reinterpret_cast<float*>(base) + static_cast<size_t>(slot) * (16 * 4 * 10);
+  return reinterpret_cast<float*>(base) + static_cast<size_t>(slot) * kQ8sSs4SlotElems;
 }
 
 inline float* hc_q8s_ss4_ptr(int slot) {
@@ -210,7 +214,7 @@ inline float* hc_q8s_ss4_ptr(int slot) {
     base = reinterpret_cast<uintptr_t>(p);
     s_base[dev].store(base, std::memory_order_relaxed);
   }
-  return reinterpret_cast<float*>(base) + static_cast<size_t>(slot) * (16 * 4 * 10);
+  return reinterpret_cast<float*>(base) + static_cast<size_t>(slot) * kQ8sSs4SlotElems;
 }
 
 // Fused moe_combine + next-layer HC hyp4s & ss4 pre-reduction (writes Bank 0 g_q8s_ss4[slot], zero atomics).
@@ -1261,7 +1265,7 @@ inline void launch_hc_q8s_impl(
   }
   for (int row_off = 0; row_off < R; row_off += 16) {
     const int rc = (R - row_off < 16) ? (R - row_off) : 16;
-    const bool use_pre = pre_ss;
+    const bool use_pre = pre_ss && (R <= kQ8sSs4MaxRows);
     if (!use_pre) {
       hc_ss4_hyp4s_kernel<H_DIM><<<dim3(C_BLKS, static_cast<unsigned>(rc)), 256, 0, st>>>(
           hdr, row_off, rc, slot, hyper + static_cast<size_t>(row_off) * static_cast<size_t>(ldx), norm, hyp4s);
