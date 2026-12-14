@@ -707,7 +707,7 @@ gpu::Config run_config(const Opt& o, size_t slots, size_t ctx_default) {
         if (colon == std::string::npos || colon == 0) fail("--track-opt {}: name:key=value;...", t);
         c.track_opts[t.substr(0, colon)] = t.substr(colon + 1);
       }
-    if (s3_repro_requested(c)) c.sel.require_batch_invariance = true;
+    if (s3_repro_requested(c) || has(o, "check-invariance")) c.sel.require_batch_invariance = true;
     kern::validate_selection_options(c.sel);
     const bool ple_map_on = has(o, "ple-map") && get(o, "ple-map", "1") != "0";
     c.ple_direct = !ple_map_on;

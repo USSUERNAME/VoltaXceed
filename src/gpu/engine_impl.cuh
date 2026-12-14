@@ -2421,8 +2421,11 @@ struct Engine::Impl {
         const bool pf_hi_dis = cfg.sel.has_disable("pf_hi") || cfg.sel.has_disable("pf-hi") || cfg.sel.has_disable("pf_gemm_hi");
         const bool pf_hi_req = (cfg.sel.has_opt_in("pf_hi") || cfg.sel.has_opt_in("pf-hi")) && !pf_hi_dis;
         static const bool env_pf_hi_d64_init = [] { const char* v = std::getenv("VX_PF_HI_DENSE64"); return (!v || !*v) ? true : (std::atoi(v) != 0); }();
-        if (pf_hi_req) record_lossy("pf-hi (opt-in)");
-        else if (!pf_hi_dis && env_pf_hi_d64_init && pf_r_max_rows >= 64 &&
+        Selection sel_hi_probe = cfg.sel;
+        sel_hi_probe.opt_in.push_back("pf_hi");
+        const bool pf_hi_reg_ok = reg.find("pf_gemm_hi", T_Q6_K, 2048, cfg.card, pf_hi_req ? cfg.sel : sel_hi_probe) != nullptr;
+        if (pf_hi_req && pf_hi_reg_ok) record_lossy("pf-hi (opt-in)");
+        else if (cfg.prefill_allowed && !pf_hi_dis && pf_hi_reg_ok && env_pf_hi_d64_init && pf_r_max_rows >= 64 &&
                  !cfg.sel.verify && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance)
           record_lossy("pf-hi-dense64");
       }
@@ -3212,15 +3215,12 @@ struct Engine::Impl {
     a.flags = pb.flags;
     const Entry* pe_hilo = reg.find("pf_gemm_hilo", w.type, 2048, cfg.card, cfg.sel);
     if (!pe_hilo) return false;
-    static const bool env_pf_hi = [] { const char* v = std::getenv("VX_PF_HI"); return v && *v && std::atoi(v) != 0; }();
     static const bool env_pf_hi_d64 = [] { const char* v = std::getenv("VX_PF_HI_DENSE64"); return (!v || !*v) ? true : (std::atoi(v) != 0); }();
     const bool pf_hi_dis = cfg.sel.has_disable("pf_hi") || cfg.sel.has_disable("pf-hi") || cfg.sel.has_disable("pf_gemm_hi");
     const bool pf_hi_req = (cfg.sel.has_opt_in("pf_hi") || cfg.sel.has_opt_in("pf-hi")) && !pf_hi_dis;
-    const bool auto_pf_hi_d64 = !pf_hi_dis && env_pf_hi_d64 && R >= 64 && w.nrows < 32768 && w.type != T_F32 &&
+    const bool auto_pf_hi_d64 = cfg.prefill_allowed && !pf_hi_dis && env_pf_hi_d64 && R >= 64 && w.nrows < 32768 && w.type != T_F32 &&
                                 !cfg.sel.verify && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance;
-    const bool want_pf_hi = pf_hi_req || auto_pf_hi_d64 ||
-                            (!pf_hi_dis && env_pf_hi && w.type != T_F32 &&
-                             !cfg.sel.verify && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance);
+    const bool want_pf_hi = pf_hi_req || auto_pf_hi_d64;
     bool f32_tc_env_on = true;
     if (w.type == T_F32) {
       const char* s_tc = std::getenv("VX_PF_F32_TC");
