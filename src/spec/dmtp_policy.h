@@ -45,7 +45,7 @@ struct DmtpBucketCostParams {
   int cutoff_mode = 2;  // 2 = discrete bucket expected-tok/ms optimizer, else cumulative cutoff
   bool dmtp_bucket_cost = true;
   bool legacy_cost = false;
-  bool b12_on = true;
+  bool b12_on = false;
   float r2_ms = 12.1f;
   float r3_ms = 0.0f;   // 0 = fall back to r4_ms (legacy callers without R=3 bucket)
   float r4_ms = 14.3f;

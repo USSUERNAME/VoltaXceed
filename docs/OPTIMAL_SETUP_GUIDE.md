@@ -20,7 +20,7 @@
 | **`3× V100-16GB`** *(PCIe or NVLink)* | **Single-User Peak (`C=1~4`)** *(2+1 드래프터 분리)* | **`VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw`** (`qwen4-vtq-5.1bpw`) | **`2+1` Split**: `2× TP-EP-2` Target + **`1×` Dedicated `DFlash2`** (`GPU 2`) | `--stages 0,1 --parallel tp_ep` + `VX_DFLASH2_DEVICE=2` |
 | **`4× V100-16GB` (NVLink2)** | **Single-User (`C=1~2`)** vs **Multi-User (`C=8~16`)** | **`VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw`** (`qwen4-vtq-5.1bpw`) | `C=1~2`: **`TP-EP-4` (`4+0`)** · `C=8~16`: **`2× TP-EP-2` Dual-Replica** or `TP-EP-4 --slots 16` | `C=1`: `--stages 0,1,2,3 --parallel tp_ep`<br>`C=8+`: `--stages "0,1;2,3" --parallel tp_ep --slots 8` |
 | **`5× V100-16GB` (NVLink2)** | **Dedicated Aux Drafter (`4+1`)** | **`VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw`** (`qwen4-vtq-5.1bpw`) | **`4+1` Split**: `4× TP-EP-4` Target + **`1×` Dedicated `DFlash2` / `DMTP-v4`** | `--stages 0,1,2,3 --parallel tp_ep` + `VX_DFLASH2_DEVICE=4` |
-| **`6× V100-16GB` (NVLink2)** | **`C=1` `1,000+ tok/s`** vs **`C=16` `2,357+ tok/s` Server** | **`VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw`** (`qwen4-vtq-5.1bpw`) | `C=1`: **`4+2` (`TP-EP-4` + Dual `DFlash2`)**<br>`C=2~16`: **`2× 3-GPU` Dual-Replica (`2× [TP-EP-2 + DFlash2]`)** | `C=1`: [Showcase Recipe](SHOWCASE_QWEN4_1000TOK_V100.md)<br>`C=2~16`: `--stages "0,1;2,3" --parallel tp_ep --slots 8 --rows 64` + `VX_DFLASH2_DEVICE=4,5` |
+| **`6× V100-16GB` (NVLink2)** | **`C=1` `1,002 tok/s` + `C=48` `3,101 tok/s` Unified `4+2`** *(or `C=16` Dual-Replica)* | **`VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw`** (`qwen4-vtq-5.1bpw`) or **`VTQ-4.2bpw`** (`qwen4-vtq-4.2bpw`) | **Unified `4+2` (Zero-Restart `C=1..48`)**: `4× TP-EP-4` + `2×` 64-Slot Dual `DFlash2-B16`<br>*(Alt `C=2~16`)*: `2× 3-GPU` Dual-Replica (`2× [TP-EP-2 + DFlash2]`) | **Unified `4+2`**: `--stages 0,1,2,3 --parallel tp_ep --slots 48 --rows 512 --max-save 64` + `VX_DFLASH2_DEVICE=4 VX_DFLASH2_DEVICE2=5`<br>See [Showcase Recipe](SHOWCASE_QWEN4_1000TOK_V100.md) |
 
 ---
 
@@ -41,19 +41,19 @@
 
 ### Rule 1 — `VTQ 1.0` vs `FITQ-128`: Match the Codec to VRAM Residency (`양자화 포맷 선택 기준`)
 - **When all routed experts fit in V100 VRAM (`V` regime, `1×32GB` or `2×–6×` GPUs)**: Always prefer **[VTQ 1.0](https://github.com/wjsghk7664/VTQ)** (`VTQ-2.2bpw .. 5.1bpw`).
-  - *Why*: `VTQ 1.0` aligns `8×128` Quadpair blocks directly to Volta's physical `HMMA.884` (`mma.sync.aligned.m8n8k4`) Tensor Core fragment layout (`0-ULP` FP16 decode & prefill), eliminating software dequantization overhead. On identical `2× V100-16GB TP-2` hardware at `5.1 bpw`, `VTQ-5.1bpw` delivers **`+25%` to `+33%` higher decode & prefill throughput** than `FITQ-5.1bpw` at equal near-FP16 perplexity.
-- **When cold experts must stream from Host RAM (`VR` regime on `1× V100-16GB` PCIe)**: Prefer **`FITQ-128`** (`FITQ-4.2bpw` for Qwen4; `FITQ-3.4bpw` for Flash-Next).
-  - *Why*: `VoltaXceed v0.3.3` includes a dedicated branchless 8-wide **AVX2 `int8` rotated-activation CPU expert lane** for `FITQ_T2..T5` (`19.1×–27.5×` faster than scalar CPU execution), letting host CPU cores compute ~50% of routed experts in parallel while PCIe streams the other ~50% to the V100.
+  - *Why*: `VTQ 1.0` aligns `8×128` Quadpair blocks directly to Volta's physical `HMMA.884` (`mma.sync.aligned.m8n8k4`) Tensor Core fragment layout (`0-ULP` FP16 decode & prefill across all 6 `VTQ_T2..T5` tiers up to `R = 512`), eliminating software dequantization overhead. On identical `2× V100-16GB TP-2` hardware at `5.1 bpw`, `VTQ-5.1bpw` delivers **`+25%` to `+33%` higher decode & prefill throughput** than `FITQ-5.1bpw` at equal near-FP16 perplexity.
+- **When cold experts must stream from Host RAM (`VR` regime on `1× V100-16GB` PCIe)**: Both **`FITQ-128`** and **`VTQ 1.0`** now execute through dedicated branchless 8-wide **AVX2 `int8` CPU expert lanes** (`FITQ_T2..T5` rotated-activation int8 + `VTQ_T2..T5` quadpair-codebook int8), letting host CPU cores compute ~50% of routed experts in parallel with PCIe streaming (`FITQ-4.2bpw` / `VTQ-4.2bpw` for Qwen4; `3.4bpw` for Flash-Next).
 
 ### Rule 2 — Even on Pure PCIe `2× V100-16GB`, Use `TP-EP-2` (`--parallel tp_ep`) Instead of `PP-2` for `Qwen4-35B` (`PCIe 2장에서도 PP 대신 TP-EP 권장`)
 - **Why `PP` is slower when VRAM fits `Qwen4-35B` (`32 GB` total VRAM)**: Pipeline Parallelism (`PP-2`) splits layers sequentially (`GPU 0 -> GPU 1`), so only 1 GPU computes at a time for `C=1`, AND multi-layer `DFlash2` hidden-state tap extraction cannot span sequential PP stages (forcing fallback to 1-layer `@embedded` MTP with `E[τ] ≈ 3.5–5.5`).
 - **Why `TP-EP-2` wins even without NVLink**: With `--stages 0,1 --parallel tp_ep`, both V100s compute simultaneously (`1.8–1.9×` aggregate HBM2 bandwidth via Host-L3 P2P AllReduce) **and** unlock full **`DFlash2` Block-16** speculative windows (`E[τ] ≈ 8–11+`). *(Optional PCIe wire tuning: `VX_TP_HOST_FP16=2` halves D2H host-bridge traffic while keeping FP32 accumulation.)*
 
-### Rule 3 — Separate Single-User Peak (`C = 1`) vs Multi-User Serving (`C = 4 ~ 16`) Topologies (`단일 최고 속도 vs 다중 요청 토폴로지 분리`)
-- **Single-Stream Lowest Latency (`C = 1 ~ 2`)**: Pool 2 or 4 GPUs into one `TP-EP` target stage (`--stages 0,1,2,3 --parallel tp_ep`) and assign any extra V100 (`5th` / `6th` card) as a dedicated auxiliary drafter (`VX_DFLASH2_DEVICE=4`).
-- **Multi-Request High Throughput (`C = 4, 8, 16` on `4×` or `6×` GPUs)**: Do **not** over-shard into a single giant TP group when `2` GPUs already hold `100%` of `Qwen4-35B` (`~12.66 GB`/card for `5.1bpw`)!
-  - Instead, run **Multi-Replica `TP-EP`** (`--stages "0,1;2,3" --parallel tp_ep --slots 8 --rows 64`, plus `VX_DFLASH2_DEVICE=4,5` on a 6-GPU box so each `2-GPU` replica gets its own dedicated `1-GPU` `DFlash2` drafter!).
-  - Removing 4-way AllReduce synchronization across independent requests boosts `C=2` immediately to **`1,247 tok/s`** and scales `C=16` to **`2,357 tok/s` steady (`2,474 tok/s` overlap)** — over **`2.3×`** a single 6-GPU pipeline!
+### Rule 3 — Unified `4+2` (`C = 1` `1,002 tok/s` $\rightarrow$ `C = 48` `3,101 tok/s`, Zero-Restart) vs `2× 3-GPU` Dual-Replica (`단일 4+2 무재시작 서버 vs 듀얼 레플리카 선택`)
+- **Unified `4+2` Zero-Restart Server (`4× V100 TP-EP-4 Target + 2× V100 Dual DFlash2-B16`)**:
+  - When you want **one running server instance** that preserves **`C = 1` `934–1,002+ tok/s`** single-user responsiveness **and** scales seamlessly to **`3,050.5 tok/s` (`VTQ-5.1bpw`) / `3,100.8 tok/s` (`VTQ-4.2bpw`)** at **`C = 32..48`** (`--slots 48 --rows 512 --max-save 64`), keep all 6 GPUs in the unified **`4+2`** layout (`--stages 0,1,2,3 --parallel tp_ep` with `VX_DFLASH2_DEVICE=4 VX_DFLASH2_DEVICE2=5`).
+  - *How it scales without restarting*: At `C = 1`, `worker0 + worker2` run dual-GPU bonus-token lookahead; as concurrency rises (`C = 2..48`), the two drafter V100s automatically switch to **50/50 sharded parallel multi-slot `DFlash2-B16` pre-drafting (`24 + 24` slots)** while the 4 target V100s engage `1-pass 8-tokens-per-MMA` L2-resident Hyper-Connections, fence-free `128-CTA` 2-phase `RSAG` NVLink2 AllReduce, and `kMaxCells = 5,120` `VTQ-Direct` Tensor Core MoE kernels.
+- **Alternative `2× 3-GPU` Dual-Replica (`--stages "0,1;2,3" --parallel tp_ep` + `VX_DFLASH2_DEVICE=4,5`)**:
+  - On `4×` GPUs (`2× TP-EP-2`) or `6×` GPUs (`2× [TP-EP-2 + 1× DFlash2]`) when your workload stays strictly in the mid-batch **`C = 2..16`** band and does not need `900–1,000+ tok/s` single-stream `C = 1` bursts, Dual-Replica eliminates 4-way AllReduce at `C = 2` (`1,247 tok/s`) and reaches `2,357 tok/s` steady (`2,474 tok/s` overlap) at `C = 16`.
 
 ### Rule 4 — Always Stay Inside the `100% Static VRAM` Cliff (`98%` vs `100%` VRAM 절벽 주의)
 - A model that fits **`100.0%` in static VRAM (`0` expert misses)** is often **`+35%` to `+45%` faster** than a slightly larger tier sitting at `98%` residency (e.g., on `64 GB` PCIe `16+16+32 GB`, `Flash-Next 3.4bpw` [`55.0 GB`] hits **`249.0 tok/s`**, whereas `3.7bpw` [`60.1 GB`] drops to `183.7 tok/s` due to dynamic miss tracking).
@@ -72,7 +72,7 @@
 | **Math, Benchmarks & Bit-Exact Determinism**<br>*(수학 · 벤치마크 · 100% 무손실 그리디)* | `--temperature 0 --no-relax --lang-guard auto` | **100% Strict Lossless**: Token-for-token identical to non-speculative greedy target decoding (`invariance_mismatches = 0`). |
 | **Creative Writing, Translation & Multi-Turn Chat**<br>*(창작 · 자연스러운 번역 · 일상 대화)* | `--temperature 0.7 --top-p 0.95 --lang-guard auto` | Whenever `temperature > 0`, relaxed acceptance turns **OFF automatically** and VoltaXceed runs **100% exact lossless speculative rejection sampling** matching the true target softmax distribution. Keep KV prefix reuse ON (default in `vx serve` / `vx chat`) for near-instant multi-turn TTFT! |
 | **Strict JSON Schema / Tool Calling**<br>*(정형 JSON 스키마 · 함수 호출)* | OpenAI `response_format: {"type": "json_schema", ...}` + `--lang-guard auto` | Compiles JSON Schema into an exact GBNF token mask across target & drafter. `--lang-guard auto` automatically steps aside whenever a structured grammar is active so JSON keys/escapes are never altered. (`DMTP-v4` and `DFlash2` both perform strongly here.) |
-| **Long-Context (`16K – 128K`) RAG & Repo Review**<br>*(장문 문서 요약 · 대형 코드베이스 분석)* | `--opt-in pf_hi --ctx 32768` *(or `65536` / `131072`)* | `--opt-in pf_hi` accelerates pure Volta Tensor Core prefill by **`~1.35–1.50×`** (up to `9,746 tok/s` at `4K` / `8,192 tok/s` at `36K` on `4× V100 TP-EP-4`), while default `VX_PREFILL_INTERLEAVE=1` prevents long prompts from stalling concurrent decoders. |
+| **Long-Context (`16K – 128K`) RAG & Repo Review**<br>*(장문 문서 요약 · 대형 코드베이스 분석)* | `--opt-in pf_hi --ctx 32768` *(or `65536` / `131072`)* | `--opt-in pf_hi` accelerates pure Volta Tensor Core prefill by **`~1.35–1.50×`** (up to **`10,355 tok/s` at `4K` / `8,637 tok/s` at `32K`** on `VTQ-4.2bpw` and **`10,149 tok/s` at `4K` / `8,537 tok/s` at `32K`** on `VTQ-5.1bpw`, `4× V100 TP-EP-4`), while default `VX_PREFILL_INTERLEAVE=1` prevents long prompts from stalling concurrent decoders. *(Omit `--opt-in pf_hi` when optimizing strictly for `0-ULP` short-prompt `C=1` decode acceptance; `VX_PF_HI_DENSE64=1` already accelerates `R >= 64` high-batch decode automatically!)* |
 
 ---
 
@@ -105,9 +105,20 @@ VX_DFLASH2_MODEL=./models/dflash2_qwen4 \
   --host 127.0.0.1 --port 8080
 ```
 
-### Template C — `6× V100-16GB` High-Concurrency Multi-Replica Server (`C = 2 .. 16`, `2,357+ tok/s`)
+### Template C — `6× V100-16GB` Unified `4+2` Zero-Restart Server (`C=1` `934–1,002 tok/s` $\rightarrow$ `C=48` `3,051–3,101 tok/s`)
 ```bash
-# Dual 3-GPU Replicas: Replica 0 = GPUs (0,1) + Drafter 4; Replica 1 = GPUs (2,3) + Drafter 5
+# Option 1 (Recommended): Single Unified 4+2 Instance (4x NVLink2 TP-EP-4 Target + 2x 64-Slot Dual DFlash2-B16)
+# Handles C=1 single-user bursts AND scales seamlessly up to C=32..48 (3,051-3,101 tok/s) with zero server restarts!
+VX_DFLASH2_MODEL=./models/dflash2_qwen4 \
+VX_DFLASH2_DEVICE=4 VX_DFLASH2_DEVICE2=5 \
+VX_BUCKETS_POW2=1 \
+./build-volta/vx serve ./models/qwen4-vtq42/VX-Qwen4-35B-A3B-KO-VTQ-4.2bpw-00001-of-00003.gguf \
+  --stages 0,1,2,3 --parallel tp_ep \
+  --slots 48 --rows 512 --max-save 64 --ctx 4096 \
+  --lang-guard auto \
+  --host 127.0.0.1 --port 8080
+
+# Option 2 (Alternative for strictly mid-batch C=2..16): Dual 3-GPU Replicas (2x [TP-EP-2 + DFlash2])
 VX_DFLASH2_MODEL=./models/dflash2_qwen4 \
 VX_DFLASH2_DEVICE=4,5 \
 ./build-volta/vx serve ./models/qwen4-vtq51/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw-00001-of-00003.gguf \

@@ -1050,10 +1050,12 @@ struct D2DraftCtrl {
   int32_t ctx_len;
   int32_t t1_token; // -1 for vanilla DFlash2; >= 0 for DMTP Native-MTP T1 in slot 1
   int32_t guard_on; // 0 = off, 1 = mask banned tokens in top-k stage 1
+  int32_t slot;     // KV slot index (0 .. kv_slots - 1)
+  int64_t kv_slot_offset; // slot * kv_slot_stride (in __half elements)
 };
 
-static constexpr int kMaxBatchReqs = 16;
-static constexpr int kMaxBatchRows = 128;
+static constexpr int kMaxBatchReqs = 64;
+static constexpr int kMaxBatchRows = 1024;
 
 struct D2BatchCtrl {
   int32_t n_batch;
@@ -1628,6 +1630,61 @@ __global__ void d2_scatter_v_kernel(const float* __restrict__ v_f32, int row_str
       __float2half_rn(v_f32[static_cast<int64_t>(t) * row_stride + col_offset + idx]);
 }
 
+// Multi-slot 1-pass KV ingest kernel: K head RMSNorm + NeoX RoPE + V scatter across arbitrary (slots[t], positions[t]).
+__global__ void d2_kv_ingest_multislot_kernel(const float* __restrict__ kv_f32,
+                                              const float* __restrict__ k_norm_w,
+                                              const int32_t* __restrict__ slots,
+                                              const int32_t* __restrict__ positions,
+                                              int total_rows, int n_kv, float eps, float rope_theta,
+                                              __half* __restrict__ k_cache_pool,
+                                              __half* __restrict__ v_cache_pool,
+                                              int64_t kv_slot_stride, int kv_slots, int max_ctx) {
+  __shared__ float s_x[128];
+  __shared__ float s_warp[4];
+  const int h = static_cast<int>(blockIdx.x);
+  const int t = static_cast<int>(blockIdx.y);
+  const int tid = static_cast<int>(threadIdx.x);
+  if (h >= 2 * n_kv || t >= total_rows || tid >= 128) return;
+  const int sl = slots[t];
+  const int pos = positions[t];
+  if (sl < 0 || sl >= kv_slots || pos < 0 || pos >= max_ctx) return;
+  const int row_stride = 2 * n_kv * 128;
+  const int64_t slot_off = static_cast<int64_t>(sl) * kv_slot_stride;
+
+  if (h >= n_kv) {
+    const int vh = h - n_kv;
+    const float vv = kv_f32[static_cast<int64_t>(t) * row_stride + (n_kv + vh) * 128 + tid];
+    v_cache_pool[slot_off + (static_cast<int64_t>(pos) * n_kv + vh) * 128 + tid] = __float2half_rn(vv);
+    return;
+  }
+
+  const float v = kv_f32[static_cast<int64_t>(t) * row_stride + h * 128 + tid];
+  s_x[tid] = v;
+  float ss = v * v;
+  const int lane = tid & 31, warp = tid >> 5;
+  for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, off);
+  if (lane == 0) s_warp[warp] = ss;
+  __syncthreads();
+  if (warp == 0) {
+    float tot = (lane < 4) ? s_warp[lane] : 0.0f;
+    for (int off = 2; off > 0; off >>= 1) tot += __shfl_down_sync(0xffffffffu, tot, off);
+    if (lane == 0) s_warp[0] = rsqrtf(tot / 128.0f + eps);
+  }
+  __syncthreads();
+  s_x[tid] = v * s_warp[0] * k_norm_w[tid];
+  __syncthreads();
+
+  const int j = tid & 63;
+  const float inv_freq = powf(rope_theta, -static_cast<float>(2 * j) / 128.0f);
+  const float ang = static_cast<float>(pos) * inv_freq;
+  float s, c;
+  __sincosf(ang, &s, &c);
+  const float x0 = s_x[j];
+  const float x1 = s_x[j + 64];
+  const float y = (tid < 64) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
+  k_cache_pool[slot_off + (static_cast<int64_t>(pos) * n_kv + h) * 128 + tid] = __float2half_rn(y);
+}
+
 // Fused Q-RMSNorm+RoPE + K-RMSNorm+RoPE + V-copy (generalized over q_heads, kv_heads, rope_theta)
 __global__ void d2_qkv_prep_f16_kernel(const __half* __restrict__ qkv_f16, int row_stride,
                                        const float* __restrict__ q_norm_w,
@@ -1804,6 +1861,9 @@ __global__ void d2_gqa_attn_kernel(const __half* __restrict__ q_all,      // [B,
 
   const int ctx_len = ctrl ? ctrl->ctx_len : ctx_len_arg;
   const int start_pos = ctrl ? ctrl->start_pos : start_pos_arg;
+  const int64_t kv_slot_off = ctrl ? ctrl->kv_slot_offset : 0;
+  k_cache += kv_slot_off;
+  v_cache += kv_slot_off;
 
   // Cooperatively load all 4 Q-heads for this subgroup (512 floats / 256 threads = 2/thread)
 #pragma unroll
@@ -1942,6 +2002,9 @@ __global__ void d2_gqa_flash_wmma_kernel(const __half* __restrict__ q_all,      
 
   const int ctx_len = ctrl ? ctrl->ctx_len : ctx_len_arg;
   const int start_pos = ctrl ? ctrl->start_pos : start_pos_arg;
+  const int64_t kv_slot_off = ctrl ? ctrl->kv_slot_offset : 0;
+  k_cache += kv_slot_off;
+  v_cache += kv_slot_off;
   const int k_lo_min = max(0, start_pos - (sliding_window - 1));
   const int k_ctx_hi_max = min(ctx_len, start_pos + (B - 1) + sliding_window);
   const int n_ctx = max(0, k_ctx_hi_max - k_lo_min);
@@ -5028,6 +5091,8 @@ class DFlash2Engine {
   float*  d_kv_tmp = nullptr;
   int32_t* d_pos_tmp = nullptr;
   int32_t* h_pos_tmp = nullptr;
+  int32_t* d_slot_tmp = nullptr;
+  int32_t* h_slot_tmp = nullptr;
   int32_t* h_pos_ring = nullptr;
   int pos_ring_cursor = 0;
   int pos_ring_used = 0;
@@ -5125,7 +5190,7 @@ class DFlash2Engine {
     fdev(d_pred_cb); fdev(d_succ_cb); fdev(d_emb_raw); fdev(d_vocab_map); fdev(d_ban_bits);
     ban_words = 0;
     for (int sl = 0; sl < kMaxBatchReqs; ++sl) slot_guard_on[sl] = 0;
-    fdev(d_tap_in); fdev(d_ctx_f32); fdev(d_ctx_f16); fdev(d_kv_tmp); fdev(d_pos_tmp);
+    fdev(d_tap_in); fdev(d_ctx_f32); fdev(d_ctx_f16); fdev(d_kv_tmp); fdev(d_pos_tmp); fdev(d_slot_tmp);
     fdev(d_ctrl); fdev(d_bctrl);
     fdev(d_blk_toks); fdev(d_hidden); fdev(d_norm_f32); fdev(d_norm_f16); fdev(d_dyn); fdev(d_conv_f16);
     fdev(d_qkv_f16); fdev(d_q_f16); fdev(d_k_f16); fdev(d_v_f16);
@@ -5137,6 +5202,7 @@ class DFlash2Engine {
     if (h_ctrl) { cudaFreeHost(h_ctrl); h_ctrl = nullptr; }
     if (h_bctrl) { cudaFreeHost(h_bctrl); h_bctrl = nullptr; }
     if (h_pos_tmp) { cudaFreeHost(h_pos_tmp); h_pos_tmp = nullptr; }
+    if (h_slot_tmp) { cudaFreeHost(h_slot_tmp); h_slot_tmp = nullptr; }
     if (h_pos_ring) { cudaFreeHost(h_pos_ring); h_pos_ring = nullptr; }
     pos_ring_cursor = 0;
     pos_ring_used = 0;
@@ -5746,7 +5812,7 @@ class DFlash2Engine {
                      static_cast<double>(free_b) / 1e9, static_cast<double>(budget_b) / 1e9);
       }
     }
-    max_batch_rows = std::max({max_block, 64, (kv_slots > 1) ? std::min(kMaxBatchRows, kv_slots * 8) : 64});
+    max_batch_rows = std::max({max_block, 64, (kv_slots > 1) ? std::min(kMaxBatchRows, kv_slots * 16) : 64});
     kv_slot_stride = static_cast<size_t>(max_ctx) * kKVDim;
     for (int sl = 0; sl < kMaxBatchReqs; ++sl) slot_ctx_len[sl] = 0;
 
@@ -5761,6 +5827,8 @@ class DFlash2Engine {
     D2_CK(cudaMalloc(&d_kv_tmp, static_cast<size_t>(max_ctx_batch) * (2 * kKVDim) * sizeof(float)));
     D2_CK(cudaMalloc(&d_pos_tmp, static_cast<size_t>(max_ctx_batch) * sizeof(int32_t)));
     D2_CK(cudaMallocHost(&h_pos_tmp, static_cast<size_t>(max_ctx_batch) * sizeof(int32_t)));
+    D2_CK(cudaMalloc(&d_slot_tmp, static_cast<size_t>(max_ctx_batch) * sizeof(int32_t)));
+    D2_CK(cudaMallocHost(&h_slot_tmp, static_cast<size_t>(max_ctx_batch) * sizeof(int32_t)));
     D2_CK(cudaMallocHost(&h_pos_ring, static_cast<size_t>(kPosRingSlots) * kPosRingStride * sizeof(int32_t)));
     pos_ring_cursor = 0;
     pos_ring_used = 0;
@@ -5793,9 +5861,10 @@ class DFlash2Engine {
     D2_CK(cudaMalloc(&d_top_v, static_cast<size_t>(alloc_rows) * kTopK * sizeof(float)));
     D2_CK(cudaMalloc(&d_top_i, static_cast<size_t>(alloc_rows) * kTopK * sizeof(int32_t)));
     D2_CK(cudaMalloc(&d_hs_f32, static_cast<size_t>(alloc_rows) * kSelRank * sizeof(float)));
-    // Size split-K scratch from validated geometry (covers Flash-WMMA GQA + all fused split-K Q8 dispatches for B<=16).
+    // Size split-K scratch from validated geometry (covers Flash-WMMA GQA up to kMaxBatchReqs + all fused split-K Q8 dispatches).
     const size_t sk_rows = static_cast<size_t>(std::max(max_block, 64));
-    size_t sk_need = static_cast<size_t>(4ULL * 665600ULL);
+    size_t sk_need = static_cast<size_t>(std::max<size_t>(4ULL * 665600ULL,
+                                                          static_cast<size_t>(std::max(4, kv_slots)) * 332800ULL));
     sk_need = std::max<size_t>(sk_need, sk_rows * static_cast<size_t>(kQDim + 2 * kKVDim) * static_cast<size_t>(2));  // qkv_proj (SK=2)
     sk_need = std::max<size_t>(sk_need, sk_rows * static_cast<size_t>(2 * kKVDim) * static_cast<size_t>(4));          // kv_proj  (SK=4)
     sk_need = std::max<size_t>(sk_need, sk_rows * static_cast<size_t>(kConvProj) * static_cast<size_t>(8));           // attn/mlp_kproj (SK=8)
@@ -5872,9 +5941,11 @@ class DFlash2Engine {
       }
     }
     D2_CK(cudaDeviceSynchronize());
-    // Pre-capture single-pass batched lookahead CUDA graphs (nb = 2..4, B = 16) at init so 0ms capture happens during decode!
+    // Pre-capture single-pass batched standalone CUDA graphs (nb = 1..max_nb, B = 16) at init so 0ms capture happens during decode!
     if (!is_dmtp && max_block >= 16 && max_batch_rows >= 64) {
-      for (int nb = 2; nb <= 4; ++nb) {
+      const int max_nb_pre = (kv_slots > 1) ? std::min({kMaxBatchReqs, kv_slots, max_batch_rows / 16}) : 4;
+      const int min_nb_pre = (kv_slots > 1) ? 1 : 2;
+      for (int nb = min_nb_pre; nb <= max_nb_pre; ++nb) {
         const int B = 16, M_per = 15, R_tot = nb * 16, M_tot = nb * 15;
         const int gkey = (1 << 20) | (nb << 10) | (B << 5) | M_per;
         cudaGraph_t g = nullptr;
@@ -6208,6 +6279,60 @@ class DFlash2Engine {
     ingest_context_impl(h_tap_fp16, cudaMemcpyHostToDevice, h_positions, count, slot);
   }
 
+  // 1-Pass Batched Multi-Slot Context Ingest: reads fc + 5x kv_proj weights ONCE across all active requests!
+  void ingest_multi_context_host(const uint16_t* h_tap_fp16, const int32_t* h_slots,
+                                 const int32_t* h_positions, int total_rows) {
+    if (total_rows <= 0 || !h_tap_fp16 || !h_slots || !h_positions) return;
+    D2_CK(cudaSetDevice(dev));
+    if (pos_ring_used > 0) {
+      D2_CK(cudaStreamSynchronize(st));
+      pos_ring_used = 0;
+    }
+    int done = 0;
+    while (done < total_rows) {
+      const int chunk = std::min(total_rows - done, max_ctx_batch);
+      D2_CK(cudaMemcpyAsync(d_tap_in, h_tap_fp16 + static_cast<size_t>(done) * 5 * kH,
+                            static_cast<size_t>(chunk) * 5 * kH * sizeof(uint16_t),
+                            cudaMemcpyHostToDevice, st));
+      std::memcpy(h_slot_tmp, h_slots + done, static_cast<size_t>(chunk) * sizeof(int32_t));
+      std::memcpy(h_pos_tmp, h_positions + done, static_cast<size_t>(chunk) * sizeof(int32_t));
+      D2_CK(cudaMemcpyAsync(d_slot_tmp, h_slot_tmp, static_cast<size_t>(chunk) * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, st));
+      D2_CK(cudaMemcpyAsync(d_pos_tmp, h_pos_tmp, static_cast<size_t>(chunk) * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, st));
+      if (chunk <= 16 && fc.use_q8 && !fc.use_q4 && (fc.K % 512 == 0) && splitk_fits(chunk, fc.N, 8)) {
+        launch_q8_mma64<4, 256, false, 8>(
+            reinterpret_cast<const uint8_t*>(fc.d_q8), reinterpret_cast<const __half2*>(fc.d_q8s),
+            fc.N, fc.K, d_tap_in, chunk, d_splitk_buf, nullptr);
+        const int tot = chunk * fc.N;
+        d2_splitk_reduce_kernel<false><<<(tot + 255) / 256, 256, 0, st>>>(
+            d_splitk_buf, 8, tot, d_ctx_f32, nullptr);
+      } else {
+        matmul_f32(fc, d_tap_in, chunk, d_ctx_f32);
+      }
+      d2_rmsnorm_f32_kernel<<<chunk, 256, 0, st>>>(
+          d_ctx_f32, d_hidden_norm, chunk, kH, kEps, nullptr, d_ctx_f16);
+      for (int l = 0; l < kLayers; ++l) {
+        const auto& L = layers[l];
+        matmul_f32(L.kv_proj, d_ctx_f16, chunk, d_kv_tmp);
+        d2_kv_ingest_multislot_kernel<<<dim3(2 * kKVHeads, chunk), 128, 0, st>>>(
+            d_kv_tmp, L.d_k_norm, d_slot_tmp, d_pos_tmp, chunk, kKVHeads, kEps, kRopeTheta,
+            d_k_cache[l], d_v_cache[l], static_cast<int64_t>(kv_slot_stride), kv_slots, max_ctx);
+      }
+      for (int j = 0; j < chunk; ++j) {
+        const int sl = h_slots[done + j];
+        const int p = h_positions[done + j];
+        if (sl >= 0 && sl < kv_slots && p + 1 > slot_ctx_len[sl]) {
+          slot_ctx_len[sl] = p + 1;
+        }
+      }
+      ctx_len = slot_ctx_len[0];
+      done += chunk;
+      D2_CK(cudaStreamSynchronize(st));
+    }
+    pos_ring_used = 0;
+  }
+
   // Co-resident 4+0 zero-PCIe direct-D2D ingest (same GPU HBM2 copy at 817 GB/s!).
   void ingest_context_device(const uint16_t* d_tap_fp16, const int32_t* h_positions, int count, int slot = 0) {
     ingest_context_impl(d_tap_fp16, cudaMemcpyDeviceToDevice, h_positions, count, slot);
@@ -6461,17 +6586,20 @@ class DFlash2Engine {
   // Non-blocking async launch of CUDA-Graph draft_block (use_selector=true, 2<=B<=16) on `st`.
   // Caller MUST synchronize `st` (or an event recorded on `st`) before reading `h_out_toks`/`h_out_probs`
   // or launching the next async draft_block.
-  void launch_draft_block_async(int32_t anchor_token, int start_pos, int block_size, int guard_on = -1) {
+  void launch_draft_block_async(int32_t anchor_token, int start_pos, int block_size, int guard_on = -1, int kv_slot = 0) {
     const int B = std::min(block_size, max_block);
     const int M = is_dmtp ? (B - 2) : (B - 1);
     if (M <= 0) return;
     D2_CK(cudaSetDevice(dev));
+    const int sl = (kv_slot >= 0 && kv_slot < kv_slots) ? kv_slot : 0;
 
     h_ctrl->anchor = anchor_token;
     h_ctrl->start_pos = start_pos;
-    h_ctrl->ctx_len = ctx_len;
+    h_ctrl->ctx_len = (kv_slots > 1) ? slot_ctx_len[sl] : ctx_len;
     h_ctrl->t1_token = -1;
-    h_ctrl->guard_on = (guard_on >= 0) ? (guard_on ? 1 : 0) : slot_guard_on[0];
+    h_ctrl->guard_on = (guard_on >= 0) ? (guard_on ? 1 : 0) : slot_guard_on[sl];
+    h_ctrl->slot = sl;
+    h_ctrl->kv_slot_offset = static_cast<int64_t>(sl) * static_cast<int64_t>(kv_slot_stride);
     D2_CK(cudaMemcpyAsync(d_ctrl, h_ctrl, sizeof(D2DraftCtrl), cudaMemcpyHostToDevice, st));
 
     if (!graph_exec[B]) {
@@ -6503,17 +6631,20 @@ class DFlash2Engine {
 
   void draft_block(int32_t anchor_token, int start_pos, int block_size,
                    int32_t* out_toks, float* out_probs = nullptr, bool use_selector = true, int guard_on = -1,
-                   int32_t* out_alt_toks = nullptr, float* out_alt_probs = nullptr) {
+                   int32_t* out_alt_toks = nullptr, float* out_alt_probs = nullptr, int kv_slot = 0) {
     const int B = std::min(block_size, max_block);
     const int M = is_dmtp ? (B - 2) : (B - 1);
     if (M <= 0) return;
     D2_CK(cudaSetDevice(dev));
+    const int sl = (kv_slot >= 0 && kv_slot < kv_slots) ? kv_slot : 0;
 
     h_ctrl->anchor = anchor_token;
     h_ctrl->start_pos = start_pos;
-    h_ctrl->ctx_len = ctx_len;
+    h_ctrl->ctx_len = (kv_slots > 1) ? slot_ctx_len[sl] : ctx_len;
     h_ctrl->t1_token = -1;
-    h_ctrl->guard_on = (guard_on >= 0) ? (guard_on ? 1 : 0) : slot_guard_on[0];
+    h_ctrl->guard_on = (guard_on >= 0) ? (guard_on ? 1 : 0) : slot_guard_on[sl];
+    h_ctrl->slot = sl;
+    h_ctrl->kv_slot_offset = static_cast<int64_t>(sl) * static_cast<int64_t>(kv_slot_stride);
     D2_CK(cudaMemcpyAsync(d_ctrl, h_ctrl, sizeof(D2DraftCtrl), cudaMemcpyHostToDevice, st));
 
     if (use_selector && B >= 2 && B <= 16) {
@@ -6606,6 +6737,8 @@ class DFlash2Engine {
     h_ctrl->ctx_len = ctx_len;
     h_ctrl->t1_token = t1_token;
     h_ctrl->guard_on = (guard_on >= 0) ? (guard_on ? 1 : 0) : slot_guard_on[0];
+    h_ctrl->slot = 0;
+    h_ctrl->kv_slot_offset = 0;
     D2_CK(cudaMemcpyAsync(d_ctrl, h_ctrl, sizeof(D2DraftCtrl), cudaMemcpyHostToDevice, st));
 
     auto copy_outputs = [&]() {
@@ -6687,6 +6820,8 @@ class DFlash2Engine {
     h_ctrl->ctx_len = ctx_len;
     h_ctrl->t1_token = t1_token;
     h_ctrl->guard_on = (guard_on >= 0) ? (guard_on ? 1 : 0) : slot_guard_on[0];
+    h_ctrl->slot = 0;
+    h_ctrl->kv_slot_offset = 0;
     D2_CK(cudaMemcpyAsync(d_ctrl, h_ctrl, sizeof(D2DraftCtrl), cudaMemcpyHostToDevice, st));
     enqueue_draft_body(B, false);
     std::vector<int32_t> tmp_top(static_cast<size_t>(M) * kTopK);
@@ -7154,7 +7289,9 @@ class DFlash2Engine {
                               int block_size,
                               int32_t* out_toks_flat, float* out_probs_flat,
                               const int32_t* guard_on_arr = nullptr,
-                              int32_t* out_topi_flat = nullptr) {
+                              int32_t* out_topi_flat = nullptr,
+                              int32_t* out_alt_toks_flat = nullptr,
+                              float* out_alt_probs_flat = nullptr) {
     if (is_dmtp || n_batch <= 0 || n_batch > kMaxBatchReqs) return false;
     const int B = std::min({block_size, max_block, max_batch_rows / n_batch});
     const int M_per = B - 1;
@@ -7226,22 +7363,29 @@ class DFlash2Engine {
         if (m < M_per) {
           out_toks_flat[b * 16 + m] = h_out_toks[b * 32 + m];
           if (out_probs_flat) out_probs_flat[b * 16 + m] = h_out_probs[b * 32 + m];
+          if (out_alt_toks_flat) out_alt_toks_flat[b * 16 + m] = h_out_toks[b * 32 + 16 + m];
+          if (out_alt_probs_flat) out_alt_probs_flat[b * 16 + m] = h_out_probs[b * 32 + 16 + m];
         } else {
           out_toks_flat[b * 16 + m] = -1;
           if (out_probs_flat) out_probs_flat[b * 16 + m] = 0.0f;
+          if (out_alt_toks_flat) out_alt_toks_flat[b * 16 + m] = -1;
+          if (out_alt_probs_flat) out_alt_probs_flat[b * 16 + m] = 0.0f;
         }
       }
     }
     return true;
   }
 
-  // Asynchronous CUDA-graphed batched lookahead (nb = 1..4 candidates sharing read-only KV slot 0):
+  // Asynchronous CUDA-graphed batched lookahead (nb = 1..4 candidates sharing read-only KV slot `kv_slot`):
   // Single pass over Q8 drafter weights; outputs both top-1 (b*32 + m) and top-2 (b*32 + 16 + m) into h_out_toks / h_out_probs!
   bool launch_draft_batch_lookahead_async(int n_batch, const int32_t* anchors, const int32_t* positions,
-                                          int block_size, int guard_on) {
+                                          int block_size, int guard_on, int kv_slot = 0) {
     if (is_dmtp || n_batch <= 0 || n_batch > 4) return false;
+    const int sl = (kv_slot >= 0 && kv_slot < kv_slots) ? kv_slot : 0;
     if (n_batch == 1) {
-      launch_draft_block_async(anchors[0], positions[0], block_size, guard_on);
+      slot_ctx_len[sl] = positions[0];
+      if (sl == 0) ctx_len = positions[0];
+      launch_draft_block_async(anchors[0], positions[0], block_size, guard_on, sl);
       return true;
     }
     const int B = std::min({block_size, max_block, max_batch_rows / n_batch});
@@ -7254,7 +7398,7 @@ class DFlash2Engine {
     h_bctrl->n_batch = n_batch;
     h_bctrl->B = B;
     for (int b = 0; b < n_batch; ++b) {
-      h_bctrl->slot[b] = 0;
+      h_bctrl->slot[b] = sl;
       h_bctrl->anchor[b] = anchors[b];
       h_bctrl->start_pos[b] = positions[b];
       h_bctrl->ctx_len[b] = positions[b];

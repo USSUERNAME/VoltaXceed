@@ -498,11 +498,12 @@ class GpuBackend final : public Backend {
     uint64_t min_stage_tier_vram = 0;
     size_t n_planned_stages = 1;
     bool planned_tp_ep = false;
-    const auto default_engine_max_rows = [](bool multi_stages, uint64_t vram_b, int req_slots, bool allow_128 = false) -> int {
+    const auto default_engine_max_rows = [&](bool multi_stages, uint64_t vram_b, int req_slots, bool allow_128 = false) -> int {
       const int cap = allow_128 ? gpu::kMaxWindowRows : std::min(gpu::kMaxWindowRows, 64);
       const auto d2m = platform::env_utf8("VX_DFLASH2_MODEL");
       if (d2m && !d2m->empty() && req_slots >= 2 && (multi_stages || vram_b >= 45'000'000'000ULL)) {
-        return std::min(cap, std::max(32, req_slots * 8));
+        const int per_slot = (allow_128 && (n_planned_stages >= 4 || vram_b >= 23'000'000'000ULL)) ? 16 : 8;
+        return std::min({cap, 256, std::max(32, req_slots * per_slot)});
       }
       if (allow_128 && req_slots >= 8 && multi_stages) {
         return std::min(cap, std::max(64, req_slots * 8));

@@ -80,15 +80,16 @@
     const bool late_ple = s7_late_ple_on() && E->ple_reader != nullptr;
     const bool defer_ple = late_ple;
     fill(rows, requests, bucket_for(buckets, static_cast<int>(rows.size())), 4 * static_cast<int>(rows.size()), true, {}, {}, {}, 0.f, defer_ple);
+    controller_ple_rows = 0;
     E->graph_key_offset = vx_s7_opt_on() ? (cur_short ? kShortKey : (cur_long ? kLongKey : 0)) : 0;
     const size_t copy_bytes = !vx_s7_opt_on()
         ? lay.total
         : (!late_ple
             ? (E->ple_layer < 0 && !E->first_stage
                    ? lay.embd
-                   : (E->d_ple_tab != nullptr
-                          ? std::min(lay.total, lay.ple + E->ple_id_stride * rows.size())
-                          : lay.total))
+                   : (E->ple_layer >= 0
+                          ? std::min(lay.total, lay.ple + (E->d_ple_tab != nullptr ? E->ple_id_stride : lay.ple_stride) * rows.size())
+                          : (E->first_stage ? std::min(lay.total, lay.embd + lay.embd_stride * rows.size()) : lay.embd)))
             : (E->first_stage ? (lay.embd + lay.embd_stride * rows.size()) : lay.embd));
     VX_CK(cudaMemcpyAsync(d_in, h_in, copy_bytes, cudaMemcpyHostToDevice, st));
     if (!vx_s7_opt_on()) VX_CK(cudaMemsetAsync(d_pruned, 0, sizeof(int32_t) * Rw, st));
@@ -132,7 +133,11 @@
         }
       } else {
         const bool is_multi = !dflash2_in_prefill && tree->requests.size() > 1;
-        dflash2::on_window_disarm(dflash2_sess, is_multi, is_multi && d2_dmtp_bypass_next);
+        if (is_multi && !d2_dmtp_bypass_next && dflash2_tap_buf && !w.rows.empty()) {
+          dflash2::on_window_begin_multi(dflash2_sess, dflash2_tap_buf, static_cast<int>(w.rows.size()));
+        } else {
+          dflash2::on_window_disarm(dflash2_sess, is_multi, is_multi && d2_dmtp_bypass_next);
+        }
       }
     }
   }
@@ -4250,20 +4255,46 @@
         side_d2h_guard.active = true;
       }
       if (dflash2_sess && dflash2_tap_buf) {
-        for (size_t it = 0; it < accepted.size(); ++it) {
-          const auto& ai = accepted[it];
-          if (ai.rows.empty()) continue;
-          const int base_p = rq(items[it].req).pos;
-          std::vector<int> dpos(ai.rows.size());
-          std::vector<int32_t> dtoks(ai.rows.size());
-          for (size_t j = 0; j < ai.rows.size(); ++j) {
-            dpos[j] = base_p + static_cast<int>(j);
-            dtoks[j] = attached_rows[static_cast<size_t>(ai.rows[j])].token;
+        if (accepted.size() >= 2 && !dflash2::is_dmtp(dflash2_sess) && !dflash2::tap_dump_enabled()) {
+          dflash2::MultiCommitReq mreqs[32]{};
+          std::vector<dflash2::MultiCommitReq> mreqs_vec;
+          dflash2::MultiCommitReq* mp = mreqs;
+          if (accepted.size() > 32) {
+            mreqs_vec.resize(accepted.size());
+            mp = mreqs_vec.data();
           }
-          dflash2::on_commit(dflash2_sess, items[it].req, dflash2_tap_buf, ai.rows.data(),
-                             dpos.data(), dtoks.data(), static_cast<int>(ai.rows.size()), /*is_prefill=*/false, st);
-          if (it < finals.size())
-            dflash2::on_bonus_token(dflash2_sess, items[it].req, base_p + static_cast<int>(ai.rows.size()), finals[it]);
+          int n_m = 0;
+          for (size_t it = 0; it < accepted.size(); ++it) {
+            const auto& ai = accepted[it];
+            if (ai.rows.empty()) continue;
+            auto& mr = mp[n_m++];
+            mr.req = items[it].req;
+            mr.rows = ai.rows.data();
+            mr.count = static_cast<int>(ai.rows.size());
+            mr.base_pos = rq(items[it].req).pos;
+            mr.has_bonus = (it < finals.size());
+            mr.bonus_token = mr.has_bonus ? finals[it] : -1;
+          }
+          if (n_m > 0) {
+            dflash2::on_multi_commit_and_kick(dflash2_sess, dflash2_tap_buf, mp, n_m,
+                                              /*kick_predraft=*/more, st);
+          }
+        } else {
+          for (size_t it = 0; it < accepted.size(); ++it) {
+            const auto& ai = accepted[it];
+            if (ai.rows.empty()) continue;
+            const int base_p = rq(items[it].req).pos;
+            std::vector<int> dpos(ai.rows.size());
+            std::vector<int32_t> dtoks(ai.rows.size());
+            for (size_t j = 0; j < ai.rows.size(); ++j) {
+              dpos[j] = base_p + static_cast<int>(j);
+              dtoks[j] = attached_rows[static_cast<size_t>(ai.rows[j])].token;
+            }
+            dflash2::on_commit(dflash2_sess, items[it].req, dflash2_tap_buf, ai.rows.data(),
+                               dpos.data(), dtoks.data(), static_cast<int>(ai.rows.size()), /*is_prefill=*/false, st);
+            if (it < finals.size())
+              dflash2::on_bonus_token(dflash2_sess, items[it].req, base_p + static_cast<int>(ai.rows.size()), finals[it]);
+          }
         }
       }
       if (side_hit) {
@@ -4787,6 +4818,15 @@ inline void SpecEngine::Impl::dflash2_init_session(const gguf::ModelFiles& mf, i
 }
 
 inline void SpecEngine::Impl::dflash2_release() {
+  if (roofline_prof_on && sacc.windows > 0) {
+    std::fprintf(stderr, "\n[VX_ROOFLINE_PROF FINAL win=%llu] %s\n",
+                 static_cast<unsigned long long>(sacc.windows), gap_report().c_str());
+    if (dflash2_sess) {
+      const std::string d2r = dflash2::stats_report(dflash2_sess);
+      if (!d2r.empty()) std::fprintf(stderr, "[VX_ROOFLINE_PROF DFlash2] %s\n", d2r.c_str());
+    }
+    std::fflush(stderr);
+  }
   bool tap_safe = true;
   if (dflash2_sess) {
     tap_safe = dflash2::destroy_session(dflash2_sess);

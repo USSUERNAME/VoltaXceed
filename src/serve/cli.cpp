@@ -2290,14 +2290,54 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
   }
   auto sched = std::make_unique<Scheduler>(*backends[0], sched_config(a, *backends[0], &m));
   for (size_t r = 1; r < backends.size(); ++r) sched->add_replica(*backends[r]);
-  const auto items = load_set(a, m);
+  auto split_by = [](const std::string& s, char d) {
+    std::vector<std::string> r;
+    size_t p = 0;
+    while (p <= s.size()) {
+      const size_t q = s.find(d, p);
+      if (q == std::string::npos) { r.push_back(s.substr(p)); break; }
+      r.push_back(s.substr(p, q - p));
+      p = q + 1;
+    }
+    return r;
+  };
+  std::vector<std::string> set_specs = a.has("set") ? split_by(a.get("set"), ';') : std::vector<std::string>{""};
+  std::vector<std::string> out_specs = a.has("out") ? split_by(a.get("out"), ';') : std::vector<std::string>{};
+  if (!out_specs.empty() && out_specs.size() != set_specs.size())
+    fail("vx bench: --out has {} entries but --set has {} entries", out_specs.size(), set_specs.size());
+  int total_mismatches = 0;
+  for (size_t set_idx = 0; set_idx < set_specs.size(); ++set_idx) {
+  Args a_set = a;
+  std::vector<int> cur_parsed_ns = parsed_ns;
+  bool cur_has_n = a.has("n") || a.has("concurrency");
+  {
+    std::string sp = set_specs[set_idx];
+    const size_t at_pos = sp.find('@');
+    if (at_pos != std::string::npos) {
+      const std::string n_part = sp.substr(at_pos + 1);
+      sp = sp.substr(0, at_pos);
+      cur_parsed_ns.clear();
+      for (const auto& ns_s : split_by(n_part, ',')) {
+        if (!ns_s.empty()) {
+          const int nv = parse_strict_int(ns_s, "--set@n");
+          if (nv < 1) fail("vx bench: --set@n values must be >= 1, got {}", nv);
+          cur_parsed_ns.push_back(nv);
+        }
+      }
+      if (cur_parsed_ns.empty()) fail("vx bench: --set@n must specify at least one integer >= 1");
+      cur_has_n = true;
+    }
+    if (!sp.empty()) a_set.opt["set"] = sp;
+    if (set_specs.size() > 1) std::printf("\n=== [Set %zu/%zu] %s ===\n", set_idx + 1, set_specs.size(), sp.c_str());
+  }
+  const auto items = load_set(a_set, m);
   std::vector<int> ns;
-  for (int n_val : parsed_ns) {
-    if (!a.has("n") && !a.has("concurrency") && backends[0]->info().max_slots > 0 && n_val > backends[0]->info().max_slots) continue;
+  for (int n_val : cur_parsed_ns) {
+    if (!cur_has_n && backends[0]->info().max_slots > 0 && n_val > backends[0]->info().max_slots) continue;
     ns.push_back(n_val);
   }
   if (ns.empty()) ns.push_back(std::max(1, backends[0]->info().max_slots));
-  json report = {{"backend", backends[0]->info().name}, {"mode", backends[0]->info().mode}, {"max_tokens", a.geti("max-tokens", 128)},
+  json report = {{"backend", backends[0]->info().name}, {"mode", backends[0]->info().mode}, {"set", a_set.get("set", "")}, {"max_tokens", a.geti("max-tokens", 128)},
                  {"temperature", a.getd("temperature", 0.0)}, {"relax_r", rep_relax_r}, {"relax_r_prose", rep_relax_rp}, {"runs", json::array()}};
   // alone: every item by itself (the invariance reference)
   std::map<size_t, std::vector<int32_t>> alone;
@@ -2399,8 +2439,10 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
           same = r.toks[k] == alone[k];
           if (!same) ++mismatches;
         }
-        reqs.push_back({{"item", items[pick[k]].id}, {"kind", items[pick[k]].kind}, {"prompt", u.prompt}, {"completion", u.completion},
-                        {"ttft_ms", u.ttft_ms}, {"decode_tok_s", tps}, {"finish", finish_name(r.fin[k])}, {"same_as_alone", same}});
+        json rq = {{"item", items[pick[k]].id}, {"kind", items[pick[k]].kind}, {"prompt", u.prompt}, {"completion", u.completion},
+                   {"ttft_ms", u.ttft_ms}, {"decode_tok_s", tps}, {"finish", finish_name(r.fin[k])}, {"same_as_alone", same}};
+        if (m.tok && rep == n_reps - 1 && k < 2) rq["sample_text"] = m.tok->decode(r.toks[k]);
+        reqs.push_back(std::move(rq));
       }
       // All N short requests start decoding together only after the last prefill finishes at max_ttft (sched.cpp:626 pending_short_pf).
       const double overlap_dec_s = (max_total - max_ttft) / 1000.0;
@@ -2490,16 +2532,19 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
                          {"lane_windows", {st.lane_windows[0], st.lane_windows[1]}},
                          {"stagger_mode", {st.stagger_mode[0], st.stagger_mode[1], st.stagger_mode[2], st.stagger_mode[3]}}};
   report["invariance_mismatches"] = mismatches;
-  if (a.has("out")) {
-    std::ofstream o(utf8_path(a.get("out")));
-    if (!o) fail("vx bench: cannot write --out '{}'", a.get("out"));
-    o << report.dump(1);
-    if (!o) fail("vx bench: write failed for --out '{}'", a.get("out"));
-    std::printf("wrote %s\n", a.get("out").c_str());
+  total_mismatches += mismatches;
+  if (!out_specs.empty()) {
+    const std::string& out_p = out_specs[set_idx];
+    std::ofstream o(utf8_path(out_p));
+    if (!o) fail("vx bench: cannot write --out '{}'", out_p);
+    o << report.dump(1, ' ', false, json::error_handler_t::replace);
+    if (!o) fail("vx bench: write failed for --out '{}'", out_p);
+    std::printf("wrote %s\n", out_p.c_str());
+  }
+  if (inv || n_turns >= 2) std::printf("invariance: %d mismatch(es)\n", mismatches);
   }
   sched->stop();
-  if (inv || n_turns >= 2) std::printf("invariance: %d mismatch(es)\n", mismatches);
-  return mismatches ? 3 : 0;
+  return total_mismatches ? 3 : 0;
 }
 
 // ---- vx fetch-mtp -------------------------------------------------------------------------------------------------------

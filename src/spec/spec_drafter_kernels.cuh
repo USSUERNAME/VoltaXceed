@@ -454,8 +454,13 @@
     return use;
   }
   bool s2_hc_prenormed = false;
-  bool s2_hc_q8s_will_run(const gpu::HcW& h) const {
-    if (!E || (E->tp_dense_active && E->tp_shard_hc)) return false;
+  bool s2_hc_q8s_will_run(const gpu::HcW& h, int R = 1) const {
+    if (!E || (E->tp_dense_active && E->tp_shard_hc) || R > 512) return false;
+    if (R >= std::max(gpu::Engine::Impl::pf_r_min_rows(), gpu::Engine::Impl::pf_hc_min_rows()) &&
+        sc.diag_s1 == 0 && E->pf_r_gemm_on &&
+        E->can_pf_dense_r_gemm(h.down.type, h.down.ncols, h.down.nrows, R, st, true) &&
+        E->can_pf_dense_r_gemm(h.up.type, h.up.ncols, h.up.nrows, R, st, true))
+      return false;
     return h.down.hc_q8s && h.up.hc_q8s && h.norm &&
            dense::p15::hc_q8s_supported(h.down.ncols, h.down.nrows, h.up.ncols, h.up.nrows, D.H, D.HC,
                                         h.has_inject, static_cast<int>(h.inject.type), h.inject.ncols, h.inject.nrows);
@@ -473,13 +478,32 @@
       fail("spec: HC down rows {} exceeds t320 capacity {}", h.down.nrows, t320_stride);
     const bool pre_normed = s2_hc_prenormed;
     s2_hc_prenormed = false;
-    if (s2_hc_q8s_will_run(h)) {
+    if (E && R >= std::max(gpu::Engine::Impl::pf_r_min_rows(), gpu::Engine::Impl::pf_hc_min_rows()) &&
+        sc.diag_s1 == 0 && E->pf_r_gemm_on && !(E->tp_dense_active && E->tp_shard_hc) &&
+        h.down.hc_q8s && h.up.hc_q8s && h.norm &&
+        E->can_pf_dense_r_gemm(h.down.type, h.down.ncols, h.down.nrows, R, st, true) &&
+        E->can_pf_dense_r_gemm(h.up.type, h.up.ncols, h.up.nrows, R, st, true)) {
       h6_offer = nullptr;
+      hc_norm_kernel<<<dim3(static_cast<unsigned>(D.HC), static_cast<unsigned>(R)), 256, 0, st>>>(d_hdr, hyp, h.norm, D, normed);
+      ck();
+      std::vector<Seg> s{{&h.down, t320, h.down.nrows, EPI_SILU_DIV4}};
+      if (h.has_inject) s.push_back({&h.inject, inj, D.HC, EPI_2SIGMOID_DIV4});
+      gemv(s, normed, D.HCH, R, d_sub);
+      gemv({{&h.up, mw, D.HCH, EPI_NONE}}, t320, h.down.nrows, R, d_sub);
+      hc_mix_kernel<<<grid_h(R), 256, 0, st>>>(d_hdr, mw, normed, D, mixed);
+      ck();
+      return;
+    }
+    if (s2_hc_q8s_will_run(h, R)) {
+      h6_offer = nullptr;
+      const bool hc_hi_ok = E && E->cfg.sel.mode == kern::Mode::Default &&
+                            !E->cfg.sel.require_batch_invariance && !E->cfg.sel.verify && sc.diag_s1 == 0;
       dense::p15::launch_hc_q8s(
           d_hdr, R, h.down.d, h.up.d,
           h.has_inject ? h.inject.d : nullptr, h.has_inject ? static_cast<int>(h.inject.type) : T_F16,
           h.has_inject ? h.inject.row_bytes : 0, h.has_inject,
-          h.norm, D.eps, hyp, D.HCH, normed, t320, h.down.nrows, inj, mixed, pre_normed, st, D.H, !E->cfg.sel.verify);
+          h.norm, D.eps, hyp, D.HCH, normed, t320, h.down.nrows, inj, mixed, pre_normed, st, D.H, !E->cfg.sel.verify,
+          false, false, hc_hi_ok);
       ck();
       return;
     }
@@ -673,9 +697,9 @@
     else {
       const size_t copy_b = s7_late_ple_on()
           ? lay.ple
-          : ((E && E->ple_layer >= 0 && E->d_ple_tab != nullptr)
-                 ? std::min(lay.total, lay.ple + E->ple_id_stride * static_cast<size_t>(R))
-                 : lay.total);
+          : ((E && E->ple_layer >= 0)
+                 ? std::min(lay.total, lay.ple + (E->d_ple_tab != nullptr ? E->ple_id_stride : lay.ple_stride) * static_cast<size_t>(R))
+                 : lay.ple);
       VX_CK(cudaMemcpyAsync(d_in, h_in, copy_b, cudaMemcpyHostToDevice, st));
     }
     const bool fuse_pruned = (fuse_chain_mask() & 8) != 0;
@@ -849,8 +873,9 @@
       launch_gdn_step(R, d_hdr, d_rows, E->d_slots, E->P, w.gl, conv_out, ab_a, ab_b, w.A, w.dt, D, ob, st);
       ck();
     } else {
-      sd::launch_tree_gdn_step(nreq_grid(), d_thdr, d_treq, d_rows, E->d_slots, d_trow, E->P, w.gl, conv_out, ab_a, ab_b,
-                               w.A, w.dt, D, ob, scr, st);
+      const bool gdn_fast_ilp = (E && E->cfg.sel.mode == Mode::Default && !E->cfg.sel.require_batch_invariance);
+      sd::launch_tree_gdn_step(std::min(nreq_grid(), R), d_thdr, d_treq, d_rows, E->d_slots, d_trow, E->P, w.gl, conv_out, ab_a, ab_b,
+                               w.A, w.dt, D, ob, scr, st, gdn_fast_ilp);
       ck();
     }
     l2s(5);
@@ -871,7 +896,7 @@
   void main_inject(int layer, int R, bool fused) {
     if (E && E->tp_dense_active) {
       const gpu::HcW& next_h = E->L[static_cast<size_t>(layer)].hc_ffn;
-      if (s2_hc_q8s_will_run(next_h)) {
+      if (s2_hc_q8s_will_run(next_h, R)) {
         s2_hc_prenormed = gpu::s7track::tp_push_allreduce_inject_hcnorm(
             *E, d_hdr, E->tp_sync_inject(layer), R, ybuf, inj, hyper, next_h.norm, rr, normed, D.HCH, st, true);
         return;
@@ -913,7 +938,7 @@
       const int ep_n = E->tp_ep_hi - E->tp_ep_lo;
       const int rp_gum =
           (dense::p15::fused_rp_on() && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance &&
-           sc.diag_s1 == 0 && !w.exp_tp && E->n_ram == 0 && (ep_n > 0 && ep_n <= 512) && R >= 1 && R <= 16 &&
+           sc.diag_s1 == 0 && !w.exp_tp && E->n_ram == 0 && (ep_n > 0 && ep_n <= 512) && R >= 1 && C <= kern::hc3::kMaxCells &&
            hc3_sc[0].groups && E->pick("hc3_expert", kAnyFormat, std::min(R, kGemvRows)) &&
            (kern::lane::is_nl3(static_cast<int>(w.t_gu)) || kern::lane::is_nl4(static_cast<int>(w.t_gu)) ||
             E->need("expert_gate_up", static_cast<uint32_t>(kern::lane::base(static_cast<int>(w.t_gu))), std::min(R, kGemvRows))->impl == "dense2") &&
@@ -966,7 +991,7 @@
         } else if (E->le == E->n_model_layers) {
           next_h = &E->hc_out;
         }
-        if (next_h && s2_hc_q8s_will_run(*next_h)) {
+        if (next_h && s2_hc_q8s_will_run(*next_h, R)) {
           s2_hc_prenormed = gpu::s7track::tp_push_allreduce_moe_inject_hcnorm(
               *E, d_hdr, E->tp_sync_moe(l), R, cell_ptr, dbuf, wts, sg, ds, sh_sharded, inj, hyper,
               next_h->norm, rr, normed, D.HCH, st, true);
@@ -1031,7 +1056,7 @@
       }
       const bool use_dist_am = attached_steps && vx_s7_opt_on() &&
           E->cfg.sel.mode != kern::Mode::Exact && !E->cfg.sel.require_batch_invariance &&
-          R <= 128 && gpu::s7track::tp_main_argmax_supported(*E);
+          R <= gpu::s7track::kTop1RowsCap && gpu::s7track::tp_main_argmax_supported(*E);
       if (use_dist_am) {
         gpu::s7track::tp_push_main_argmax(*E, d_hdr, E->tp_sync_logits(), R, logits_local, E->tp_head_off, E->head.nrows,
                                           am_v, am_i, non_terminal_stage ? nullptr : d_out,
@@ -1153,7 +1178,7 @@
   // kernels on the same cells: bits unchanged.
   void moe_s3(int l, const gpu::LayerW& w, int R, int C) {
     offload::DeviceView v = s3_view();
-    if (s2_hc_q8s_will_run(w.hc_ffn) || E->hc_fused(w.hc_ffn, R)) v.mw = nullptr;  // fused/Q8S HC mix writes no mw (S3's mean gates read it)
+    if (s2_hc_q8s_will_run(w.hc_ffn, R) || E->hc_fused(w.hc_ffn, R)) v.mw = nullptr;  // fused/Q8S HC mix writes no mw (S3's mean gates read it)
     cudaEvent_t sh_done = nullptr;
     bool down_done = false;
     // s3:shared_at: where the shared gate/up + silu (+ down) forks onto sh_st - 0 the MoE step start
@@ -1242,7 +1267,7 @@
     } else if (E->last_stage) {
       nh = &E->hc_out;
     }
-    return (nh && s2_hc_q8s_will_run(*nh) && nh->norm) ? nh : nullptr;
+    return (nh && s2_hc_q8s_will_run(*nh, R) && nh->norm) ? nh : nullptr;
 #else
     (void)l; (void)R;
     return nullptr;
@@ -1537,7 +1562,7 @@
     attn_mtp = false;
     if (mtp_kind == MtpStepKind::PrefixCacheOnly) return;  // no stale root/top-k/route output is consumed
     if (m_tp_active) {
-      if (s2_hc_q8s_will_run(m_hc_ffn)) {
+      if (s2_hc_q8s_will_run(m_hc_ffn, R)) {
         s2_hc_prenormed = gpu::s7track::tp_push_allreduce_inject_hcnorm(
             *E, d_hdr, E->tp_sync_mtp_attn(), R, ybuf, inj, m_hyper, m_hc_ffn.norm, rr, normed, D.HCH, st, true);
       } else if (s2_hc_tc_will_run(m_hc_ffn, R)) {
@@ -1631,7 +1656,7 @@
     if (shf) VX_CK(cudaStreamWaitEvent(st, ev_ms1, 0));
     else shared_expert(m_gate_sh, m_up_sh, m_down_sh, R);
     if (m_tp_active) {
-      if (mtp_kind != MtpStepKind::NoHead && s2_hc_q8s_will_run(m_hc_mix)) {
+      if (mtp_kind != MtpStepKind::NoHead && s2_hc_q8s_will_run(m_hc_mix, R)) {
         s2_hc_prenormed = gpu::s7track::tp_push_allreduce_moe_inject_hcnorm(
             *E, d_hdr, E->tp_sync_mtp_moe(), R, cell_ptr, dbuf, wts, sg, ds,
             m_sh_sharded ? 1 : 0, inj, m_hyper, m_hc_mix.norm, rr, normed, D.HCH, st, true);

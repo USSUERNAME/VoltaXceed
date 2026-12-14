@@ -75,7 +75,7 @@ struct TpEpView {
   float* tp_red_data = nullptr;             // shared host-L3 reduced output [kTpPushSlots][rows_cap * H]
   uint64_t* tp_red_flag = nullptr;          // shared host-L3 done flags [kTpPushSlots][kFlagStride64]
 };
-static constexpr int kTop1RowsCap = 128;
+static constexpr int kTop1RowsCap = 512;
 
 // Receiver side, in the receiving card's memory: where its inbox is - its own VRAM (P2P link, same card) or pinned host
 // memory (host-mailbox link, boards without P2P). Read by the receive kernel at run time, so linking can switch it.
@@ -1971,9 +1971,10 @@ __global__ void __launch_bounds__(256) tp_ll16_allreduce_inject_kernel(
   const int n = hdr->n_rows;
   const int H = d.H;
   const size_t total = static_cast<size_t>(n) * static_cast<size_t>(H);
-  const size_t pkt_idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  for (size_t pkt_idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       pkt_idx * 3 < total;
+       pkt_idx += static_cast<size_t>(gridDim.x) * blockDim.x) {
   const size_t base = pkt_idx * 3;
-  if (base >= total) return;
   const float v[3] = {
       ybuf[base],
       (base + 1 < total) ? ybuf[base + 1] : 0.f,
@@ -1989,33 +1990,35 @@ __global__ void __launch_bounds__(256) tp_ll16_allreduce_inject_kernel(
     const size_t stride_u4 = (static_cast<size_t>(tv->ll8_rows_cap) * static_cast<size_t>(H)) >> 1;
     const uint4 pkt = make_uint4(__float_as_uint(v[0]), __float_as_uint(v[1]), __float_as_uint(v[2]), seq);
     const size_t off_s = (static_cast<size_t>(slot) * world + rank) * stride_u4 + pkt_idx;
-    for (int p = 0; p < world; ++p) {
-      if (p == rank) continue;
-      s7_st_u4_vol(reinterpret_cast<uint4*>(tv->peer_ll8[p]) + off_s, pkt);
-    }
-    const uint4* my_base = reinterpret_cast<const uint4*>(tv->peer_ll8[rank]) +
-                           static_cast<size_t>(slot) * world * stride_u4 + pkt_idx;
-    float a0 = 0.f, a1 = 0.f, a2 = 0.f;
-    unsigned long long t_end = 0ull;
-    for (int p = 0; p < world; ++p) {
-      if (p == rank) {
-        a0 += v[0]; a1 += v[1]; a2 += v[2];
-      } else {
-        const uint4* mp = my_base + static_cast<size_t>(p) * stride_u4;
-        uint4 rv;
-        uint32_t spins = 0;
-        while ((rv = s7_ld_u4_vol(mp)).w != seq) {
-          if ((++spins & 16383u) == 0u) {
-            if (!t_end) t_end = s7_gtime() + kWaitNs;
-            else if (s7_gtime() > t_end) { st[5] = 1ull; return; }
-          }
-        }
-        a0 += __uint_as_float(rv.x);
-        a1 += __uint_as_float(rv.y);
-        a2 += __uint_as_float(rv.z);
+    {
+      for (int p = 0; p < world; ++p) {
+        if (p == rank) continue;
+        s7_st_u4_vol(reinterpret_cast<uint4*>(tv->peer_ll8[p]) + off_s, pkt);
       }
+      const uint4* my_base = reinterpret_cast<const uint4*>(tv->peer_ll8[rank]) +
+                             static_cast<size_t>(slot) * world * stride_u4 + pkt_idx;
+      float a0 = 0.f, a1 = 0.f, a2 = 0.f;
+      unsigned long long t_end = 0ull;
+      for (int p = 0; p < world; ++p) {
+        if (p == rank) {
+          a0 += v[0]; a1 += v[1]; a2 += v[2];
+        } else {
+          const uint4* mp = my_base + static_cast<size_t>(p) * stride_u4;
+          uint4 rv;
+          uint32_t spins = 0;
+          while ((rv = s7_ld_u4_vol(mp)).w != seq) {
+            if ((++spins & 16383u) == 0u) {
+              if (!t_end) t_end = s7_gtime() + kWaitNs;
+              else if (s7_gtime() > t_end) { st[5] = 1ull; return; }
+            }
+          }
+          a0 += __uint_as_float(rv.x);
+          a1 += __uint_as_float(rv.y);
+          a2 += __uint_as_float(rv.z);
+        }
+      }
+      a[0] = a0; a[1] = a1; a[2] = a2;
     }
-    a[0] = a0; a[1] = a1; a[2] = a2;
   }
 #pragma unroll
   for (int k = 0; k < 3; ++k) {
@@ -2029,6 +2032,7 @@ __global__ void __launch_bounds__(256) tp_ll16_allreduce_inject_kernel(
       }
     }
   }
+  }
 }
 
 __global__ void __launch_bounds__(256) tp_ll16_allreduce_moe_inject_kernel(
@@ -2038,9 +2042,10 @@ __global__ void __launch_bounds__(256) tp_ll16_allreduce_moe_inject_kernel(
   const int n = hdr->n_rows;
   const int H = d.H;
   const size_t total = static_cast<size_t>(n) * static_cast<size_t>(H);
-  const size_t pkt_idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  for (size_t pkt_idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       pkt_idx * 3 < total;
+       pkt_idx += static_cast<size_t>(gridDim.x) * blockDim.x) {
   const size_t base = pkt_idx * 3;
-  if (base >= total) return;
   float v[3] = {0.f, 0.f, 0.f};
 #pragma unroll
   for (int k = 0; k < 3; ++k) {
@@ -2067,33 +2072,35 @@ __global__ void __launch_bounds__(256) tp_ll16_allreduce_moe_inject_kernel(
     const size_t stride_u4 = (static_cast<size_t>(tv->ll8_rows_cap) * static_cast<size_t>(H)) >> 1;
     const uint4 pkt = make_uint4(__float_as_uint(v[0]), __float_as_uint(v[1]), __float_as_uint(v[2]), seq);
     const size_t off_s = (static_cast<size_t>(slot) * world + rank) * stride_u4 + pkt_idx;
-    for (int p = 0; p < world; ++p) {
-      if (p == rank) continue;
-      s7_st_u4_vol(reinterpret_cast<uint4*>(tv->peer_ll8[p]) + off_s, pkt);
-    }
-    const uint4* my_base = reinterpret_cast<const uint4*>(tv->peer_ll8[rank]) +
-                           static_cast<size_t>(slot) * world * stride_u4 + pkt_idx;
-    float a0 = 0.f, a1 = 0.f, a2 = 0.f;
-    unsigned long long t_end = 0ull;
-    for (int p = 0; p < world; ++p) {
-      if (p == rank) {
-        a0 += v[0]; a1 += v[1]; a2 += v[2];
-      } else {
-        const uint4* mp = my_base + static_cast<size_t>(p) * stride_u4;
-        uint4 rv;
-        uint32_t spins = 0;
-        while ((rv = s7_ld_u4_vol(mp)).w != seq) {
-          if ((++spins & 16383u) == 0u) {
-            if (!t_end) t_end = s7_gtime() + kWaitNs;
-            else if (s7_gtime() > t_end) { st[5] = 1ull; return; }
-          }
-        }
-        a0 += __uint_as_float(rv.x);
-        a1 += __uint_as_float(rv.y);
-        a2 += __uint_as_float(rv.z);
+    {
+      for (int p = 0; p < world; ++p) {
+        if (p == rank) continue;
+        s7_st_u4_vol(reinterpret_cast<uint4*>(tv->peer_ll8[p]) + off_s, pkt);
       }
+      const uint4* my_base = reinterpret_cast<const uint4*>(tv->peer_ll8[rank]) +
+                             static_cast<size_t>(slot) * world * stride_u4 + pkt_idx;
+      float a0 = 0.f, a1 = 0.f, a2 = 0.f;
+      unsigned long long t_end = 0ull;
+      for (int p = 0; p < world; ++p) {
+        if (p == rank) {
+          a0 += v[0]; a1 += v[1]; a2 += v[2];
+        } else {
+          const uint4* mp = my_base + static_cast<size_t>(p) * stride_u4;
+          uint4 rv;
+          uint32_t spins = 0;
+          while ((rv = s7_ld_u4_vol(mp)).w != seq) {
+            if ((++spins & 16383u) == 0u) {
+              if (!t_end) t_end = s7_gtime() + kWaitNs;
+              else if (s7_gtime() > t_end) { st[5] = 1ull; return; }
+            }
+          }
+          a0 += __uint_as_float(rv.x);
+          a1 += __uint_as_float(rv.y);
+          a2 += __uint_as_float(rv.z);
+        }
+      }
+      a[0] = a0; a[1] = a1; a[2] = a2;
     }
-    a[0] = a0; a[1] = a1; a[2] = a2;
   }
 #pragma unroll
   for (int k = 0; k < 3; ++k) {
@@ -2109,6 +2116,7 @@ __global__ void __launch_bounds__(256) tp_ll16_allreduce_moe_inject_kernel(
       }
     }
   }
+  }
 }
 
 template <int H_DIM = 2560, int WORLD = 4, bool EAGER = false>
@@ -2119,10 +2127,10 @@ __global__ void __launch_bounds__(256) tp_ll16_allreduce_inject_ss4_kernel(
   static_assert(WORLD == 2 || WORLD == 4, "tp_ll16_allreduce_inject_ss4_kernel supports WORLD=2 or WORLD=4");
   constexpr int C_BLKS = H_DIM / 256;
   const int n = hdr->n_rows;
-  const int r = static_cast<int>(blockIdx.x) / C_BLKS;
-  const int c_blk = static_cast<int>(blockIdx.x) % C_BLKS;
-  if (r >= n) return;
   const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, warp = tid >> 5;
+  for (int blk_id = static_cast<int>(blockIdx.x); blk_id < n * C_BLKS; blk_id += static_cast<int>(gridDim.x)) {
+  const int r = blk_id / C_BLKS;
+  const int c_blk = blk_id % C_BLKS;
   const int i = c_blk * 256 + tid;
   const size_t idx = static_cast<size_t>(r) * H_DIM + i;
   const float val = ybuf[idx];
@@ -2241,6 +2249,8 @@ __global__ void __launch_bounds__(256) tp_ll16_allreduce_inject_ss4_kernel(
     for (int o = 4; o > 0; o >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, o);
     if (w == 0) vx::kern::dense::p15::g_q8s_ss4[ss_slot][(r * 4 + s) * C_BLKS + c_blk] = tot;
   }
+  __syncthreads();
+  }
 }
 
 template <int H_DIM = 2560, int WORLD = 4, bool EAGER = false>
@@ -2253,10 +2263,10 @@ __global__ void __launch_bounds__(256) tp_ll16_allreduce_moe_inject_ss4_kernel(
   static_assert(WORLD == 2 || WORLD == 4, "tp_ll16_allreduce_moe_inject_ss4_kernel supports WORLD=2 or WORLD=4");
   constexpr int C_BLKS = H_DIM / 256;
   const int n = hdr->n_rows;
-  const int r = static_cast<int>(blockIdx.x) / C_BLKS;
-  const int c_blk = static_cast<int>(blockIdx.x) % C_BLKS;
-  if (r >= n) return;
   const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, warp = tid >> 5;
+  for (int blk_id = static_cast<int>(blockIdx.x); blk_id < n * C_BLKS; blk_id += static_cast<int>(gridDim.x)) {
+  const int r = blk_id / C_BLKS;
+  const int c_blk = blk_id % C_BLKS;
   const int i = c_blk * 256 + tid;
   const size_t idx = static_cast<size_t>(r) * H_DIM + i;
   float part = 0.f;
@@ -2390,6 +2400,8 @@ __global__ void __launch_bounds__(256) tp_ll16_allreduce_moe_inject_ss4_kernel(
     for (int o = 4; o > 0; o >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, o);
     if (w == 0) vx::kern::dense::p15::g_q8s_ss4[ss_slot][(r * 4 + s) * C_BLKS + c_blk] = tot;
   }
+  __syncthreads();
+  }
 }
 
 
@@ -2408,7 +2420,7 @@ inline bool tp_ll16_3peer_on() {
   return on;
 }
 
-template <int H_DIM = 2048, int SLEEP_NS = 48>
+template <int H_DIM = 2048, int SLEEP_NS = 48, bool WRITE_SS4 = true>
 __global__ void __launch_bounds__(288) tp_ll16_allreduce_3peer_inject_ss4_kernel(
     const exec::WindowHeader* hdr, const TpEpView* tv, int sync_id, const float* __restrict__ ybuf,
     const float* __restrict__ inj, unsigned long long* st, float* __restrict__ hyper,
@@ -2416,94 +2428,193 @@ __global__ void __launch_bounds__(288) tp_ll16_allreduce_3peer_inject_ss4_kernel
   constexpr int WORLD = 4;
   constexpr int C_BLKS = H_DIM / 256;
   const int n = hdr->n_rows;
-  const int r = static_cast<int>(blockIdx.x) / C_BLKS;
-  const int c_blk = static_cast<int>(blockIdx.x) % C_BLKS;
-  if (r >= n) return;
+  const int total_blks = n * C_BLKS;
   const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, warp = tid >> 5;
   const int rank = tv->rank;
-
+  const int grp = warp / 3;
+  const int k = (warp % 3) * 32 + lane;
+  const int peer = (grp < rank) ? grp : (grp + 1);
+  const int slot = sync_id & (kTpPushSlots - 1);
+  const uint32_t seq = tp_ll8_seq(hdr->epoch, sync_id);
+  const size_t stride_u4 = (static_cast<size_t>(tv->ll8_rows_cap) * H_DIM) >> 1;
   __shared__ float sh_v[258];
   __shared__ float sh_p[3][258];
   __shared__ float ws[4][8];
 
-  float val = 0.f;
-  if (tid < 256) {
-    val = ybuf[static_cast<size_t>(r) * H_DIM + c_blk * 256 + tid];
-    sh_v[tid] = val;
-    if (tid < 2) sh_v[256 + tid] = 0.f;
-  }
-  __syncthreads();
+  if (total_blks <= static_cast<int>(gridDim.x)) {
+    const int blk_id = static_cast<int>(blockIdx.x);
+    if (blk_id >= total_blks) return;
+    const int r = blk_id / C_BLKS;
+    const int c_blk = blk_id % C_BLKS;
+    float val = 0.f;
+    if (tid < 256) {
+      val = ybuf[static_cast<size_t>(r) * H_DIM + c_blk * 256 + tid];
+      sh_v[tid] = val;
+      if (tid < 2) sh_v[256 + tid] = 0.f;
+    }
+    __syncthreads();
+    bool timed_out = false;
+    if (k < 86) {
+      const size_t pkt_idx = static_cast<size_t>(blk_id) * 86 + k;
+      const uint4 pkt = make_uint4(__float_as_uint(sh_v[3 * k]),
+                                   __float_as_uint(sh_v[3 * k + 1]),
+                                   __float_as_uint(sh_v[3 * k + 2]), seq);
+      const size_t off_s = (static_cast<size_t>(slot) * WORLD + rank) * stride_u4 + pkt_idx;
+      s7_st_u4_vol(reinterpret_cast<uint4*>(tv->peer_ll8[peer]) + off_s, pkt);
 
-  bool timed_out = false;
-  const int grp = warp / 3;
-  const int k = (warp % 3) * 32 + lane;
-  const int peer = (grp < rank) ? grp : (grp + 1);
-  if (k < 86) {
-    const int slot = sync_id & (kTpPushSlots - 1);
-    const uint32_t seq = tp_ll8_seq(hdr->epoch, sync_id);
-    const size_t stride_u4 = (static_cast<size_t>(tv->ll8_rows_cap) * H_DIM) >> 1;
-    const size_t pkt_idx = static_cast<size_t>(r * C_BLKS + c_blk) * 86 + k;
-    const uint4 pkt = make_uint4(__float_as_uint(sh_v[3 * k]),
-                                 __float_as_uint(sh_v[3 * k + 1]),
-                                 __float_as_uint(sh_v[3 * k + 2]), seq);
-    const size_t off_s = (static_cast<size_t>(slot) * WORLD + rank) * stride_u4 + pkt_idx;
-    s7_st_u4_vol(reinterpret_cast<uint4*>(tv->peer_ll8[peer]) + off_s, pkt);
-
-    const uint4* mp = reinterpret_cast<const uint4*>(tv->peer_ll8[rank]) +
-                      (static_cast<size_t>(slot) * WORLD + peer) * stride_u4 + pkt_idx;
-    uint4 rv = s7_ld_u4_vol(mp);
-    unsigned long long t_end = 0ull;
-    uint32_t spins = 0;
-    while (rv.w != seq) {
+      const uint4* mp = reinterpret_cast<const uint4*>(tv->peer_ll8[rank]) +
+                        (static_cast<size_t>(slot) * WORLD + peer) * stride_u4 + pkt_idx;
+      uint4 rv = s7_ld_u4_vol(mp);
+      unsigned long long t_end = 0ull;
+      uint32_t spins = 0;
+      while (rv.w != seq) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-      if constexpr (SLEEP_NS > 0) __nanosleep(SLEEP_NS);
+        if constexpr (SLEEP_NS > 0) __nanosleep(SLEEP_NS);
 #endif
-      rv = s7_ld_u4_vol(mp);
-      if ((++spins & 16383u) == 0u) {
-        if (!t_end) t_end = s7_gtime() + kWaitNs;
-        else if (s7_gtime() > t_end) { st[5] = 1ull; timed_out = true; break; }
+        rv = s7_ld_u4_vol(mp);
+        if ((++spins & 16383u) == 0u) {
+          if (!t_end) t_end = s7_gtime() + kWaitNs;
+          else if (s7_gtime() > t_end) { st[5] = 1ull; timed_out = true; break; }
+        }
+      }
+      if (!timed_out) {
+        sh_p[grp][3 * k]     = __uint_as_float(rv.x);
+        sh_p[grp][3 * k + 1] = __uint_as_float(rv.y);
+        sh_p[grp][3 * k + 2] = __uint_as_float(rv.z);
       }
     }
-    if (!timed_out) {
-      sh_p[grp][3 * k]     = __uint_as_float(rv.x);
-      sh_p[grp][3 * k + 1] = __uint_as_float(rv.y);
-      sh_p[grp][3 * k + 2] = __uint_as_float(rv.z);
+    if (__syncthreads_or(timed_out)) return;
+    if (tid < 256) {
+      float acc = 0.f;
+#pragma unroll
+      for (int p = 0; p < WORLD; ++p) {
+        if (p == rank) acc += val;
+        else acc += sh_p[(p < rank) ? p : (p - 1)][tid];
+      }
+      const int i = c_blk * 256 + tid;
+#pragma unroll
+      for (int s = 0; s < 4; ++s) {
+        const size_t off = (static_cast<size_t>(r) * 4 + s) * H_DIM + i;
+        float* hp = hyper + off;
+        const float hv = fmaf(acc, inj[r * 4 + s], *hp);
+        *hp = hv;
+        if constexpr (WRITE_SS4) {
+          hyp4s[off] = hv * __ldg(next_nw + static_cast<size_t>(s) * H_DIM + i);
+          float ss = hv * hv;
+#pragma unroll
+          for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+          if (lane == 0) ws[s][warp] = ss;
+        }
+      }
     }
+    if constexpr (WRITE_SS4) {
+      __syncthreads();
+      if (tid < 32) {
+        const int s = tid >> 3, w = tid & 7;
+        float tot = ws[s][w];
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, o);
+        if (w == 0) vx::kern::dense::p15::g_q8s_ss4[ss_slot][(r * 4 + s) * C_BLKS + c_blk] = tot;
+      }
+    }
+    return;
   }
-  if (__syncthreads_or(timed_out)) return;
 
-  if (tid < 256) {
-    float acc = 0.f;
-#pragma unroll
-    for (int p = 0; p < WORLD; ++p) {
-      if (p == rank) acc += val;
-      else acc += sh_p[(p < rank) ? p : (p - 1)][tid];
+  // Pipelined 2-loop NVLink2 line-rate burst for R > 60 (C=8..32):
+  // Loop 1 pushes all packets across all 3 NVLink2 peers without blocking; Loop 2 drains arrived local L2 packets.
+  uint4* peer_dst = reinterpret_cast<uint4*>(tv->peer_ll8[peer]) + (static_cast<size_t>(slot) * WORLD + rank) * stride_u4;
+  for (int blk_id = static_cast<int>(blockIdx.x); blk_id < total_blks; blk_id += static_cast<int>(gridDim.x)) {
+    const int r = blk_id / C_BLKS;
+    const int c_blk = blk_id % C_BLKS;
+    if (tid < 256) {
+      sh_v[tid] = ybuf[static_cast<size_t>(r) * H_DIM + c_blk * 256 + tid];
+      if (tid < 2) sh_v[256 + tid] = 0.f;
     }
-    const int i = c_blk * 256 + tid;
-#pragma unroll
-    for (int s = 0; s < 4; ++s) {
-      const size_t off = (static_cast<size_t>(r) * 4 + s) * H_DIM + i;
-      float* hp = hyper + off;
-      const float hv = fmaf(acc, inj[r * 4 + s], *hp);
-      *hp = hv;
-      hyp4s[off] = hv * __ldg(next_nw + static_cast<size_t>(s) * H_DIM + i);
-      float ss = hv * hv;
-#pragma unroll
-      for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
-      if (lane == 0) ws[s][warp] = ss;
+    __syncthreads();
+    if (k < 43) {
+      const size_t pkt_idx = static_cast<size_t>(blk_id) * 48 + k;
+      const __half2 h0 = __floats2half2_rn(sh_v[6 * k],     sh_v[6 * k + 1]);
+      const __half2 h1 = __floats2half2_rn(sh_v[6 * k + 2], sh_v[6 * k + 3]);
+      const __half2 h2 = __floats2half2_rn(sh_v[6 * k + 4], sh_v[6 * k + 5]);
+      const uint4 pkt = make_uint4(*reinterpret_cast<const uint32_t*>(&h0),
+                                   *reinterpret_cast<const uint32_t*>(&h1),
+                                   *reinterpret_cast<const uint32_t*>(&h2), seq);
+      s7_st_u4_vol(peer_dst + pkt_idx, pkt);
     }
+    __syncthreads();
   }
-  __syncthreads();
-  if (tid < 32) {
-    const int s = tid >> 3, w = tid & 7;
-    float tot = ws[s][w];
+
+  const uint4* my_src = reinterpret_cast<const uint4*>(tv->peer_ll8[rank]) +
+                        (static_cast<size_t>(slot) * WORLD + peer) * stride_u4;
+  for (int blk_id = static_cast<int>(blockIdx.x); blk_id < total_blks; blk_id += static_cast<int>(gridDim.x)) {
+    const int r = blk_id / C_BLKS;
+    const int c_blk = blk_id % C_BLKS;
+    bool timed_out = false;
+    if (k < 43) {
+      const size_t pkt_idx = static_cast<size_t>(blk_id) * 48 + k;
+      const uint4* mp = my_src + pkt_idx;
+      uint4 rv = s7_ld_u4_vol(mp);
+      unsigned long long t_end = 0ull;
+      uint32_t spins = 0;
+      while (rv.w != seq) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        if constexpr (SLEEP_NS > 0) __nanosleep(SLEEP_NS);
+#endif
+        rv = s7_ld_u4_vol(mp);
+        if ((++spins & 16383u) == 0u) {
+          if (!t_end) t_end = s7_gtime() + kWaitNs;
+          else if (s7_gtime() > t_end) { st[5] = 1ull; timed_out = true; break; }
+        }
+      }
+      if (!timed_out) {
+        const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&rv.x));
+        const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&rv.y));
+        const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&rv.z));
+        sh_p[grp][6 * k + 0] = f0.x; sh_p[grp][6 * k + 1] = f0.y;
+        sh_p[grp][6 * k + 2] = f1.x; sh_p[grp][6 * k + 3] = f1.y;
+        sh_p[grp][6 * k + 4] = f2.x; sh_p[grp][6 * k + 5] = f2.y;
+      }
+    }
+    if (__syncthreads_or(timed_out)) return;
+    if (tid < 256) {
+      const int i = c_blk * 256 + tid;
+      const float val = ybuf[static_cast<size_t>(r) * H_DIM + i];
+      float acc = 0.f;
 #pragma unroll
-    for (int o = 4; o > 0; o >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, o);
-    if (w == 0) vx::kern::dense::p15::g_q8s_ss4[ss_slot][(r * 4 + s) * C_BLKS + c_blk] = tot;
+      for (int p = 0; p < WORLD; ++p) {
+        if (p == rank) acc += val;
+        else acc += sh_p[(p < rank) ? p : (p - 1)][tid];
+      }
+#pragma unroll
+      for (int s = 0; s < 4; ++s) {
+        const size_t off = (static_cast<size_t>(r) * 4 + s) * H_DIM + i;
+        float* hp = hyper + off;
+        const float hv = fmaf(acc, inj[r * 4 + s], *hp);
+        *hp = hv;
+        if constexpr (WRITE_SS4) {
+          hyp4s[off] = hv * __ldg(next_nw + static_cast<size_t>(s) * H_DIM + i);
+          float ss = hv * hv;
+#pragma unroll
+          for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+          if (lane == 0) ws[s][warp] = ss;
+        }
+      }
+    }
+    if constexpr (WRITE_SS4) {
+      __syncthreads();
+      if (tid < 32) {
+        const int s = tid >> 3, w = tid & 7;
+        float tot = ws[s][w];
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, o);
+        if (w == 0) vx::kern::dense::p15::g_q8s_ss4[ss_slot][(r * 4 + s) * C_BLKS + c_blk] = tot;
+      }
+    }
+    __syncthreads();
   }
 }
 
-template <int H_DIM = 2048, int SLEEP_NS = 48>
+template <int H_DIM = 2048, int SLEEP_NS = 48, bool WRITE_SS4 = true>
 __global__ void __launch_bounds__(288) tp_ll16_allreduce_3peer_moe_inject_ss4_kernel(
     const exec::WindowHeader* hdr, const TpEpView* tv, int sync_id, const uint64_t* __restrict__ cell_ptr,
     const float* __restrict__ dbuf, const float* __restrict__ wts, const float* __restrict__ sg,
@@ -2513,97 +2624,681 @@ __global__ void __launch_bounds__(288) tp_ll16_allreduce_3peer_moe_inject_ss4_ke
   constexpr int WORLD = 4;
   constexpr int C_BLKS = H_DIM / 256;
   const int n = hdr->n_rows;
-  const int r = static_cast<int>(blockIdx.x) / C_BLKS;
-  const int c_blk = static_cast<int>(blockIdx.x) % C_BLKS;
-  if (r >= n) return;
+  const int total_blks = n * C_BLKS;
   const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, warp = tid >> 5;
   const int rank = tv->rank;
-  const int i = c_blk * 256 + tid;
-  const size_t idx = static_cast<size_t>(r) * H_DIM + i;
-
+  const int grp = warp / 3;
+  const int k = (warp % 3) * 32 + lane;
+  const int peer = (grp < rank) ? grp : (grp + 1);
+  const int slot = sync_id & (kTpPushSlots - 1);
+  const uint32_t seq = tp_ll8_seq(hdr->epoch, sync_id);
+  const size_t stride_u4 = (static_cast<size_t>(tv->ll8_rows_cap) * H_DIM) >> 1;
   __shared__ float sh_v[258];
   __shared__ float sh_p[3][258];
   __shared__ float ws[4][8];
 
-  float part = 0.f;
-  if (tid < 256) {
+  if (total_blks <= static_cast<int>(gridDim.x)) {
+    const int blk_id = static_cast<int>(blockIdx.x);
+    if (blk_id >= total_blks) return;
+    const int r = blk_id / C_BLKS;
+    const int c_blk = blk_id % C_BLKS;
+    const int i = c_blk * 256 + tid;
+    const size_t idx = static_cast<size_t>(r) * H_DIM + i;
+    float part = 0.f;
+    if (tid < 256) {
 #pragma unroll
-    for (int k = 0; k < 8; ++k) {
-      const int c = r * 8 + k;
-      if (cell_ptr[c] != 0ull) part = fmaf(wts[c], dbuf[static_cast<int64_t>(c) * H_DIM + i], part);
+      for (int e = 0; e < 8; ++e) {
+        const int c = r * 8 + e;
+        if (cell_ptr[c] != 0ull) part = fmaf(wts[c], dbuf[static_cast<int64_t>(c) * H_DIM + i], part);
+      }
+      if (sh_sharded) part = fmaf(sg[r], shared[idx], part);
+      sh_v[tid] = part;
+      if (tid < 2) sh_v[256 + tid] = 0.f;
     }
-    if (sh_sharded) part = fmaf(sg[r], shared[idx], part);
-    sh_v[tid] = part;
-    if (tid < 2) sh_v[256 + tid] = 0.f;
-  }
-  __syncthreads();
+    __syncthreads();
+    bool timed_out = false;
+    if (k < 86) {
+      const size_t pkt_idx = static_cast<size_t>(blk_id) * 86 + k;
+      const uint4 pkt = make_uint4(__float_as_uint(sh_v[3 * k]),
+                                   __float_as_uint(sh_v[3 * k + 1]),
+                                   __float_as_uint(sh_v[3 * k + 2]), seq);
+      const size_t off_s = (static_cast<size_t>(slot) * WORLD + rank) * stride_u4 + pkt_idx;
+      s7_st_u4_vol(reinterpret_cast<uint4*>(tv->peer_ll8[peer]) + off_s, pkt);
 
-  bool timed_out = false;
-  const int grp = warp / 3;
-  const int k = (warp % 3) * 32 + lane;
-  const int peer = (grp < rank) ? grp : (grp + 1);
-  if (k < 86) {
-    const int slot = sync_id & (kTpPushSlots - 1);
-    const uint32_t seq = tp_ll8_seq(hdr->epoch, sync_id);
-    const size_t stride_u4 = (static_cast<size_t>(tv->ll8_rows_cap) * H_DIM) >> 1;
-    const size_t pkt_idx = static_cast<size_t>(r * C_BLKS + c_blk) * 86 + k;
-    const uint4 pkt = make_uint4(__float_as_uint(sh_v[3 * k]),
-                                 __float_as_uint(sh_v[3 * k + 1]),
-                                 __float_as_uint(sh_v[3 * k + 2]), seq);
-    const size_t off_s = (static_cast<size_t>(slot) * WORLD + rank) * stride_u4 + pkt_idx;
-    s7_st_u4_vol(reinterpret_cast<uint4*>(tv->peer_ll8[peer]) + off_s, pkt);
-
-    const uint4* mp = reinterpret_cast<const uint4*>(tv->peer_ll8[rank]) +
-                      (static_cast<size_t>(slot) * WORLD + peer) * stride_u4 + pkt_idx;
-    uint4 rv = s7_ld_u4_vol(mp);
-    unsigned long long t_end = 0ull;
-    uint32_t spins = 0;
-    while (rv.w != seq) {
+      const uint4* mp = reinterpret_cast<const uint4*>(tv->peer_ll8[rank]) +
+                        (static_cast<size_t>(slot) * WORLD + peer) * stride_u4 + pkt_idx;
+      uint4 rv = s7_ld_u4_vol(mp);
+      unsigned long long t_end = 0ull;
+      uint32_t spins = 0;
+      while (rv.w != seq) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-      if constexpr (SLEEP_NS > 0) __nanosleep(SLEEP_NS);
+        if constexpr (SLEEP_NS > 0) __nanosleep(SLEEP_NS);
 #endif
-      rv = s7_ld_u4_vol(mp);
-      if ((++spins & 16383u) == 0u) {
-        if (!t_end) t_end = s7_gtime() + kWaitNs;
-        else if (s7_gtime() > t_end) { st[5] = 1ull; timed_out = true; break; }
+        rv = s7_ld_u4_vol(mp);
+        if ((++spins & 16383u) == 0u) {
+          if (!t_end) t_end = s7_gtime() + kWaitNs;
+          else if (s7_gtime() > t_end) { st[5] = 1ull; timed_out = true; break; }
+        }
+      }
+      if (!timed_out) {
+        sh_p[grp][3 * k]     = __uint_as_float(rv.x);
+        sh_p[grp][3 * k + 1] = __uint_as_float(rv.y);
+        sh_p[grp][3 * k + 2] = __uint_as_float(rv.z);
       }
     }
-    if (!timed_out) {
-      sh_p[grp][3 * k]     = __uint_as_float(rv.x);
-      sh_p[grp][3 * k + 1] = __uint_as_float(rv.y);
-      sh_p[grp][3 * k + 2] = __uint_as_float(rv.z);
+    if (__syncthreads_or(timed_out)) return;
+    if (tid < 256) {
+      float acc = 0.f;
+#pragma unroll
+      for (int p = 0; p < WORLD; ++p) {
+        if (p == rank) acc += part;
+        else acc += sh_p[(p < rank) ? p : (p - 1)][tid];
+      }
+      if (!sh_sharded) acc = fmaf(sg[r], shared[idx], acc);
+#pragma unroll
+      for (int s = 0; s < 4; ++s) {
+        const size_t off = (static_cast<size_t>(r) * 4 + s) * H_DIM + i;
+        float* hp = hyper + off;
+        const float hv = fmaf(acc, inj[r * 4 + s], *hp);
+        *hp = hv;
+        if constexpr (WRITE_SS4) {
+          hyp4s[off] = hv * __ldg(next_nw + static_cast<size_t>(s) * H_DIM + i);
+          float ss = hv * hv;
+#pragma unroll
+          for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+          if (lane == 0) ws[s][warp] = ss;
+        }
+      }
     }
+    if constexpr (WRITE_SS4) {
+      __syncthreads();
+      if (tid < 32) {
+        const int s = tid >> 3, w = tid & 7;
+        float tot = ws[s][w];
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, o);
+        if (w == 0) vx::kern::dense::p15::g_q8s_ss4[ss_slot][(r * 4 + s) * C_BLKS + c_blk] = tot;
+      }
+    }
+    return;
   }
-  if (__syncthreads_or(timed_out)) return;
 
-  if (tid < 256) {
-    float acc = 0.f;
+  // Pipelined 2-loop NVLink2 burst for R > 60 (C=8..32):
+  // Loop 1 combines 8 experts -> stashes local float in unused self-slice of peer_ll8[rank] (L2-cached) + pushes NVLink2 packets.
+  const size_t stride_u2 = static_cast<size_t>(tv->ll8_rows_cap) * H_DIM;
+  float* self_f = reinterpret_cast<float*>(tv->peer_ll8[rank] + (static_cast<size_t>(slot) * WORLD + rank) * stride_u2);
+  uint4* peer_dst = reinterpret_cast<uint4*>(tv->peer_ll8[peer]) + (static_cast<size_t>(slot) * WORLD + rank) * stride_u4;
+  for (int blk_id = static_cast<int>(blockIdx.x); blk_id < total_blks; blk_id += static_cast<int>(gridDim.x)) {
+    const int r = blk_id / C_BLKS;
+    const int c_blk = blk_id % C_BLKS;
+    const int i = c_blk * 256 + tid;
+    const size_t idx = static_cast<size_t>(r) * H_DIM + i;
+    if (tid < 256) {
+      float part = 0.f;
 #pragma unroll
-    for (int p = 0; p < WORLD; ++p) {
-      if (p == rank) acc += part;
-      else acc += sh_p[(p < rank) ? p : (p - 1)][tid];
+      for (int e = 0; e < 8; ++e) {
+        const int c = r * 8 + e;
+        if (cell_ptr[c] != 0ull) part = fmaf(wts[c], dbuf[static_cast<int64_t>(c) * H_DIM + i], part);
+      }
+      if (sh_sharded) part = fmaf(sg[r], shared[idx], part);
+      self_f[idx] = part;
+      sh_v[tid] = part;
+      if (tid < 2) sh_v[256 + tid] = 0.f;
     }
-    if (!sh_sharded) acc = fmaf(sg[r], shared[idx], acc);
+    __syncthreads();
+    if (k < 43) {
+      const size_t pkt_idx = static_cast<size_t>(blk_id) * 48 + k;
+      const __half2 h0 = __floats2half2_rn(sh_v[6 * k],     sh_v[6 * k + 1]);
+      const __half2 h1 = __floats2half2_rn(sh_v[6 * k + 2], sh_v[6 * k + 3]);
+      const __half2 h2 = __floats2half2_rn(sh_v[6 * k + 4], sh_v[6 * k + 5]);
+      const uint4 pkt = make_uint4(*reinterpret_cast<const uint32_t*>(&h0),
+                                   *reinterpret_cast<const uint32_t*>(&h1),
+                                   *reinterpret_cast<const uint32_t*>(&h2), seq);
+      s7_st_u4_vol(peer_dst + pkt_idx, pkt);
+    }
+    __syncthreads();
+  }
+
+  const uint4* my_src = reinterpret_cast<const uint4*>(tv->peer_ll8[rank]) +
+                        (static_cast<size_t>(slot) * WORLD + peer) * stride_u4;
+  for (int blk_id = static_cast<int>(blockIdx.x); blk_id < total_blks; blk_id += static_cast<int>(gridDim.x)) {
+    const int r = blk_id / C_BLKS;
+    const int c_blk = blk_id % C_BLKS;
+    const int i = c_blk * 256 + tid;
+    const size_t idx = static_cast<size_t>(r) * H_DIM + i;
+    bool timed_out = false;
+    if (k < 43) {
+      const size_t pkt_idx = static_cast<size_t>(blk_id) * 48 + k;
+      const uint4* mp = my_src + pkt_idx;
+      uint4 rv = s7_ld_u4_vol(mp);
+      unsigned long long t_end = 0ull;
+      uint32_t spins = 0;
+      while (rv.w != seq) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        if constexpr (SLEEP_NS > 0) __nanosleep(SLEEP_NS);
+#endif
+        rv = s7_ld_u4_vol(mp);
+        if ((++spins & 16383u) == 0u) {
+          if (!t_end) t_end = s7_gtime() + kWaitNs;
+          else if (s7_gtime() > t_end) { st[5] = 1ull; timed_out = true; break; }
+        }
+      }
+      if (!timed_out) {
+        const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&rv.x));
+        const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&rv.y));
+        const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&rv.z));
+        sh_p[grp][6 * k + 0] = f0.x; sh_p[grp][6 * k + 1] = f0.y;
+        sh_p[grp][6 * k + 2] = f1.x; sh_p[grp][6 * k + 3] = f1.y;
+        sh_p[grp][6 * k + 4] = f2.x; sh_p[grp][6 * k + 5] = f2.y;
+      }
+    }
+    if (__syncthreads_or(timed_out)) return;
+    if (tid < 256) {
+      const float part = self_f[idx];
+      float acc = 0.f;
 #pragma unroll
-    for (int s = 0; s < 4; ++s) {
-      const size_t off = (static_cast<size_t>(r) * 4 + s) * H_DIM + i;
-      float* hp = hyper + off;
-      const float hv = fmaf(acc, inj[r * 4 + s], *hp);
-      *hp = hv;
-      hyp4s[off] = hv * __ldg(next_nw + static_cast<size_t>(s) * H_DIM + i);
-      float ss = hv * hv;
+      for (int p = 0; p < WORLD; ++p) {
+        if (p == rank) acc += part;
+        else acc += sh_p[(p < rank) ? p : (p - 1)][tid];
+      }
+      if (!sh_sharded) acc = fmaf(sg[r], shared[idx], acc);
 #pragma unroll
-      for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
-      if (lane == 0) ws[s][warp] = ss;
+      for (int s = 0; s < 4; ++s) {
+        const size_t off = (static_cast<size_t>(r) * 4 + s) * H_DIM + i;
+        float* hp = hyper + off;
+        const float hv = fmaf(acc, inj[r * 4 + s], *hp);
+        *hp = hv;
+        if constexpr (WRITE_SS4) {
+          hyp4s[off] = hv * __ldg(next_nw + static_cast<size_t>(s) * H_DIM + i);
+          float ss = hv * hv;
+#pragma unroll
+          for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+          if (lane == 0) ws[s][warp] = ss;
+        }
+      }
+    }
+    if constexpr (WRITE_SS4) {
+      __syncthreads();
+      if (tid < 32) {
+        const int s = tid >> 3, w = tid & 7;
+        float tot = ws[s][w];
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, o);
+        if (w == 0) vx::kern::dense::p15::g_q8s_ss4[ss_slot][(r * 4 + s) * C_BLKS + c_blk] = tot;
+      }
+    }
+    __syncthreads();
+  }
+}
+
+
+inline bool tp_ll16_rsag_on() {
+  static const bool on = [] {
+    const char* s = std::getenv("VX_LL16_RSAG");
+    return (!s || !*s) ? true : (std::atoi(s) != 0);
+  }();
+  return on;
+}
+
+inline int tp_ll16_rsag_grid(int R) {
+  static const int cap = [] {
+    const char* s = std::getenv("VX_LL16_RSAG_CTAS");
+    return (s && *s) ? std::max(16, std::atoi(s)) : 128;
+  }();
+  return std::min(R, cap);
+}
+
+// Fence-free Row-granular 128-CTA (__launch_bounds__(256, 3) -> STACK: 0!) 2-Phase FP16 Reduce-Scatter + AllGather:
+// Every 16-byte uint4 carries its own atomic seq tag in .w (zero __threadfence_system() PCIe flushes!),
+// while 128-CTA cap + 80 ns backoff prevents 65K-thread volatile-poll L2 saturation at R = 256..512.
+template <int H_DIM = 2048, int SLEEP_NS = 80, bool WRITE_SS4 = true>
+__global__ void __launch_bounds__(256, 3) tp_ll16_rsag_inject_ss4_kernel(
+    const exec::WindowHeader* hdr, const TpEpView* tv, int sync_id, const float* __restrict__ ybuf,
+    const float* __restrict__ inj, unsigned long long* st, float* __restrict__ hyper,
+    const float* __restrict__ next_nw, float* __restrict__ hyp4s, int ss_slot) {
+  static_assert(H_DIM == 2048, "RSAG specialized for H_DIM == 2048");
+  constexpr int WORLD = 4, C_BLKS = 8, SLICE = 512, PKTS_PER_PEER = 86, TOTAL_PKTS = 3 * PKTS_PER_PEER;
+  const int n = hdr->n_rows;
+  if (n <= 0) return;
+  const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, warp = tid >> 5;
+  const int rank = tv->rank;
+  const int slot = sync_id & (kTpPushSlots - 1);
+  const uint32_t seq = tp_ll8_seq(hdr->epoch, sync_id);
+  const size_t stride_u4 = (static_cast<size_t>(tv->ll8_rows_cap) * H_DIM) >> 1;
+  const size_t ag_off = stride_u4 >> 1;
+  const size_t stride_u2 = static_cast<size_t>(tv->ll8_rows_cap) * H_DIM;
+  float* self_f = reinterpret_cast<float*>(tv->peer_ll8[rank] + (static_cast<size_t>(slot) * WORLD + rank) * stride_u2);
+
+  __shared__ float sh_p[3][516];
+  __shared__ float ws[6][4][8];
+
+  for (int r = static_cast<int>(blockIdx.x); r < n; r += static_cast<int>(gridDim.x)) {
+    const float* yrow = ybuf + static_cast<size_t>(r) * H_DIM;
+    self_f[static_cast<size_t>(r) * SLICE + tid]       = yrow[rank * SLICE + tid];
+    self_f[static_cast<size_t>(r) * SLICE + 256 + tid] = yrow[rank * SLICE + 256 + tid];
+#pragma unroll
+    for (int grp = 0; grp < 3; ++grp) {
+      const int peer = (grp < rank) ? grp : (grp + 1);
+      sh_p[grp][tid]       = yrow[peer * SLICE + tid];
+      sh_p[grp][256 + tid] = yrow[peer * SLICE + 256 + tid];
+    }
+    if (tid < 12) sh_p[tid >> 2][512 + (tid & 3)] = 0.f;
+    __syncthreads();
+
+    for (int pk = tid; pk < TOTAL_PKTS; pk += 256) {
+      const int grp = (pk < 86) ? 0 : ((pk < 172) ? 1 : 2);
+      const int k = pk - grp * 86;
+      const int peer = (grp < rank) ? grp : (grp + 1);
+      const __half2 h0 = __floats2half2_rn(sh_p[grp][6 * k + 0], sh_p[grp][6 * k + 1]);
+      const __half2 h1 = __floats2half2_rn(sh_p[grp][6 * k + 2], sh_p[grp][6 * k + 3]);
+      const __half2 h2 = __floats2half2_rn(sh_p[grp][6 * k + 4], sh_p[grp][6 * k + 5]);
+      const uint4 pkt = make_uint4(*reinterpret_cast<const uint32_t*>(&h0),
+                                   *reinterpret_cast<const uint32_t*>(&h1),
+                                   *reinterpret_cast<const uint32_t*>(&h2), seq);
+      uint4* dst = reinterpret_cast<uint4*>(tv->peer_ll8[peer]) +
+                   (static_cast<size_t>(slot) * WORLD + rank) * stride_u4 + static_cast<size_t>(r) * 96 + k;
+      s7_st_u4_vol(dst, pkt);
+    }
+    __syncthreads();
+  }
+
+  for (int r = static_cast<int>(blockIdx.x); r < n; r += static_cast<int>(gridDim.x)) {
+    bool timed_out = false;
+    for (int pk = tid; pk < TOTAL_PKTS; pk += 256) {
+      const int grp = (pk < 86) ? 0 : ((pk < 172) ? 1 : 2);
+      const int k = pk - grp * 86;
+      const int peer = (grp < rank) ? grp : (grp + 1);
+      const uint4* mp = reinterpret_cast<const uint4*>(tv->peer_ll8[rank]) +
+                        (static_cast<size_t>(slot) * WORLD + peer) * stride_u4 + static_cast<size_t>(r) * 96 + k;
+      uint4 rv = s7_ld_u4_vol(mp);
+      unsigned long long t_end = 0ull;
+      uint32_t spins = 0;
+      while (rv.w != seq) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        if constexpr (SLEEP_NS > 0) __nanosleep(SLEEP_NS);
+#endif
+        rv = s7_ld_u4_vol(mp);
+        if ((++spins & 8191u) == 0u) {
+          if (!t_end) t_end = s7_gtime() + kWaitNs;
+          else if (s7_gtime() > t_end) { st[5] = 1ull; timed_out = true; break; }
+        }
+      }
+      if (timed_out) break;
+      const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&rv.x));
+      const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&rv.y));
+      const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&rv.z));
+      sh_p[grp][6 * k + 0] = f0.x; sh_p[grp][6 * k + 1] = f0.y;
+      sh_p[grp][6 * k + 2] = f1.x; sh_p[grp][6 * k + 3] = f1.y;
+      sh_p[grp][6 * k + 4] = f2.x; sh_p[grp][6 * k + 5] = f2.y;
+    }
+    if (__syncthreads_or(timed_out)) return;
+
+    const float acc0 = self_f[static_cast<size_t>(r) * SLICE + tid] + sh_p[0][tid] + sh_p[1][tid] + sh_p[2][tid];
+    const float acc1 = self_f[static_cast<size_t>(r) * SLICE + 256 + tid] + sh_p[0][256 + tid] + sh_p[1][256 + tid] + sh_p[2][256 + tid];
+    __syncthreads();
+    sh_p[0][tid]       = acc0;
+    sh_p[0][256 + tid] = acc1;
+    if (tid < 4) sh_p[0][512 + tid] = 0.f;
+    __syncthreads();
+
+    for (int pk = tid; pk < TOTAL_PKTS; pk += 256) {
+      const int grp = (pk < 86) ? 0 : ((pk < 172) ? 1 : 2);
+      const int k = pk - grp * 86;
+      const int peer = (grp < rank) ? grp : (grp + 1);
+      const __half2 h0 = __floats2half2_rn(sh_p[0][6 * k + 0], sh_p[0][6 * k + 1]);
+      const __half2 h1 = __floats2half2_rn(sh_p[0][6 * k + 2], sh_p[0][6 * k + 3]);
+      const __half2 h2 = __floats2half2_rn(sh_p[0][6 * k + 4], sh_p[0][6 * k + 5]);
+      const uint4 pkt = make_uint4(*reinterpret_cast<const uint32_t*>(&h0),
+                                   *reinterpret_cast<const uint32_t*>(&h1),
+                                   *reinterpret_cast<const uint32_t*>(&h2), seq);
+      uint4* dst = reinterpret_cast<uint4*>(tv->peer_ll8[peer]) +
+                   (static_cast<size_t>(slot) * WORLD + rank) * stride_u4 + ag_off + static_cast<size_t>(r) * 96 + k;
+      s7_st_u4_vol(dst, pkt);
+    }
+
+    const float ij[4] = {inj[r * 4 + 0], inj[r * 4 + 1], inj[r * 4 + 2], inj[r * 4 + 3]};
+#pragma unroll
+    for (int sub = 0; sub < 2; ++sub) {
+      const float a = (sub == 0) ? acc0 : acc1;
+      const int c_blk = 2 * rank + sub;
+      const int i = c_blk * 256 + tid;
+#pragma unroll
+      for (int s = 0; s < 4; ++s) {
+        const size_t off = (static_cast<size_t>(r) * 4 + s) * H_DIM + i;
+        const float hv = fmaf(a, ij[s], hyper[off]);
+        hyper[off] = hv;
+        if constexpr (WRITE_SS4) {
+          hyp4s[off] = hv * __ldg(next_nw + static_cast<size_t>(s) * H_DIM + i);
+          float ss = hv * hv;
+#pragma unroll
+          for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+          if (lane == 0) ws[sub][s][warp] = ss;
+        }
+      }
+    }
+    __syncthreads();
+    if constexpr (WRITE_SS4) {
+      if (tid < 64) {
+        const int sub = tid >> 5, rem = tid & 31, s = rem >> 3, w = rem & 7;
+        float tot = ws[sub][s][w];
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, o);
+        if (w == 0) vx::kern::dense::p15::g_q8s_ss4[ss_slot][(r * 4 + s) * C_BLKS + (2 * rank + sub)] = tot;
+      }
+      __syncthreads();
     }
   }
-  __syncthreads();
-  if (tid < 32) {
-    const int s = tid >> 3, w = tid & 7;
-    float tot = ws[s][w];
+
+  for (int r = static_cast<int>(blockIdx.x); r < n; r += static_cast<int>(gridDim.x)) {
+    bool timed_out = false;
+    for (int pk = tid; pk < TOTAL_PKTS; pk += 256) {
+      const int grp = (pk < 86) ? 0 : ((pk < 172) ? 1 : 2);
+      const int k = pk - grp * 86;
+      const int peer = (grp < rank) ? grp : (grp + 1);
+      const uint4* mp = reinterpret_cast<const uint4*>(tv->peer_ll8[rank]) +
+                        (static_cast<size_t>(slot) * WORLD + peer) * stride_u4 + ag_off + static_cast<size_t>(r) * 96 + k;
+      uint4 rv = s7_ld_u4_vol(mp);
+      unsigned long long t_end = 0ull;
+      uint32_t spins = 0;
+      while (rv.w != seq) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        if constexpr (SLEEP_NS > 0) __nanosleep(SLEEP_NS);
+#endif
+        rv = s7_ld_u4_vol(mp);
+        if ((++spins & 8191u) == 0u) {
+          if (!t_end) t_end = s7_gtime() + kWaitNs;
+          else if (s7_gtime() > t_end) { st[5] = 1ull; timed_out = true; break; }
+        }
+      }
+      if (timed_out) break;
+      const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&rv.x));
+      const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&rv.y));
+      const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&rv.z));
+      sh_p[grp][6 * k + 0] = f0.x; sh_p[grp][6 * k + 1] = f0.y;
+      sh_p[grp][6 * k + 2] = f1.x; sh_p[grp][6 * k + 3] = f1.y;
+      sh_p[grp][6 * k + 4] = f2.x; sh_p[grp][6 * k + 5] = f2.y;
+    }
+    if (__syncthreads_or(timed_out)) return;
+
+    const float ij[4] = {inj[r * 4 + 0], inj[r * 4 + 1], inj[r * 4 + 2], inj[r * 4 + 3]};
 #pragma unroll
-    for (int o = 4; o > 0; o >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, o);
-    if (w == 0) vx::kern::dense::p15::g_q8s_ss4[ss_slot][(r * 4 + s) * C_BLKS + c_blk] = tot;
+    for (int grp = 0; grp < 3; ++grp) {
+      const int peer = (grp < rank) ? grp : (grp + 1);
+#pragma unroll
+      for (int sub = 0; sub < 2; ++sub) {
+        const int m = grp * 2 + sub;
+        const int c_blk = 2 * peer + sub;
+        const int i = c_blk * 256 + tid;
+        const float a = sh_p[grp][sub * 256 + tid];
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+          const size_t off = (static_cast<size_t>(r) * 4 + s) * H_DIM + i;
+          const float hv = fmaf(a, ij[s], hyper[off]);
+          hyper[off] = hv;
+          if constexpr (WRITE_SS4) {
+            hyp4s[off] = hv * __ldg(next_nw + static_cast<size_t>(s) * H_DIM + i);
+            float ss = hv * hv;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+            if (lane == 0) ws[m][s][warp] = ss;
+          }
+        }
+      }
+    }
+    __syncthreads();
+    if constexpr (WRITE_SS4) {
+      if (tid < 192) {
+        const int m = tid >> 5, rem = tid & 31, s = rem >> 3, w = rem & 7;
+        const int grp = m >> 1, sub = m & 1;
+        const int peer = (grp < rank) ? grp : (grp + 1);
+        float tot = ws[m][s][w];
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, o);
+        if (w == 0) vx::kern::dense::p15::g_q8s_ss4[ss_slot][(r * 4 + s) * C_BLKS + (2 * peer + sub)] = tot;
+      }
+      __syncthreads();
+    }
+  }
+}
+
+template <int H_DIM = 2048, int SLEEP_NS = 80, bool WRITE_SS4 = true>
+__global__ void __launch_bounds__(256, 3) tp_ll16_rsag_moe_inject_ss4_kernel(
+    const exec::WindowHeader* hdr, const TpEpView* tv, int sync_id, const uint64_t* __restrict__ cell_ptr,
+    const float* __restrict__ dbuf, const float* __restrict__ wts, const float* __restrict__ sg,
+    const float* __restrict__ shared, int sh_sharded, const float* __restrict__ inj,
+    unsigned long long* st, float* __restrict__ hyper,
+    const float* __restrict__ next_nw, float* __restrict__ hyp4s, int ss_slot) {
+  static_assert(H_DIM == 2048, "RSAG specialized for H_DIM == 2048");
+  constexpr int WORLD = 4, C_BLKS = 8, SLICE = 512, PKTS_PER_PEER = 86, TOTAL_PKTS = 3 * PKTS_PER_PEER;
+  const int n = hdr->n_rows;
+  if (n <= 0) return;
+  const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, warp = tid >> 5;
+  const int rank = tv->rank;
+  const int slot = sync_id & (kTpPushSlots - 1);
+  const uint32_t seq = tp_ll8_seq(hdr->epoch, sync_id);
+  const size_t stride_u4 = (static_cast<size_t>(tv->ll8_rows_cap) * H_DIM) >> 1;
+  const size_t ag_off = stride_u4 >> 1;
+  const size_t stride_u2 = static_cast<size_t>(tv->ll8_rows_cap) * H_DIM;
+  float* self_f = reinterpret_cast<float*>(tv->peer_ll8[rank] + (static_cast<size_t>(slot) * WORLD + rank) * stride_u2);
+
+  __shared__ float sh_p[3][516];
+  __shared__ float ws[6][4][8];
+
+  for (int r = static_cast<int>(blockIdx.x); r < n; r += static_cast<int>(gridDim.x)) {
+    uint8_t act_mask = 0u;
+    float wt[8];
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const int c = r * 8 + e;
+      if (cell_ptr[c] != 0ull) act_mask |= static_cast<uint8_t>(1u << e);
+      wt[e] = wts[c];
+    }
+    const float sgr = sh_sharded ? sg[r] : 0.f;
+    const size_t r_off = static_cast<size_t>(r) * H_DIM;
+
+    auto combine_at = [&](int i) -> float {
+      float part = 0.f;
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        if (act_mask & static_cast<uint8_t>(1u << e)) {
+          part = fmaf(wt[e], dbuf[static_cast<int64_t>(r * 8 + e) * H_DIM + i], part);
+        }
+      }
+      if (sh_sharded) part = fmaf(sgr, shared[r_off + i], part);
+      return part;
+    };
+
+    self_f[static_cast<size_t>(r) * SLICE + tid]       = combine_at(rank * SLICE + tid);
+    self_f[static_cast<size_t>(r) * SLICE + 256 + tid] = combine_at(rank * SLICE + 256 + tid);
+#pragma unroll
+    for (int grp = 0; grp < 3; ++grp) {
+      const int peer = (grp < rank) ? grp : (grp + 1);
+      sh_p[grp][tid]       = combine_at(peer * SLICE + tid);
+      sh_p[grp][256 + tid] = combine_at(peer * SLICE + 256 + tid);
+    }
+    if (tid < 12) sh_p[tid >> 2][512 + (tid & 3)] = 0.f;
+    __syncthreads();
+
+    for (int pk = tid; pk < TOTAL_PKTS; pk += 256) {
+      const int grp = (pk < 86) ? 0 : ((pk < 172) ? 1 : 2);
+      const int k = pk - grp * 86;
+      const int peer = (grp < rank) ? grp : (grp + 1);
+      const __half2 h0 = __floats2half2_rn(sh_p[grp][6 * k + 0], sh_p[grp][6 * k + 1]);
+      const __half2 h1 = __floats2half2_rn(sh_p[grp][6 * k + 2], sh_p[grp][6 * k + 3]);
+      const __half2 h2 = __floats2half2_rn(sh_p[grp][6 * k + 4], sh_p[grp][6 * k + 5]);
+      const uint4 pkt = make_uint4(*reinterpret_cast<const uint32_t*>(&h0),
+                                   *reinterpret_cast<const uint32_t*>(&h1),
+                                   *reinterpret_cast<const uint32_t*>(&h2), seq);
+      uint4* dst = reinterpret_cast<uint4*>(tv->peer_ll8[peer]) +
+                   (static_cast<size_t>(slot) * WORLD + rank) * stride_u4 + static_cast<size_t>(r) * 96 + k;
+      s7_st_u4_vol(dst, pkt);
+    }
+    __syncthreads();
+  }
+
+  for (int r = static_cast<int>(blockIdx.x); r < n; r += static_cast<int>(gridDim.x)) {
+    bool timed_out = false;
+    for (int pk = tid; pk < TOTAL_PKTS; pk += 256) {
+      const int grp = (pk < 86) ? 0 : ((pk < 172) ? 1 : 2);
+      const int k = pk - grp * 86;
+      const int peer = (grp < rank) ? grp : (grp + 1);
+      const uint4* mp = reinterpret_cast<const uint4*>(tv->peer_ll8[rank]) +
+                        (static_cast<size_t>(slot) * WORLD + peer) * stride_u4 + static_cast<size_t>(r) * 96 + k;
+      uint4 rv = s7_ld_u4_vol(mp);
+      unsigned long long t_end = 0ull;
+      uint32_t spins = 0;
+      while (rv.w != seq) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        if constexpr (SLEEP_NS > 0) __nanosleep(SLEEP_NS);
+#endif
+        rv = s7_ld_u4_vol(mp);
+        if ((++spins & 8191u) == 0u) {
+          if (!t_end) t_end = s7_gtime() + kWaitNs;
+          else if (s7_gtime() > t_end) { st[5] = 1ull; timed_out = true; break; }
+        }
+      }
+      if (timed_out) break;
+      const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&rv.x));
+      const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&rv.y));
+      const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&rv.z));
+      sh_p[grp][6 * k + 0] = f0.x; sh_p[grp][6 * k + 1] = f0.y;
+      sh_p[grp][6 * k + 2] = f1.x; sh_p[grp][6 * k + 3] = f1.y;
+      sh_p[grp][6 * k + 4] = f2.x; sh_p[grp][6 * k + 5] = f2.y;
+    }
+    if (__syncthreads_or(timed_out)) return;
+
+    float acc0 = self_f[static_cast<size_t>(r) * SLICE + tid] + sh_p[0][tid] + sh_p[1][tid] + sh_p[2][tid];
+    float acc1 = self_f[static_cast<size_t>(r) * SLICE + 256 + tid] + sh_p[0][256 + tid] + sh_p[1][256 + tid] + sh_p[2][256 + tid];
+    __syncthreads();
+    sh_p[0][tid]       = acc0;
+    sh_p[0][256 + tid] = acc1;
+    if (tid < 4) sh_p[0][512 + tid] = 0.f;
+    __syncthreads();
+
+    for (int pk = tid; pk < TOTAL_PKTS; pk += 256) {
+      const int grp = (pk < 86) ? 0 : ((pk < 172) ? 1 : 2);
+      const int k = pk - grp * 86;
+      const int peer = (grp < rank) ? grp : (grp + 1);
+      const __half2 h0 = __floats2half2_rn(sh_p[0][6 * k + 0], sh_p[0][6 * k + 1]);
+      const __half2 h1 = __floats2half2_rn(sh_p[0][6 * k + 2], sh_p[0][6 * k + 3]);
+      const __half2 h2 = __floats2half2_rn(sh_p[0][6 * k + 4], sh_p[0][6 * k + 5]);
+      const uint4 pkt = make_uint4(*reinterpret_cast<const uint32_t*>(&h0),
+                                   *reinterpret_cast<const uint32_t*>(&h1),
+                                   *reinterpret_cast<const uint32_t*>(&h2), seq);
+      uint4* dst = reinterpret_cast<uint4*>(tv->peer_ll8[peer]) +
+                   (static_cast<size_t>(slot) * WORLD + rank) * stride_u4 + ag_off + static_cast<size_t>(r) * 96 + k;
+      s7_st_u4_vol(dst, pkt);
+    }
+
+    if (!sh_sharded) {
+      const float sgr = sg[r];
+      acc0 = fmaf(sgr, shared[static_cast<size_t>(r) * H_DIM + rank * SLICE + tid], acc0);
+      acc1 = fmaf(sgr, shared[static_cast<size_t>(r) * H_DIM + rank * SLICE + 256 + tid], acc1);
+    }
+    const float ij[4] = {inj[r * 4 + 0], inj[r * 4 + 1], inj[r * 4 + 2], inj[r * 4 + 3]};
+#pragma unroll
+    for (int sub = 0; sub < 2; ++sub) {
+      const float a = (sub == 0) ? acc0 : acc1;
+      const int c_blk = 2 * rank + sub;
+      const int i = c_blk * 256 + tid;
+#pragma unroll
+      for (int s = 0; s < 4; ++s) {
+        const size_t off = (static_cast<size_t>(r) * 4 + s) * H_DIM + i;
+        const float hv = fmaf(a, ij[s], hyper[off]);
+        hyper[off] = hv;
+        if constexpr (WRITE_SS4) {
+          hyp4s[off] = hv * __ldg(next_nw + static_cast<size_t>(s) * H_DIM + i);
+          float ss = hv * hv;
+#pragma unroll
+          for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+          if (lane == 0) ws[sub][s][warp] = ss;
+        }
+      }
+    }
+    __syncthreads();
+    if constexpr (WRITE_SS4) {
+      if (tid < 64) {
+        const int sub = tid >> 5, rem = tid & 31, s = rem >> 3, w = rem & 7;
+        float tot = ws[sub][s][w];
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, o);
+        if (w == 0) vx::kern::dense::p15::g_q8s_ss4[ss_slot][(r * 4 + s) * C_BLKS + (2 * rank + sub)] = tot;
+      }
+      __syncthreads();
+    }
+  }
+
+  for (int r = static_cast<int>(blockIdx.x); r < n; r += static_cast<int>(gridDim.x)) {
+    bool timed_out = false;
+    for (int pk = tid; pk < TOTAL_PKTS; pk += 256) {
+      const int grp = (pk < 86) ? 0 : ((pk < 172) ? 1 : 2);
+      const int k = pk - grp * 86;
+      const int peer = (grp < rank) ? grp : (grp + 1);
+      const uint4* mp = reinterpret_cast<const uint4*>(tv->peer_ll8[rank]) +
+                        (static_cast<size_t>(slot) * WORLD + peer) * stride_u4 + ag_off + static_cast<size_t>(r) * 96 + k;
+      uint4 rv = s7_ld_u4_vol(mp);
+      unsigned long long t_end = 0ull;
+      uint32_t spins = 0;
+      while (rv.w != seq) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        if constexpr (SLEEP_NS > 0) __nanosleep(SLEEP_NS);
+#endif
+        rv = s7_ld_u4_vol(mp);
+        if ((++spins & 8191u) == 0u) {
+          if (!t_end) t_end = s7_gtime() + kWaitNs;
+          else if (s7_gtime() > t_end) { st[5] = 1ull; timed_out = true; break; }
+        }
+      }
+      if (timed_out) break;
+      const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&rv.x));
+      const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&rv.y));
+      const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&rv.z));
+      sh_p[grp][6 * k + 0] = f0.x; sh_p[grp][6 * k + 1] = f0.y;
+      sh_p[grp][6 * k + 2] = f1.x; sh_p[grp][6 * k + 3] = f1.y;
+      sh_p[grp][6 * k + 4] = f2.x; sh_p[grp][6 * k + 5] = f2.y;
+    }
+    if (__syncthreads_or(timed_out)) return;
+
+    const float ij[4] = {inj[r * 4 + 0], inj[r * 4 + 1], inj[r * 4 + 2], inj[r * 4 + 3]};
+    const float sgr = (!sh_sharded) ? sg[r] : 0.f;
+#pragma unroll
+    for (int grp = 0; grp < 3; ++grp) {
+      const int peer = (grp < rank) ? grp : (grp + 1);
+#pragma unroll
+      for (int sub = 0; sub < 2; ++sub) {
+        const int m = grp * 2 + sub;
+        const int c_blk = 2 * peer + sub;
+        const int i = c_blk * 256 + tid;
+        float a = sh_p[grp][sub * 256 + tid];
+        if (!sh_sharded) a = fmaf(sgr, shared[static_cast<size_t>(r) * H_DIM + i], a);
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+          const size_t off = (static_cast<size_t>(r) * 4 + s) * H_DIM + i;
+          const float hv = fmaf(a, ij[s], hyper[off]);
+          hyper[off] = hv;
+          if constexpr (WRITE_SS4) {
+            hyp4s[off] = hv * __ldg(next_nw + static_cast<size_t>(s) * H_DIM + i);
+            float ss = hv * hv;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+            if (lane == 0) ws[m][s][warp] = ss;
+          }
+        }
+      }
+    }
+    __syncthreads();
+    if constexpr (WRITE_SS4) {
+      if (tid < 192) {
+        const int m = tid >> 5, rem = tid & 31, s = rem >> 3, w = rem & 7;
+        const int grp = m >> 1, sub = m & 1;
+        const int peer = (grp < rank) ? grp : (grp + 1);
+        float tot = ws[m][s][w];
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, o);
+        if (w == 0) vx::kern::dense::p15::g_q8s_ss4[ss_slot][(r * 4 + s) * C_BLKS + (2 * peer + sub)] = tot;
+      }
+      __syncthreads();
+    }
   }
 }
 
@@ -4380,8 +5075,21 @@ void tp_push_allreduce_inject(Engine::Impl& e, const exec::WindowHeader* hdr, in
   if (!s || !s->tp_ep) fail("s7: tp_push_allreduce_inject on non-tp_ep engine");
   if (R <= 0 || R > s->rows_cap) fail("s7: tp_push_allreduce_inject R={} exceeds rows_cap={}", R, s->rows_cap);
   if (tp_ll16_enabled(s, R)) {
+    if (tp_vtq_eager() && tp_ll16_4peer_mesh_ready(s) && e.D.H == 2048 && e.D.HC == 4 && tp_ll16_3peer_on()) {
+      const bool rsag_ok = R >= 64 && tp_ll16_rsag_on() && e.cfg.sel.mode == Mode::Default &&
+                           !e.cfg.sel.require_batch_invariance && !e.cfg.sel.verify;
+      if (rsag_ok) {
+        tp_ll16_rsag_inject_ss4_kernel<2048, 80, false><<<tp_ll16_rsag_grid(R), 256, 0, st>>>(
+            hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, nullptr, nullptr, 0);
+      } else {
+        tp_ll16_allreduce_3peer_inject_ss4_kernel<2048, 48, false><<<std::min(8 * R, 480), 288, 0, st>>>(
+            hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, nullptr, nullptr, 0);
+      }
+      e.ck();
+      return;
+    }
     const size_t n_pkts = (static_cast<size_t>(R) * static_cast<size_t>(e.D.H) + 2) / 3;
-    const int g = static_cast<int>((n_pkts + 255) / 256);
+    const int g = std::min(320, static_cast<int>((n_pkts + 255) / 256));
     tp_ll16_allreduce_inject_kernel<<<g, 256, 0, st>>>(hdr, s->tpep_view, sync_id, ybuf, inj, e.D, s->stamps_dev, hyper);
     e.ck();
     return;
@@ -4424,8 +5132,21 @@ void tp_push_allreduce_moe_inject(Engine::Impl& e, const exec::WindowHeader* hdr
   if (!s || !s->tp_ep) fail("s7: tp_push_allreduce_moe_inject on non-tp_ep engine");
   if (R <= 0 || R > s->rows_cap) fail("s7: tp_push_allreduce_moe_inject R={} exceeds rows_cap={}", R, s->rows_cap);
   if (tp_ll16_enabled(s, R)) {
+    if (tp_vtq_eager() && tp_ll16_4peer_mesh_ready(s) && e.D.H == 2048 && e.D.HC == 4 && e.D.n_used == 8 && tp_ll16_3peer_on()) {
+      const bool rsag_ok = R >= 64 && tp_ll16_rsag_on() && e.cfg.sel.mode == Mode::Default &&
+                           !e.cfg.sel.require_batch_invariance && !e.cfg.sel.verify;
+      if (rsag_ok) {
+        tp_ll16_rsag_moe_inject_ss4_kernel<2048, 80, false><<<tp_ll16_rsag_grid(R), 256, 0, st>>>(
+            hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, s->stamps_dev, hyper, nullptr, nullptr, 0);
+      } else {
+        tp_ll16_allreduce_3peer_moe_inject_ss4_kernel<2048, 48, false><<<std::min(8 * R, 480), 288, 0, st>>>(
+            hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, s->stamps_dev, hyper, nullptr, nullptr, 0);
+      }
+      e.ck();
+      return;
+    }
     const size_t n_pkts = (static_cast<size_t>(R) * static_cast<size_t>(e.D.H) + 2) / 3;
-    const int g = static_cast<int>((n_pkts + 255) / 256);
+    const int g = std::min(320, static_cast<int>((n_pkts + 255) / 256));
     tp_ll16_allreduce_moe_inject_kernel<<<g, 256, 0, st>>>(
         hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, e.D, s->stamps_dev, hyper);
     e.ck();
@@ -4482,31 +5203,38 @@ bool tp_push_allreduce_inject_hcnorm(Engine::Impl& e, const exec::WindowHeader* 
   if (R <= 0 || R > s->rows_cap) fail("s7: tp_push_allreduce_inject_hcnorm R={} exceeds rows_cap={}", R, s->rows_cap);
   if (ss4_mode) {
     if (vx::kern::dense::p15::ss4_on() && tp_ll8_enabled(s, R) && next_nw && xn &&
-        (e.D.H == 2560 || e.D.H == 2048) && e.D.HC == 4 && R >= 1 && R <= 16 && ss4_ll8_view_ready(s)) {
+        (e.D.H == 2560 || e.D.H == 2048) && e.D.HC == 4 && R >= 1 && R <= s->ll8_rows_cap && ss4_ll8_view_ready(s)) {
       const int ss_slot = vx::kern::dense::tc2_slot(st);
       const bool w2 = (s->h_tpep.world == 2);
+      const int g8_256 = std::min(8 * R, 640), g8_288 = std::min(8 * R, 480), g10_256 = std::min(10 * R, 640);
       if (tp_ll16_enabled(s, R)) {
         if (e.D.H == 2048) {
           if (w2) {
             s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::Ll16Base2);
-            tp_ll16_allreduce_inject_ss4_kernel<2048, 2><<<8 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
+            tp_ll16_allreduce_inject_ss4_kernel<2048, 2><<<g8_256, 256, 0, st>>>(hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
           } else if (tp_vtq_eager() && tp_ll16_4peer_mesh_ready(s) && tp_ll16_3peer_on()) {
             s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::Ll16ThreePeer);
-            tp_ll16_allreduce_3peer_inject_ss4_kernel<2048, 48><<<8 * R, 288, 0, st>>>(hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
+            const bool rsag_ok = R >= 64 && tp_ll16_rsag_on() && e.cfg.sel.mode == Mode::Default &&
+                                 !e.cfg.sel.require_batch_invariance && !e.cfg.sel.verify;
+            if (rsag_ok) {
+              tp_ll16_rsag_inject_ss4_kernel<2048, 80, true><<<tp_ll16_rsag_grid(R), 256, 0, st>>>(hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
+            } else {
+              tp_ll16_allreduce_3peer_inject_ss4_kernel<2048, 48, true><<<g8_288, 288, 0, st>>>(hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
+            }
           } else if (tp_vtq_eager() && tp_ll16_4peer_mesh_ready(s)) {
             s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::Ll16Eager4);
-            tp_ll16_allreduce_inject_ss4_kernel<2048, 4, true><<<8 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
+            tp_ll16_allreduce_inject_ss4_kernel<2048, 4, true><<<g8_256, 256, 0, st>>>(hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
           } else {
             s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::Ll16Base4);
-            tp_ll16_allreduce_inject_ss4_kernel<2048, 4><<<8 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
+            tp_ll16_allreduce_inject_ss4_kernel<2048, 4><<<g8_256, 256, 0, st>>>(hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
           }
         } else {
           if (w2) {
             s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::Ll16Base2);
-            tp_ll16_allreduce_inject_ss4_kernel<2560, 2><<<10 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
+            tp_ll16_allreduce_inject_ss4_kernel<2560, 2><<<g10_256, 256, 0, st>>>(hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
           } else {
             s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::Ll16Base4);
-            tp_ll16_allreduce_inject_ss4_kernel<2560, 4><<<10 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
+            tp_ll16_allreduce_inject_ss4_kernel<2560, 4><<<g10_256, 256, 0, st>>>(hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
           }
         }
       } else if (e.D.H == 2048) {
@@ -4573,31 +5301,38 @@ bool tp_push_allreduce_moe_inject_hcnorm(Engine::Impl& e, const exec::WindowHead
   if (R <= 0 || R > s->rows_cap) fail("s7: tp_push_allreduce_moe_inject_hcnorm R={} exceeds rows_cap={}", R, s->rows_cap);
   if (ss4_mode) {
     if (vx::kern::dense::p15::ss4_on() && tp_ll8_enabled(s, R) && next_nw && xn &&
-        (e.D.H == 2560 || e.D.H == 2048) && e.D.HC == 4 && R >= 1 && R <= 16 && ss4_ll8_view_ready(s)) {
+        (e.D.H == 2560 || e.D.H == 2048) && e.D.HC == 4 && R >= 1 && R <= s->ll8_rows_cap && ss4_ll8_view_ready(s)) {
       const int ss_slot = vx::kern::dense::tc2_slot(st);
       const bool w2 = (s->h_tpep.world == 2);
+      const int g8_256 = std::min(8 * R, 640), g8_288 = std::min(8 * R, 480), g10_256 = std::min(10 * R, 640);
       if (tp_ll16_enabled(s, R)) {
         if (e.D.H == 2048) {
           if (w2) {
             s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::Ll16Base2);
-            tp_ll16_allreduce_moe_inject_ss4_kernel<2048, 2><<<8 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, e.D.n_used, s->stamps_dev, hyper, next_nw, xn, ss_slot);
+            tp_ll16_allreduce_moe_inject_ss4_kernel<2048, 2><<<g8_256, 256, 0, st>>>(hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, e.D.n_used, s->stamps_dev, hyper, next_nw, xn, ss_slot);
           } else if (tp_vtq_eager() && tp_ll16_4peer_mesh_ready(s) && e.D.n_used == 8 && tp_ll16_3peer_on()) {
             s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::Ll16ThreePeer);
-            tp_ll16_allreduce_3peer_moe_inject_ss4_kernel<2048, 48><<<8 * R, 288, 0, st>>>(hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
+            const bool rsag_ok = R >= 64 && tp_ll16_rsag_on() && e.cfg.sel.mode == Mode::Default &&
+                                 !e.cfg.sel.require_batch_invariance && !e.cfg.sel.verify;
+            if (rsag_ok) {
+              tp_ll16_rsag_moe_inject_ss4_kernel<2048, 80, true><<<tp_ll16_rsag_grid(R), 256, 0, st>>>(hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
+            } else {
+              tp_ll16_allreduce_3peer_moe_inject_ss4_kernel<2048, 48, true><<<g8_288, 288, 0, st>>>(hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
+            }
           } else if (tp_vtq_eager() && tp_ll16_4peer_mesh_ready(s) && e.D.n_used == 8) {
             s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::Ll16Eager4);
-            tp_ll16_allreduce_moe_inject_ss4_kernel<2048, 4, true><<<8 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, e.D.n_used, s->stamps_dev, hyper, next_nw, xn, ss_slot);
+            tp_ll16_allreduce_moe_inject_ss4_kernel<2048, 4, true><<<g8_256, 256, 0, st>>>(hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, e.D.n_used, s->stamps_dev, hyper, next_nw, xn, ss_slot);
           } else {
             s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::Ll16Base4);
-            tp_ll16_allreduce_moe_inject_ss4_kernel<2048, 4><<<8 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, e.D.n_used, s->stamps_dev, hyper, next_nw, xn, ss_slot);
+            tp_ll16_allreduce_moe_inject_ss4_kernel<2048, 4><<<g8_256, 256, 0, st>>>(hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, e.D.n_used, s->stamps_dev, hyper, next_nw, xn, ss_slot);
           }
         } else {
           if (w2) {
             s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::Ll16Base2);
-            tp_ll16_allreduce_moe_inject_ss4_kernel<2560, 2><<<10 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, e.D.n_used, s->stamps_dev, hyper, next_nw, xn, ss_slot);
+            tp_ll16_allreduce_moe_inject_ss4_kernel<2560, 2><<<g10_256, 256, 0, st>>>(hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, e.D.n_used, s->stamps_dev, hyper, next_nw, xn, ss_slot);
           } else {
             s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::Ll16Base4);
-            tp_ll16_allreduce_moe_inject_ss4_kernel<2560, 4><<<10 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, e.D.n_used, s->stamps_dev, hyper, next_nw, xn, ss_slot);
+            tp_ll16_allreduce_moe_inject_ss4_kernel<2560, 4><<<g10_256, 256, 0, st>>>(hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, e.D.n_used, s->stamps_dev, hyper, next_nw, xn, ss_slot);
           }
         }
       } else if (e.D.H == 2048) {
@@ -4665,7 +5400,7 @@ void tp_push_gather_logits(Engine::Impl& e, const exec::WindowHeader* hdr, int s
   if (!s || !s->tp_ep) fail("s7: tp_push_gather_logits on non-tp_ep engine");
   if (R <= 0 || R > s->rows_cap) fail("s7: tp_push_gather_logits R={} exceeds rows_cap={}", R, s->rows_cap);
   const size_t n4 = static_cast<size_t>(R) * static_cast<size_t>(head_nrows) / 4;
-  const int g = static_cast<int>(std::clamp<size_t>((n4 + 1023) / 1024, 1, 16));
+  const int g = static_cast<int>(std::clamp<size_t>((n4 + 1023) / 1024, 1, s->h_tpep.host != 0u ? 16 : 80));
   if (s->k < s->n - 1) {
     tp_push_logits_kernel<<<g, 256, 0, st>>>(
         hdr, s->tpep_view, sync_id, logits_local, head_off, head_nrows, vocab, use_s2, s->tp_logits_ctr);
@@ -4745,7 +5480,7 @@ bool tp_ep_moe_step(Engine::Impl& e, int l, int R, bool timed, cudaStream_t s, v
   const int ep_n = e.tp_ep_hi - e.tp_ep_lo;
   const int rp_gum =
       (kern::dense::p15::fused_rp_on() && e.cfg.sel.mode == kern::Mode::Default && !e.cfg.sel.require_batch_invariance &&
-       !w.exp_tp && e.n_ram == 0 && (ep_n > 0 && ep_n <= 512) && R >= 1 && R <= 16 &&
+       !w.exp_tp && e.n_ram == 0 && (ep_n > 0 && ep_n <= 512) && R >= 1 && C_s1 <= kern::hc3::kMaxCells &&
        e.hc3_sc[0].groups && e.pick("hc3_expert", kern::kAnyFormat, e.sel_rows(R)) &&
        (kern::lane::is_nl3(static_cast<int>(w.t_gu)) || kern::lane::is_nl4(static_cast<int>(w.t_gu)) ||
         e.need("expert_gate_up", static_cast<uint32_t>(kern::lane::base(static_cast<int>(w.t_gu))), e.sel_rows(R))->impl == "dense2") &&
@@ -4806,7 +5541,7 @@ bool tp_ep_moe_step(Engine::Impl& e, int l, int R, bool timed, cudaStream_t s, v
     } else if (e.le == e.n_model_layers) {
       next_h = &e.hc_out;
     }
-    if (next_h && e.hc_q8s_will_run(*next_h)) {
+    if (next_h && e.hc_q8s_will_run(*next_h, R)) {
       e.s1_hc_prenormed = tp_push_allreduce_moe_inject_hcnorm(
           e, e.d_hdr, e.tp_sync_moe(l), R, e.cell_ptr, e.dbuf, e.wts, e.sg, e.ds, sh_sharded, e.inj, e.hyper,
           next_h->norm, e.rr, e.normed, e.D.HCH, s, true);
@@ -4991,7 +5726,7 @@ void prepare_load(Engine::Impl& e) {
     s->tp_push_seen = e.dalloc<uint64_t>(static_cast<size_t>(kTpPushSlots) * kFlagStride64, &bytes);
     s->tp_push_ctr = e.dalloc<uint32_t>(kTpPushSlots, &bytes);
     s->tp_ar_vram = e.dalloc<float>(s->slot_floats, &bytes);
-    s->ll8_rows_cap = std::min(s->rows_cap, 128);
+    s->ll8_rows_cap = std::min(s->rows_cap, 512);
     const size_t ll8_elems = static_cast<size_t>(kTpPushSlots) * static_cast<size_t>(n) *
                              static_cast<size_t>(s->ll8_rows_cap) * static_cast<size_t>(s->H);
     s->tp_ll8 = e.dalloc<uint2>(ll8_elems, &bytes);

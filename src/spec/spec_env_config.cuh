@@ -242,7 +242,7 @@ __global__ void __launch_bounds__(256) apply_lang_guard_logits_kernel(
 // (Impl::l3_walk) finishes verify_relaxed's rule (spec/tree.cpp) on these values. Pairs come in the kernel's arguments,
 // results go to mapped host memory: no copy either way.
 namespace l3 {
-inline constexpr int kMaxTests = 128;
+inline constexpr int kMaxTests = 160;
 inline constexpr int kBlock = 512;
 struct Test { int32_t row, tok, am, pad; double lnr_lo; };  // lnr_lo = log(R) - 1e-9: below it exp(z - zmax) < R for certain
 struct Tests { Test t[kMaxTests]; int32_t n, vocab; };
@@ -635,6 +635,9 @@ struct SpecEngine::Impl {
   uint32_t* ple_timeout_dev = nullptr;
   uint64_t ple_timeout_count = 0;
   uint32_t ple_pend_epoch = 0;
+  std::vector<uint8_t> controller_ple_buf;
+  size_t controller_ple_rows = 0;
+  size_t controller_ple_stride = 0;
   void check_ple_timeout(const char* where) {
     if (!ple_timeout_host) return;
     const uint32_t tf = std::atomic_ref<uint32_t>(*ple_timeout_host).exchange(0u, std::memory_order_acq_rel);
@@ -1239,14 +1242,26 @@ struct SpecEngine::Impl {
     stage_ts_kernel<<<1, 1, 0, st>>>(sts_dev + i);
     ck();
   }
+  bool roofline_prof_on = false;
+  uint64_t roofline_prof_every = 64;
   void init_stage_ts() {
+    if (!sizing_only) {
+      if (const char* rp = std::getenv("VX_ROOFLINE_PROF"); rp && std::atoi(rp) > 0) {
+        roofline_prof_on = true;
+        sc.stage_ts = true;
+        sc.gap_ts = true;
+        if (const char* rpe = std::getenv("VX_ROOFLINE_PROF_EVERY"); rpe && std::atoi(rpe) > 0) {
+          roofline_prof_every = static_cast<uint64_t>(std::atoi(rpe));
+        }
+      }
+    }
     if (!sc.stage_ts || !E || sts_host) return;
     const size_t n = 4 * E->L.size() + 2;
     VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&sts_host), sizeof(unsigned long long) * n, cudaHostAllocMapped | cudaHostAllocPortable));
     std::memset(sts_host, 0, sizeof(unsigned long long) * n);
     VX_CK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&sts_dev), sts_host, 0));
     const char* l2e = std::getenv("VX_L2_STS");
-    if (l2e && *l2e && std::atoi(l2e) != 0 && !l2_host) {
+    if ((roofline_prof_on || (l2e && *l2e && std::atoi(l2e) != 0)) && !l2_host) {
       const size_t nl2 = static_cast<size_t>(kL2Per) * E->L.size() + static_cast<size_t>(kL2Head);
       VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&l2_host), sizeof(unsigned long long) * nl2, cudaHostAllocMapped | cudaHostAllocPortable));
       std::memset(l2_host, 0, sizeof(unsigned long long) * nl2);
@@ -1270,6 +1285,15 @@ struct SpecEngine::Impl {
     sacc.head += d(t(4 * nl), t(4 * nl + 1));
     sacc.total += d(t(0), t(4 * nl + 1));
     ++sacc.windows;
+    if (roofline_prof_on && roofline_prof_every > 0 && (sacc.windows % roofline_prof_every) == 0) {
+      std::fprintf(stderr, "\n[VX_ROOFLINE_PROF win=%llu] %s\n",
+                   static_cast<unsigned long long>(sacc.windows), gap_report().c_str());
+      if (dflash2_sess) {
+        const std::string d2r = dflash2::stats_report(dflash2_sess);
+        if (!d2r.empty()) std::fprintf(stderr, "[VX_ROOFLINE_PROF DFlash2] %s\n", d2r.c_str());
+      }
+      std::fflush(stderr);
+    }
   }
   void gmark(int phase) {
     if (!sc.gap_ts) return;
@@ -1296,7 +1320,7 @@ struct SpecEngine::Impl {
     std::string s = std::format("gap ts per cycle ({} cycles, {:.2f} tree passes):", gts.cycles, static_cast<double>(gts.tree_passes) / c);
     for (int k = 0; k < G_N; ++k) s += std::format(" {} {:.1f}", kName[k], gts.us[k] / c), tot += gts.us[k];
     s += std::format("; total {:.1f} us, between windows (total - main graph+sync) {:.1f} us", tot / c, (tot - gts.us[G_MAIN]) / c);
-    return sr.empty() ? s : s + " | " + sr;
+    return sr.empty() ? s : s + " | " + sr + l2_report();
   }
 
   // ================================================================================================================
@@ -1374,12 +1398,16 @@ struct SpecEngine::Impl {
         E->apply_l2_persist_stream(sh_st);
       }
       VX_CK(sd::set_tree_qsa_attn_max_smem(E->P.kv_mode, E->sel_stride * 4));
-      for (int r = 1; r <= Rw; r = r < 8 ? r * 2 : r + 8) buckets.push_back(r);
+#if defined(CX_ARCH_PACK_VOLTA)
+      vx::kern::dense::p15::init_hc_q8s_mt_carveout(nullptr);
+#endif
+      static const bool pow2_bkt = [] { const char* s = std::getenv("VX_BUCKETS_POW2"); return s && *s && s[0] != '0'; }();
+      for (int r = 1; r <= Rw; r = (pow2_bkt || r < 16) ? r * 2 : (r < 128 ? r + 16 : r + 32)) buckets.push_back(r);
       if (buckets.back() < Rw) buckets.push_back(Rw);
       static const bool b3_on = [] { const char* s = std::getenv("VX_BUCKET3"); return !s || !*s || s[0] != '0'; }();
       if (Rw >= 4 && b3_on && E->cfg.sel.mode == Mode::Default && !E->cfg.sel.require_batch_invariance)
         buckets.insert(std::find(buckets.begin(), buckets.end(), 4), 3);
-      static const bool b12_on = [] { const char* s = std::getenv("VX_BUCKET12"); return !s || !*s || s[0] != '0'; }();
+      static const bool b12_on = [] { const char* s = std::getenv("VX_BUCKET12"); return s && *s && s[0] != '0'; }();
       if (Rw >= 16 && b12_on && E->cfg.sel.mode == Mode::Default && !E->cfg.sel.require_batch_invariance)
         buckets.insert(std::find(buckets.begin(), buckets.end(), 16), 12);
       for (int r = 1; r <= Rmtp; r = r < 8 ? r * 2 : r + 8) mbuckets.push_back(r);
@@ -1475,6 +1503,9 @@ struct SpecEngine::Impl {
       VX_CK(cudaEventCreate(&ev1));
       make_side_streams();
       VX_CK(sd::set_tree_qsa_attn_max_smem(E->P.kv_mode, E->sel_stride * 4));
+#if defined(CX_ARCH_PACK_VOLTA)
+      vx::kern::dense::p15::init_hc_q8s_mt_carveout(nullptr);
+#endif
       for (int r = 1; r <= Rmtp; r = r < 8 ? r * 2 : r + 8) mbuckets.push_back(r);
       if (mbuckets.back() < Rmtp) mbuckets.push_back(Rmtp);
       if (mtp && E->cfg.sel.mode == Mode::Default && !E->cfg.sel.require_batch_invariance) {
@@ -1553,12 +1584,13 @@ struct SpecEngine::Impl {
       ledger.total_device_bytes = bytes;
       reqs.assign(static_cast<size_t>(max_req_slots), {});
       if (!sizing_only) { VX_CK(cudaEventCreate(&ev0)); VX_CK(cudaEventCreate(&ev1)); make_side_streams(); }
-      for (int r = 1; r <= Rw; r = r < 8 ? r * 2 : r + 8) buckets.push_back(r);
+      static const bool pow2_bkt2 = [] { const char* s = std::getenv("VX_BUCKETS_POW2"); return s && *s && s[0] != '0'; }();
+      for (int r = 1; r <= Rw; r = (pow2_bkt2 || r < 16) ? r * 2 : (r < 128 ? r + 16 : r + 32)) buckets.push_back(r);
       if (buckets.back() < Rw) buckets.push_back(Rw);
       static const bool b3_on = [] { const char* s = std::getenv("VX_BUCKET3"); return !s || !*s || s[0] != '0'; }();
       if (Rw >= 4 && b3_on && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance)
         buckets.insert(std::find(buckets.begin(), buckets.end(), 4), 3);
-      static const bool b12_on = [] { const char* s = std::getenv("VX_BUCKET12"); return !s || !*s || s[0] != '0'; }();
+      static const bool b12_on = [] { const char* s = std::getenv("VX_BUCKET12"); return s && *s && s[0] != '0'; }();
       if (Rw >= 16 && b12_on && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance)
         buckets.insert(std::find(buckets.begin(), buckets.end(), 16), 12);
       for (int r = 1; r <= Rmtp; r = r < 8 ? r * 2 : r + 8) mbuckets.push_back(r);

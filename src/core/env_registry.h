@@ -14,7 +14,7 @@ struct PublicEnvVar {
   bool secret = false;
 };
 
-inline constexpr std::array<PublicEnvVar, 63> kPublicEnvVars = {{
+inline constexpr std::array<PublicEnvVar, 69> kPublicEnvVars = {{
     {"VX_DEFAULT_RELAX", "1", "precision", "Enable default-on greedy relaxed acceptance (0 disables, equivalent to --no-relax)."},
     {"VX_LANG_GUARD", "off", "generation", "Prompt-aware script guard mode (off|auto|force) applied across target and drafter heads."},
     {"VX_BAN_MASK", "", "generation", "Path to custom token ban-mask file applied across target and drafter heads."},
@@ -27,13 +27,19 @@ inline constexpr std::array<PublicEnvVar, 63> kPublicEnvVars = {{
     {"VX_TP_LL16", "1", "parallel", "NVLink LL16 low-latency allreduce for TP+EP decode windows (0 falls back to legacy path)."},
     {"VX_VTQ_LL16_EAGER", "1", "parallel", "Eager peer-read NVLink2 LL16 SS4 allreduce on verified 4-GPU TP+EP cliques (0 falls back to baseline LL16)."},
     {"VX_VTQ_LL16_3PEER", "1", "parallel", "Dedicated 3-peer warp NVLink2 LL16 SS4 allreduce on verified 4-GPU full-mesh TP+EP cliques when VX_VTQ_LL16_EAGER=1 (0 falls back to 256-thread eager LL16)."},
+    {"VX_LL16_RSAG", "1", "parallel", "Fence-free 2-phase FP16 Reduce-Scatter + AllGather NVLink2 LL16 SS4 allreduce for R>=64 on 4-GPU TP+EP cliques (0 falls back to 3-peer LL16)."},
+    {"VX_LL16_RSAG_CTAS", "128", "parallel", "Maximum CTA count for 2-phase RSAG NVLink2 LL16 allreduce at high row counts (R=64..512)."},
     {"VX_TP_HOST_FP16", "0", "parallel", "Pure-PCIe Host-L3 AllReduce wire precision (0=FP32, 2=FP16 D2H/FP32 H2D, 1=FP16)."},
     {"VX_DENSE_Q8S", "1", "volta", "Volta sm_70 global dense Q8S lane-repacked GEMV weights (0 keeps raw Q8_0)."},
     {"VX_FITQ_SP", "1", "volta", "Volta sm_70 FITQ-SP split-plane zero-SMEM MoE routed-expert kernels (0 falls back to canonical)."},
-    {"VX_VTQ_DIRECT_GU", "2", "volta", "Volta sm_70 direct VTQ_T5 MoE gate/up kernel for H=2048, ff=512, 3<=R<=16 (2=reg LUT, 1=SMEM LUT, 0=off)."},
-    {"VX_VTQ_DIRECT_DN", "2", "volta", "Volta sm_70 direct VTQ_T5 MoE down kernel for H=2048, ff=512, 3<=R<=16 (2=reg LUT, 1=SMEM LUT, 0=off)."},
+    {"VX_VTQ_DIRECT_GU", "2", "volta", "Volta sm_70 direct VTQ_T2..T5 MoE gate/up kernel across R=1..512 (2=reg LUT, 1=SMEM LUT, 0=off)."},
+    {"VX_VTQ_DIRECT_DN", "2", "volta", "Volta sm_70 direct VTQ_T2..T5 MoE down kernel across R=1..512 (2=reg LUT, 1=SMEM LUT, 0=off)."},
     {"VX_VTQ_PREP_ONCE", "1", "volta", "Single-pass float4 HiLo activation packing for Volta Q8_0/Q8S L1X decode GEMV (0 disables)."},
     {"VX_VTQ_HC_REDUCE", "4", "volta", "Fused non-atomic HC workspace reduction + HiLo packing bitmask for H=2048 (1|2|4 for NP=1,2,4; 0 disables)."},
+    {"VX_VTQ_HC_MT", "1", "volta", "Multi-token 8-tokens-per-MMA L2-resident Volta Tensor Core Hyper-Connection kernel for R>=16 (0 disables)."},
+    {"VX_HC_MT_HI", "1", "volta", "1-pass Hi-only FP16 Tensor Core accumulation inside multi-token HC kernel in default mode (0 uses 2-pass HiLo)."},
+    {"VX_PF_HI_DENSE64", "1", "volta", "Auto-enable 1-pass pf_gemm_hi on dense projections with nrows<32768 at high-batch R>=64 in default mode (0 keeps 2-pass HiLo)."},
+    {"VX_BUCKETS_POW2", "0", "runtime", "Use power-of-2 CUDA Graph decode window buckets above R=16 to accelerate high-row startup capture (0 uses standard fine buckets)."},
     {"VX_VTQ_LOCAL_SPLIT", "3", "volta", "Intra-CTA 4-warp K-split Volta Tensor Core decode GEMV bitmask (1=Q8S, 2=Q8_0, 3=both, 0=off)."},
     {"VX_VTQ_GDN_STAGE4", "1", "volta", "4-row float4 warp-staged GDN tree recurrence step for single-request kd=vd=128 windows (0 disables)."},
     {"VX_P15_L1X_Q8", "1", "volta", "Coalesced Q8_0 22-bit Volta Tensor Core decode GEMV for R in [min_r, 16] (default mode only)."},

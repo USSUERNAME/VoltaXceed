@@ -3468,7 +3468,7 @@ bool step(Step st, StepCtx& c) {
   offload::DeviceView v = view(e);
   if (c.kind == WindowKind::Tree || gs->prune_test_row >= 0) v.prune = gs->prune;
   // the online mean gates read mw, which the fused dense-track / Q8S HC mix does not write
-  if (e.hc_q8s_will_run(w.hc_ffn) || e.hc_fused(w.hc_ffn, R)) v.mw = nullptr;
+  if (e.hc_q8s_will_run(w.hc_ffn, R) || e.hc_fused(w.hc_ffn, R)) v.mw = nullptr;
   sg.ffn_mixed(l, R, c.st, v);
   if (sg.pull_async()) v.cell_ptr_pull = e.cell_ptr_pull;
   const int fs = w.gate_sh.nrows;
