@@ -364,8 +364,10 @@ using namespace vx::kern;
       controller_tree.requests.push_back({r.first, r.count, r.n_certain, rq(r.req).base_req});
     controller_window.track_data = &controller_tree;
     // Pre-gather Host-RAM PLE rows ONCE in parallel across the TP-EP worker pool instead of 4x redundantly on every rank!
+    // Disabled when L1 pipeline window overlap (pw_overlap / in-flight pw_x / pw_q) is active so successor windows
+    // launched directly via pw_begin never observe a previous window's cached controller_ple_buf.
     bool did_shared_ple = false;
-    if (pipeline && controller_stages.size() > 1) {
+    if (pipeline && controller_stages.size() > 1 && !pw_overlap() && pw_x < 0 && pw_q.empty()) {
       const size_t tb = pipeline->tp_begin();
       Impl* s0 = (tb < controller_stages.size()) ? controller_stages[tb] : nullptr;
       if (s0 && s0->E && s0->E->ple_layer >= 0 && s0->E->d_ple_tab == nullptr && !s0->E->ple_reader && s0->E->ple_tab != nullptr) {
@@ -1934,6 +1936,11 @@ using namespace vx::kern;
     const auto start = std::chrono::steady_clock::now();
     gpu::StepOut out;
     if (pw_x >= 0) {  // the successor accepted at the last commit: its earlier stages ran, its last stage is running
+      if (pipeline) {
+        for (auto* sk : controller_stages) {
+          if (sk) sk->controller_ple_rows = 0;
+        }
+      }
       PwWin& x = pw_win[pw_x];
       if (x.fresh || !pw_same(x) || !x.begun[N - 1]) fail("l1: the window to verify is not the accepted successor");
       pw_end(pw_x, N - 1, &out);

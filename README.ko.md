@@ -10,13 +10,13 @@ VoltaXceed는 **1~6장의 NVIDIA Volta (`sm_70`) GPU**(Tesla V100 16/32 GB, Tita
 
 ---
 
-## Volta `sm_70` 쇼케이스: 2017년형 Tesla V100 단일 스트림 `1,002.26 tok/s` 돌파 (`Qwen4-35B-A3B-KO VTQ-5.1bpw`)
+## Volta `sm_70` 쇼케이스: 2017년형 Tesla V100 단일 `1,002.26 tok/s` · 무재시작 `4+2` 다중 `3,050.51 tok/s` · `4K` 프리필 `10,148.6 tok/s` (`Qwen4-35B-A3B-KO VTQ-5.1bpw`)
 
 <p align="center">
   <img src="assets/voltaxceed_qwen4_1000tok_live.gif" alt="VoltaXceed Live 1,000+ tok/s Decode on NVIDIA Tesla V100" width="92%" />
 </p>
 
-- **핵심 실측 요약**: **[volta-doctor](https://github.com/wjsghk7664/volta-doctor)** 무플래싱 안전 언락(`ECC DBE = 0, SBE = 0` 검증)이 적용된 `6× Tesla V100-SXM2-16GB` (`4× TP-EP-4` 타깃 + `2×` 듀얼 GPU `DFlash2-B16` 룩어헤드, 전문가 `100% ALL-VRAM` 상주)에서 **`Qwen4-35B-A3B-KO` ([VTQ-5.1bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw) · [VTQ 1.0](https://github.com/wjsghk7664/VTQ))** 단일 스트림(`C=1`) 기본 모드 **`1,002.26 tok/s`**(`E[τ] = 11.59`, 3회 연속 `>1,001 tok/s`, `TTFT = 62.0 ms`) 및 **100% 엄격 무손실(`--no-relax`, `invariance_mismatches = 0`) `886.28 tok/s`(영문 코드) / `872.72 tok/s`(한국어 구조화)**를 기록했습니다. `2× 3-GPU` 듀얼 레플리카 서빙(`VX_DFLASH2_DEVICE=4,5`)에서는 `C=16` **`2,356.96 tok/s` steady (`2,473.94 tok/s` overlap)**, 단독 `vx-prefill`에서는 `4K` **`9,746.2 tok/s` (`0.42 s`)**에 도달합니다. *(아래 본문 기준표는 오버클럭 없는 100% 순정 `877.5 MHz` 실측치만 별도 구분해 표기합니다.)*
+- **핵심 실측 요약 (`VTQ-5.1bpw` 단일·다중·프리필 트리플 돌파)**: **[volta-doctor](https://github.com/wjsghk7664/volta-doctor)** 무플래싱 안전 언락(`ECC DBE = 0` 검증)이 적용된 `6× Tesla V100-SXM2-16GB` (`4× TP-EP-4` 타깃 + `2×` 64슬롯 듀얼 GPU `DFlash2-B16`, 전문가 `100% ALL-VRAM` 상주)에서 **`Qwen4-35B-A3B-KO` ([VTQ-5.1bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw) · [VTQ 1.0](https://github.com/wjsghk7664/VTQ))** 모델 하나로 단일 스트림(`C=1`) 기본 모드 **`1,002.26 tok/s`**(`E[τ] = 11.59`, 3회 연속 `>1,001 tok/s`, `TTFT = 62.0 ms`), **100% 엄격 무손실(`--no-relax`, `invariance_mismatches = 0`) `886.28 tok/s`(영문 코드) / `872.72 tok/s`(한국어 구조화)**, 단일 `4+2` 무재시작 통합 다중 요청 **`C=32` `3,010.26 tok/s` · `C=48` `3,050.51 tok/s` overlap (`2,646.36 tok/s` steady, `E[τ] = 392.17 tok/win`)** *(동반 `VTQ-4.2bpw`는 `3,100.78 tok/s`)*, 그리고 단독 `vx-prefill` 순수 프리필 **`4K` `10,148.6 tok/s` (`0.404 s`) · `16K` `8,699.7 tok/s` · `32K` `8,537.0 tok/s`**에 도달합니다. *(아래 본문 기준표는 오버클럭 없는 100% 순정 `877.5 MHz` 실측치만 별도 구분해 표기합니다.)*
 - **한/영 전 구간 실측표 · 하드웨어 투명 공시 · 단계별 완전 재현 레시피**: **[docs/SHOWCASE_QWEN4_1000TOK_V100.md](docs/SHOWCASE_QWEN4_1000TOK_V100.md)**
 
 ---
@@ -84,7 +84,7 @@ VoltaXceed는 범용 추론 프레임워크가 아니라 V100에 의도적으로
 | **`1× V100-32GB`** | **`qwen4-vtq-4.5bpw`** (`128K` KV) 또는 **`qwen4-vtq-5.1bpw`** | `flash-3.4bpw` (`FITQ-3.4` AVX2 오프로드) | 단일 카드 `100%` All-VRAM `VTQ` Direct-`HMMA.884` + 동거 `DFlash2-B16` (`--stages 0 --lang-guard auto`). |
 | **`2× V100-16GB`** *(순수 PCIe **또는** NVLink2)* | **`qwen4-vtq-5.1bpw`** (`--stages 0,1 --parallel tp_ep`) | `FITQ-2.2bpw` / `VTQ-2.2bpw` (`48 GB`: `16+32G`) 또는 `flash-3.4bpw` (`PP-2` 오프로드) | **NVLink 없는 순수 PCIe 2장에서도** `Qwen4-35B`는 `PP-2` 대신 **`--stages 0,1 --parallel tp_ep` + `DFlash2-B16`**가 훨씬 빠릅니다. |
 | **`4× V100-16GB`** *(64 GB NVLink2)* | **`qwen4-vtq-5.1bpw`** (`C=1`: `TP-EP-4`; `C=8+`: `--stages "0,1;2,3"`) | **`VTQ-3.4bpw`** 또는 **`flash-3.4bpw`** (`55.0 GB` 코어, 미스 `0`, `TP-EP-4`) | **`100%` 정적 VRAM 절벽 안쪽**을 유지하세요(`64 GB`에서 미스 `0`인 `3.4bpw`가 `98%` 상주 `3.7bpw`보다 `+35%` 빠름). |
-| **`6× V100-16GB`** *(96 GB NVLink2)* | **`qwen4-vtq-5.1bpw`**: `C=1` **`4+2`** (`1,002 tok/s`) · `C=2–16` **`2× 3-GPU` 듀얼 레플리카** (`2,357 tok/s`) | **`VTQ-5.1bpw`** 또는 **`flash-5.1bpw`** (`82.7 GB` 코어, `100%` All-VRAM) | `C=2..16` 다중 요청 서빙 시 단일 6-GPU 그룹 대신 `--stages "0,1;2,3" --parallel tp_ep` + `VX_DFLASH2_DEVICE=4,5`로 분리합니다. |
+| **`6× V100-16GB`** *(96 GB NVLink2)* | **`qwen4-vtq-5.1bpw`**: 무재시작 **`4+2`** (`C=1` **`1,002.3 tok/s`** · `C=48` **`3,050.5 tok/s`**) | **`VTQ-5.1bpw`** 또는 **`flash-5.1bpw`** (`82.7 GB` 코어, `100%` All-VRAM) | 단일 `4+2` 인스턴스(`VX_DFLASH2_DEVICE=4 VX_DFLASH2_DEVICE2=5 --slots 48 --rows 512`)로 `C=1..48` 무재시작 스케일링 *(중간 배치 대안 `C=2..16`: `2× 3-GPU` `2,473.9 tok/s`)*. |
 
 - **`1×..6×` PCIe/NVLink 복사·실행 템플릿, 작업별 수락/온도 설정, NUMA 코어 배정 및 `volta-doctor` 안전 운용 체크리스트 전문**: **[docs/OPTIMAL_SETUP_GUIDE.md](docs/OPTIMAL_SETUP_GUIDE.md)**
 
@@ -134,7 +134,7 @@ cmake --build build-volta -j
 
 | 문서 | 내용 |
 |---|---|
-| **[docs/SHOWCASE_QWEN4_1000TOK_V100.md](docs/SHOWCASE_QWEN4_1000TOK_V100.md)** | 2017년형 V100 단일 요청 `1,002.26 tok/s`(무손실 `886.28`) · `C=16` `2,357 tok/s` 쇼케이스(`VTQ-5.1bpw` + `volta-doctor` 투명 공시 + 완전 재현 레시피) |
+| **[docs/SHOWCASE_QWEN4_1000TOK_V100.md](docs/SHOWCASE_QWEN4_1000TOK_V100.md)** | 2017년형 V100 `VTQ-5.1bpw` 단일 `1,002.26 tok/s`(무손실 `886.28`) · 무재시작 `4+2` 다중 `3,050.51 tok/s`(`4.2bpw` `3,100.78`) · `4K` 프리필 `10,148.6 tok/s` 쇼케이스 및 완전 재현 레시피 |
 | **[docs/OPTIMAL_SETUP_GUIDE.md](docs/OPTIMAL_SETUP_GUIDE.md)** | 실사용 최적 추론 조합 가이드(`1×~6×` PCIe·NVLink 최적 매트릭스, `VTQ` vs `FITQ`, `TP-EP-2` vs `PP-2`, `C=1` vs `C=16` 멀티 레플리카, 샘플링·시스템 튜닝) |
 | **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** | 순수 스톡 `877.5 MHz` 9종 토폴로지 및 Strict/Relax 대조표(Flash-Next·Qwen4), 대표본 FITQ-128 KL·95% CI, 분리된 `1,053 MHz` OC 스윕 및 재현 명령 |
 | **[benchmarks/prompts/README.md](benchmarks/prompts/README.md)** | 저장소 커밋 재현용 `.tok`/`.json` 프롬프트셋, `SHA256SUMS.txt` 및 `gen_long_ctx.py` |

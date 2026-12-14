@@ -632,7 +632,9 @@ struct Session {
   std::vector<uint8_t> slot_kv_valid;
   std::vector<uint8_t> slot_kv_valid2;
   std::vector<int> slot_kv_end;
+  std::atomic<uint64_t> w0_slot_fail_mask{0};
   std::atomic<uint64_t> w2_slot_fail_mask{0};
+  std::atomic<bool> copy_st_broken{false};
   TapConfig tap_cfg;
   std::unique_ptr<std::atomic<int32_t>[]> req_guard_on;
   int req_guard_cap = 0;
@@ -644,8 +646,13 @@ struct Session {
   }
 
   bool slot_valid(int req) const {
-    return req >= 0 && req < static_cast<int>(slot_kv_valid.size()) &&
-           slot_kv_valid[static_cast<size_t>(req)] != 0;
+    if (req < 0 || req >= static_cast<int>(slot_kv_valid.size()) || slot_kv_valid[static_cast<size_t>(req)] == 0)
+      return false;
+    if (w0_kv_invalidated.load(std::memory_order_acquire) && (!engine || engine->kv_slots <= 1))
+      return false;
+    if (req < 64 && ((w0_slot_fail_mask.load(std::memory_order_acquire) >> req) & 1ULL) != 0ULL)
+      return false;
+    return true;
   }
 
   bool slot_valid2(int req) const {
@@ -660,8 +667,52 @@ struct Session {
     if (req >= 0 && req < static_cast<int>(slot_kv_valid.size())) slot_kv_valid[static_cast<size_t>(req)] = v;
     if (req >= 0 && req < static_cast<int>(slot_kv_valid2.size())) slot_kv_valid2[static_cast<size_t>(req)] = v;
     if (v != 0 && req >= 0 && req < 64) {
-      w2_slot_fail_mask.fetch_and(~(1ULL << req), std::memory_order_acq_rel);
+      const uint64_t clr = ~(1ULL << req);
+      w0_slot_fail_mask.fetch_and(clr, std::memory_order_acq_rel);
+      w2_slot_fail_mask.fetch_and(clr, std::memory_order_acq_rel);
     }
+  }
+
+  void consume_w0_failures_host(bool sync_engine_ctx) {
+    if (w0_kv_invalidated.exchange(false, std::memory_order_acq_rel)) {
+      std::fill(slot_kv_valid.begin(), slot_kv_valid.end(), uint8_t{0});
+      std::fill(slot_kv_end.begin(), slot_kv_end.end(), 0);
+      if (sync_engine_ctx && engine) {
+        for (int b = 0; b < engine->kv_slots && b < kMaxBatchReqs; ++b) engine->slot_ctx_len[b] = 0;
+        engine->ctx_len = 0;
+      }
+      active_live_req = -1;
+    }
+    const uint64_t f0 = w0_slot_fail_mask.exchange(0ULL, std::memory_order_acq_rel);
+    if (f0 != 0ULL) {
+      for (int b = 0; b < 64 && b < static_cast<int>(slot_kv_valid.size()); ++b) {
+        if ((f0 >> b) & 1ULL) {
+          slot_kv_valid[static_cast<size_t>(b)] = 0;
+          slot_kv_end[static_cast<size_t>(b)] = 0;
+          if (sync_engine_ctx && engine && b < engine->kv_slots) {
+            engine->slot_ctx_len[b] = 0;
+            if (b == 0) engine->ctx_len = 0;
+          }
+          if (active_live_req.load(std::memory_order_relaxed) == b) active_live_req = -1;
+        }
+      }
+    }
+  }
+
+  void note_w0_slot_failure(int kv_slot, bool multi_slot_mode) {
+    (void)cudaSetDevice(draft_device);
+    if (engine && engine->st) (void)cudaStreamSynchronize(engine->st);
+    (void)cudaGetLastError();
+    if (multi_slot_mode && kv_slot >= 0 && kv_slot < 64 && engine && kv_slot < engine->kv_slots) {
+      engine->reset_slot(kv_slot);
+      w0_slot_fail_mask.fetch_or(1ULL << kv_slot, std::memory_order_acq_rel);
+      if (active_live_req.load(std::memory_order_relaxed) == kv_slot) active_live_req = -1;
+    } else {
+      if (engine) engine->reset();
+      w0_kv_invalidated.store(true, std::memory_order_release);
+      active_live_req = -1;
+    }
+    w0_pred_valid = false;
   }
 
   std::mutex mu;
@@ -1107,6 +1158,7 @@ struct Session {
   }
 
   void finalize_multi_ingest_unlocked() {
+    consume_w0_failures_host(true);
     const uint64_t fmask = w2_slot_fail_mask.exchange(0ULL, std::memory_order_acq_rel);
     if (fmask != 0ULL) {
       for (int b = 0; b < 64 && b < static_cast<int>(slot_kv_valid2.size()); ++b) {
@@ -1645,6 +1697,10 @@ struct Session {
 
     if (em.is_chain) {
       const int kv_slot = (multi_slot_e && em.req >= 0 && em.req < engine->kv_slots) ? em.req : 0;
+      if ((multi_slot_e && !slot_valid(kv_slot)) ||
+          (em.base_pos > 0 && engine->slot_ctx_len[kv_slot] < em.base_pos)) {
+        throw std::runtime_error("do_early_l45_w0 kv gap on slot");
+      }
       if (multi_slot_e) {
         active_live_req = em.req;
       } else if (active_live_req != em.req) {
@@ -2036,29 +2092,36 @@ struct Session {
         }
       }
       if (cur_l45 != 0ULL) {
+        auto on_early_l45_err = [&](const char* msg) {
+          if (msg) std::fprintf(stderr, "dflash2: worker0 early_l45 error: %s\n", msg);
+          const EarlyMeta em_err = early_meta[cur_l45 & 1ULL];
+          {
+            D2DevGuard g_err;
+            if (cudaSetDevice(target_device) == cudaSuccess && early_copy_st) {
+              (void)cudaStreamSynchronize(early_copy_st);
+            }
+            (void)cudaGetLastError();
+          }
+          (void)cudaSetDevice(draft_device);
+          (void)cudaGetLastError();
+          // Copy-only early tasks (em_err.is_multi or non-chain tree early copy) never mutate engine KV;
+          // recover transparently via normal commit copy without invalidating unrelated slots.
+          if (!em_err.is_multi && em_err.is_chain) {
+            const bool ms = (engine && engine->kv_slots > 1);
+            const int kvs = (ms && em_err.req >= 0 && em_err.req < engine->kv_slots) ? em_err.req : 0;
+            note_w0_slot_failure(kvs, ms);
+          }
+          w0_l45_seq = cur_l45;
+          early_failed_seq.store(cur_l45, std::memory_order_release);
+          early_copied_seq.store(cur_l45, std::memory_order_release);
+          early_ingested_seq.store(cur_l45, std::memory_order_release);
+        };
         try {
           do_early_l45_w0(cur_l45);
         } catch (const std::exception& e) {
-          std::fprintf(stderr, "dflash2: worker0 early_l45 error: %s\n", e.what());
-          w0_l45_seq = cur_l45;
-          early_failed_seq.store(cur_l45, std::memory_order_release);
-          w0_kv_invalidated.store(true, std::memory_order_release);
-          if (engine && engine->kv_slots > 1) engine->reset_slot(0);
-          else if (engine) engine->reset();
-          active_live_req = -1;
-          w0_pred_valid = false;
-          early_copied_seq.store(cur_l45, std::memory_order_release);
-          early_ingested_seq.store(cur_l45, std::memory_order_release);
+          on_early_l45_err(e.what());
         } catch (...) {
-          w0_l45_seq = cur_l45;
-          early_failed_seq.store(cur_l45, std::memory_order_release);
-          w0_kv_invalidated.store(true, std::memory_order_release);
-          if (engine && engine->kv_slots > 1) engine->reset_slot(0);
-          else if (engine) engine->reset();
-          active_live_req = -1;
-          w0_pred_valid = false;
-          early_copied_seq.store(cur_l45, std::memory_order_release);
-          early_ingested_seq.store(cur_l45, std::memory_order_release);
+          on_early_l45_err(nullptr);
         }
       }
       while (last_multi_seq < cur_multi) {
@@ -2131,30 +2194,28 @@ struct Session {
         bool need_wait_w2_fb = false;
         uint64_t w2_fb_seq = 0;
         WorkerResult& res = results[slot];
+        const bool multi_slot_w = (engine && engine->kv_slots > 1);
+        const int kv_slot = (multi_slot_w && j.req >= 0 && j.req < engine->kv_slots) ? j.req : 0;
+        bool ingest_finished = false;
         try {
-          const bool multi_slot_w = (engine && engine->kv_slots > 1);
-          const int kv_slot = (multi_slot_w && j.req >= 0 && j.req < engine->kv_slots) ? j.req : 0;
           if (j.early_l45_seq > 0) {
             if (w0_l45_seq < j.early_l45_seq) {
               do_early_l45_w0(j.early_l45_seq);
             }
             if (w0_l45_ok_seq < j.early_l45_seq || !early_preingested[j.early_l45_seq & 1ULL]) {
               // VX-12: early ingest failed or was skipped; never advance logical ctx_len over uningested KV.
-              w0_kv_invalidated.store(true, std::memory_order_release);
-              if (multi_slot_w) {
-                engine->reset_slot(kv_slot);
-              } else {
-                engine->reset();
-              }
-              active_live_req = -1;
               res.valid = false;
-              w0_pred_valid = false;
               throw std::runtime_error("early_l45 ingest did not succeed; slot invalidated");
             }
             // All accepted prefix rows [base_pos .. bonus_pos - 1] are ALREADY in aux GPU 0 KV cache!
             const int exact_ctx = (j.bonus_pos >= 0) ? j.bonus_pos : (j.positions[j.count - 1] + 1);
+            if (exact_ctx > 0 && engine->slot_ctx_len[kv_slot] < exact_ctx) {
+              res.valid = false;
+              throw std::runtime_error("early_l45 slot_ctx_len short; slot invalidated");
+            }
             engine->slot_ctx_len[kv_slot] = exact_ctx;
             if (kv_slot == 0) engine->ctx_len = exact_ctx;
+            ingest_finished = true;
           } else {
             if (j.has_copy_ev && copy_done_ev[slot]) {
               if (j.src_is_dev) {
@@ -2162,6 +2223,12 @@ struct Session {
               } else {
                 d2_ck(cudaEventSynchronize(copy_done_ev[slot]), "worker0 copy_done_ev");
               }
+            }
+            if ((multi_slot_w && !slot_valid(kv_slot)) ||
+                (j.positions[0] > 0 && ((!multi_slot_w && active_live_req != j.req) ||
+                                        engine->slot_ctx_len[kv_slot] < j.positions[0]))) {
+              res.valid = false;
+              throw std::runtime_error("worker0 kv gap on slot; slot invalidated");
             }
             if (multi_slot_w) {
               // Each request owns its dedicated KV slot in multi-slot mode; never wipe other slots.
@@ -2190,6 +2257,8 @@ struct Session {
             } else {
               engine->ingest_context_host(h_stage_dec[slot], j.positions, j.count, kv_slot);
             }
+            d2_ck(cudaStreamSynchronize(engine->st), "worker0 ingest cudaStreamSynchronize");
+            ingest_finished = true;
           }
 
           const int cur_slot_ctx = multi_slot_w ? engine->slot_ctx_len[kv_slot] : engine->ctx_len;
@@ -2242,7 +2311,6 @@ struct Session {
           } else {
             w0_n_tickets = 0;
             w0_ticket = {};
-            if (j.early_l45_seq == 0) d2_ck(cudaStreamSynchronize(engine->st), "worker0 ingest cudaStreamSynchronize");
             res.valid = false;
             if (j.was_a1_hit && j.early_l45_seq > 0) {
               w0_pending_a1_pred_lseq = j.early_l45_seq;
@@ -2251,9 +2319,23 @@ struct Session {
           }
         } catch (const std::exception& e) {
           std::fprintf(stderr, "dflash2: worker0 job error: %s\n", e.what());
+          if (!ingest_finished) {
+            note_w0_slot_failure(kv_slot, multi_slot_w);
+          } else {
+            (void)cudaSetDevice(draft_device);
+            if (engine && engine->st) (void)cudaStreamSynchronize(engine->st);
+            (void)cudaGetLastError();
+          }
           res.valid = false;
           w0_pred_valid = false;
         } catch (...) {
+          if (!ingest_finished) {
+            note_w0_slot_failure(kv_slot, multi_slot_w);
+          } else {
+            (void)cudaSetDevice(draft_device);
+            if (engine && engine->st) (void)cudaStreamSynchronize(engine->st);
+            (void)cudaGetLastError();
+          }
           res.valid = false;
           w0_pred_valid = false;
         }
@@ -3716,18 +3798,13 @@ void on_commit(Session* s, int req, const void* d_tap_buf,
   }
   // Fast-path A: lock-free async offload to dedicated aux GPU 0 (+ optional aux GPU 1) worker thread (N==1 any slot)
   if (s->worker_on && !is_prefill && count <= Session::kDecMaxRows && s->tap_dir.empty() &&
+      !s->copy_st_broken.load(std::memory_order_acquire) &&
       (!multi_slot || (!s->multi_bypass && req >= 0 && req < s->engine->kv_slots))) {
     if (s->multi_ingest_pending.load(std::memory_order_acquire)) {
       std::lock_guard<std::mutex> lk(s->mu);
       s->wait_worker_idle();
     }
-    if (s->w0_kv_invalidated.exchange(false, std::memory_order_acq_rel)) {
-      if (s->slot_valid(req)) {
-        s->slot_kv_valid[static_cast<size_t>(req)] = 0;
-        s->slot_kv_end[static_cast<size_t>(req)] = 0;
-      }
-      s->active_live_req = -1;
-    }
+    s->consume_w0_failures_host(false);
     const int p0 = positions[0];
     const int p_last = positions[count - 1];
     if (!s->slot_valid(req) || p0 < 0 || p0 > s->slot_kv_end[static_cast<size_t>(req)] || p_last >= s->max_ctx ||
@@ -3812,11 +3889,13 @@ void on_commit(Session* s, int req, const void* d_tap_buf,
             if (s->d2d_same_dev && s->d_stage_early[eslot] && s->d_stage_dec[slot]) {
               D2DevGuard dev_guard;
               bool cp_ok = (dev_guard.prev == s->target_device || cudaSetDevice(s->target_device) == cudaSuccess);
+              bool any_sub = false;
               for (int j = 0; j < count && cp_ok; ++j) {
                 const int rj = rows ? rows[j] : j;
                 cp_ok = (cudaMemcpyAsync(s->d_stage_dec[slot] + static_cast<size_t>(j) * row_elems,
                                          s->d_stage_early[eslot] + static_cast<size_t>(rj) * row_elems,
                                          row_bytes, cudaMemcpyDeviceToDevice, s->copy_st) == cudaSuccess);
+                if (cp_ok) any_sub = true;
               }
               if (cp_ok) cp_ok = (cudaEventRecord(s->copy_done_ev[slot], s->copy_st) == cudaSuccess);
               if (cp_ok) {
@@ -3826,6 +3905,10 @@ void on_commit(Session* s, int req, const void* d_tap_buf,
                 src_is_dev = true;
               } else {
                 (void)cudaGetLastError();
+                if (any_sub && cudaStreamSynchronize(s->copy_st) != cudaSuccess) {
+                  (void)cudaGetLastError();
+                  s->copy_st_broken.store(true, std::memory_order_release);
+                }
               }
             } else {
               uint16_t* dst_buf = s->h_stage_dec[slot];
@@ -3873,15 +3956,18 @@ void on_commit(Session* s, int req, const void* d_tap_buf,
       const bool use_d2d = (s->d2d_same_dev && s->d_stage_dec[slot] != nullptr);
       uint16_t* dst_buf = use_d2d ? s->d_stage_dec[slot] : s->h_stage_dec[slot];
       const cudaMemcpyKind ckind = use_d2d ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost;
+      bool any_sub = false;
       if (cp_ok) {
         if (contig) {
           cp_ok = (cudaMemcpyAsync(dst_buf, src_base + static_cast<size_t>(r0) * row_elems,
                                    static_cast<size_t>(count) * row_bytes, ckind, s->copy_st) == cudaSuccess);
+          if (cp_ok) any_sub = true;
         } else {
           for (int j = 0; j < count && cp_ok; ++j) {
             cp_ok = (cudaMemcpyAsync(dst_buf + static_cast<size_t>(j) * row_elems,
                                      src_base + static_cast<size_t>(rows[j]) * row_elems,
                                      row_bytes, ckind, s->copy_st) == cudaSuccess);
+            if (cp_ok) any_sub = true;
           }
         }
       }
@@ -3895,6 +3981,10 @@ void on_commit(Session* s, int req, const void* d_tap_buf,
       }
       if (!cp_ok) {
         (void)cudaGetLastError();
+        if (any_sub && cudaStreamSynchronize(s->copy_st) != cudaSuccess) {
+          (void)cudaGetLastError();
+          s->copy_st_broken.store(true, std::memory_order_release);
+        }
         s->slot_kv_valid[static_cast<size_t>(req)] = 0;
         s->slot_kv_end[static_cast<size_t>(req)] = 0;
         return;
@@ -3935,18 +4025,14 @@ void on_commit(Session* s, int req, const void* d_tap_buf,
   // Fast-path B: lock-free async multi-slot commit (N>=2 concurrent requests or tail N=1 on slot > 0).
   // Overlaps D2H/D2D tap copy + CUDA-Graphed per-slot ingest on Worker 0 with Target Pass-0 MTP!
   if (s->worker_on && !is_prefill && count <= Session::kDecMaxRows && s->tap_dir.empty() &&
+      !s->copy_st_broken.load(std::memory_order_acquire) &&
       multi_slot && !s->dmtp_multi_bypass && req >= 0 && req < s->engine->kv_slots && req < kMaxBatchReqs) {
     if (s->multi_ingest_pending.load(std::memory_order_acquire)) {
       std::lock_guard<std::mutex> lk(s->mu);
       s->wait_worker_idle();
     }
     if (req < static_cast<int>(s->slot_kv_valid2.size())) s->slot_kv_valid2[static_cast<size_t>(req)] = 0;
-    if (s->w0_kv_invalidated.exchange(false, std::memory_order_acq_rel)) {
-      if (s->slot_valid(0)) {
-        s->slot_kv_valid[0] = 0;
-        s->slot_kv_end[0] = 0;
-      }
-    }
+    s->consume_w0_failures_host(false);
     const int p0 = positions[0];
     const int p_last = positions[count - 1];
     if (!s->slot_valid(req) || p0 < 0 || p0 > s->slot_kv_end[static_cast<size_t>(req)] || p_last >= s->max_ctx) {
@@ -3984,21 +4070,28 @@ void on_commit(Session* s, int req, const void* d_tap_buf,
           if (rows[j] != r0 + j) { contig = false; break; }
         }
       }
+      bool any_sub = false;
       if (cp_ok) {
         if (contig) {
           cp_ok = (cudaMemcpyAsync(dst_buf, src_base + static_cast<size_t>(r0) * row_elems,
                                    static_cast<size_t>(count) * row_bytes, ckind, s->copy_st) == cudaSuccess);
+          if (cp_ok) any_sub = true;
         } else {
           for (int j = 0; j < count && cp_ok; ++j) {
             cp_ok = (cudaMemcpyAsync(dst_buf + static_cast<size_t>(j) * row_elems,
                                      src_base + static_cast<size_t>(rows[j]) * row_elems,
                                      row_bytes, ckind, s->copy_st) == cudaSuccess);
+            if (cp_ok) any_sub = true;
           }
         }
       }
       if (cp_ok) cp_ok = (cudaEventRecord(s->copy_done_ev[slot], s->copy_st) == cudaSuccess);
       if (!cp_ok) {
         (void)cudaGetLastError();
+        if (any_sub && cudaStreamSynchronize(s->copy_st) != cudaSuccess) {
+          (void)cudaGetLastError();
+          s->copy_st_broken.store(true, std::memory_order_release);
+        }
         s->slot_kv_valid[static_cast<size_t>(req)] = 0;
         s->slot_kv_end[static_cast<size_t>(req)] = 0;
         return;
@@ -4051,7 +4144,8 @@ void on_commit(Session* s, int req, const void* d_tap_buf,
     if (is_prefill && p0 == 0 && p_last < s->max_ctx) {
       s->set_slot_valid_both(req, 1);
       s->slot_kv_end[static_cast<size_t>(req)] = 0;
-    } else if (!s->slot_valid(req) || p0 < 0 || p0 > s->slot_kv_end[static_cast<size_t>(req)] || p_last >= s->max_ctx) {
+    } else if (!s->slot_valid(req) || p0 < 0 || p0 > s->slot_kv_end[static_cast<size_t>(req)] ||
+               (p0 > 0 && s->engine->slot_ctx_len[multi_slot ? req : 0] < p0) || p_last >= s->max_ctx) {
       s->slot_kv_valid[static_cast<size_t>(req)] = 0;
       s->slot_kv_end[static_cast<size_t>(req)] = 0;
       do_live_ingest = false;
@@ -4387,7 +4481,7 @@ bool on_multi_commit_and_kick(Session* s, const void* d_tap_buf,
   if (raw_rows > Session::kMultiEarlyMaxRows) return false;
 
   std::lock_guard<std::mutex> lk(s->mu);
-  if (!s->worker_on || !s->h_multi_ingest_taps) return false;
+  if (!s->worker_on || !s->h_multi_ingest_taps || s->copy_st_broken.load(std::memory_order_acquire)) return false;
   if (s->staged_commit.valid) s->flush_staged_commit_unlocked();
   s->pending_ho_valid = false;
   s->expected_seq = 0;
@@ -4437,8 +4531,9 @@ bool on_multi_commit_and_kick(Session* s, const void* d_tap_buf,
     if (it.req < 0 || it.req >= s->engine->kv_slots || it.req >= kMaxBatchReqs || it.count <= 0) continue;
     const int p0 = it.base_pos;
     const int p_last = p0 + it.count - 1;
-    if (!s->slot_valid(it.req) || p0 < 0 || p0 > s->slot_kv_end[static_cast<size_t>(it.req)] || p_last >= s->max_ctx) {
-      s->slot_kv_valid[static_cast<size_t>(it.req)] = 0;
+    if (!s->slot_valid(it.req) || p0 < 0 || p0 > s->slot_kv_end[static_cast<size_t>(it.req)] ||
+        (p0 > 0 && s->engine->slot_ctx_len[it.req] < p0) || p_last >= s->max_ctx) {
+      s->set_slot_valid_both(it.req, 0);
       s->slot_kv_end[static_cast<size_t>(it.req)] = 0;
       continue;
     }
@@ -4485,6 +4580,7 @@ bool on_multi_commit_and_kick(Session* s, const void* d_tap_buf,
     bool cp_ok = (cudaSetDevice(s->target_device) == cudaSuccess);
     if (cp_ok) cp_ok = (cudaEventRecord(s->ready_ev, target_stream) == cudaSuccess);
     if (cp_ok) cp_ok = (cudaStreamWaitEvent(s->copy_st, s->ready_ev, 0) == cudaSuccess);
+    bool any_submitted = false;
     int out_r = 0;
     for (int i = 0; i < n_items && i < kMaxBatchReqs && cp_ok; ++i) {
       if (!valid_item[i]) continue;
@@ -4501,12 +4597,14 @@ bool on_multi_commit_and_kick(Session* s, const void* d_tap_buf,
                                  src_base + static_cast<size_t>(r0) * elems5,
                                  static_cast<size_t>(it.count) * bytes5,
                                  cudaMemcpyDeviceToHost, s->copy_st) == cudaSuccess);
+        if (cp_ok) any_submitted = true;
       } else {
         for (int j = 0; j < it.count && cp_ok; ++j) {
           const int src_r = it.rows ? it.rows[j] : j;
           cp_ok = (cudaMemcpyAsync(s->h_multi_ingest_taps + static_cast<size_t>(out_r + j) * elems5,
                                    src_base + static_cast<size_t>(src_r) * row_elems,
                                    bytes5, cudaMemcpyDeviceToHost, s->copy_st) == cudaSuccess);
+          if (cp_ok) any_submitted = true;
         }
       }
       for (int j = 0; j < it.count; ++j) {
@@ -4515,9 +4613,16 @@ bool on_multi_commit_and_kick(Session* s, const void* d_tap_buf,
       }
       out_r += it.count;
     }
-    if (cp_ok) cp_ok = (cudaStreamSynchronize(s->copy_st) == cudaSuccess);
-    if (!cp_ok) {
+    bool sync_ok = true;
+    if (cp_ok || any_submitted) {
+      if (!cp_ok) (void)cudaGetLastError();
+      sync_ok = (cudaStreamSynchronize(s->copy_st) == cudaSuccess);
+    }
+    if (!cp_ok || !sync_ok) {
       (void)cudaGetLastError();
+      if (any_submitted && !sync_ok) {
+        s->copy_st_broken.store(true, std::memory_order_release);
+      }
       for (int i = 0; i < n_items && i < kMaxBatchReqs; ++i) {
         if (valid_item[i]) {
           s->set_slot_valid_both(items[i].req, 0);

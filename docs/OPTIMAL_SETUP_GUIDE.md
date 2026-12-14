@@ -20,7 +20,7 @@
 | **`3× V100-16GB`** *(PCIe or NVLink)* | **Single-User Peak (`C=1~4`)** *(2+1 드래프터 분리)* | **`VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw`** (`qwen4-vtq-5.1bpw`) | **`2+1` Split**: `2× TP-EP-2` Target + **`1×` Dedicated `DFlash2`** (`GPU 2`) | `--stages 0,1 --parallel tp_ep` + `VX_DFLASH2_DEVICE=2` |
 | **`4× V100-16GB` (NVLink2)** | **Single-User (`C=1~2`)** vs **Multi-User (`C=8~16`)** | **`VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw`** (`qwen4-vtq-5.1bpw`) | `C=1~2`: **`TP-EP-4` (`4+0`)** · `C=8~16`: **`2× TP-EP-2` Dual-Replica** or `TP-EP-4 --slots 16` | `C=1`: `--stages 0,1,2,3 --parallel tp_ep`<br>`C=8+`: `--stages "0,1;2,3" --parallel tp_ep --slots 8` |
 | **`5× V100-16GB` (NVLink2)** | **Dedicated Aux Drafter (`4+1`)** | **`VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw`** (`qwen4-vtq-5.1bpw`) | **`4+1` Split**: `4× TP-EP-4` Target + **`1×` Dedicated `DFlash2` / `DMTP-v4`** | `--stages 0,1,2,3 --parallel tp_ep` + `VX_DFLASH2_DEVICE=4` |
-| **`6× V100-16GB` (NVLink2)** | **`C=1` `1,002 tok/s` + `C=48` `3,101 tok/s` Unified `4+2`** *(or `C=16` Dual-Replica)* | **`VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw`** (`qwen4-vtq-5.1bpw`) or **`VTQ-4.2bpw`** (`qwen4-vtq-4.2bpw`) | **Unified `4+2` (Zero-Restart `C=1..48`)**: `4× TP-EP-4` + `2×` 64-Slot Dual `DFlash2-B16`<br>*(Alt `C=2~16`)*: `2× 3-GPU` Dual-Replica (`2× [TP-EP-2 + DFlash2]`) | **Unified `4+2`**: `--stages 0,1,2,3 --parallel tp_ep --slots 48 --rows 512 --max-save 64` + `VX_DFLASH2_DEVICE=4 VX_DFLASH2_DEVICE2=5`<br>See [Showcase Recipe](SHOWCASE_QWEN4_1000TOK_V100.md) |
+| **`6× V100-16GB` (NVLink2)** | **`C=1` `1,002.3 tok/s` + `C=48` `3,050.5 tok/s` Unified `4+2`** *(or `4.2bpw` `3,100.8 tok/s`)* | **`VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw`** (`qwen4-vtq-5.1bpw`) *(or `VTQ-4.2bpw`)* | **Unified `4+2` (Zero-Restart `C=1..48`)**: `4× TP-EP-4` + `2×` 64-Slot Dual `DFlash2-B16`<br>*(Alt `C=2~16`)*: `2× 3-GPU` Dual-Replica (`2× [TP-EP-2 + DFlash2]`) | **Unified `4+2`**: `--stages 0,1,2,3 --parallel tp_ep --slots 48 --rows 512 --max-save 64` + `VX_DFLASH2_DEVICE=4 VX_DFLASH2_DEVICE2=5`<br>See [Showcase Recipe](SHOWCASE_QWEN4_1000TOK_V100.md) |
 
 ---
 
@@ -105,14 +105,14 @@ VX_DFLASH2_MODEL=./models/dflash2_qwen4 \
   --host 127.0.0.1 --port 8080
 ```
 
-### Template C — `6× V100-16GB` Unified `4+2` Zero-Restart Server (`C=1` `934–1,002 tok/s` $\rightarrow$ `C=48` `3,051–3,101 tok/s`)
+### Template C — `6× V100-16GB` Unified `4+2` Zero-Restart Server (`VTQ-5.1bpw`: `C=1` `1,002.3 tok/s` $\rightarrow$ `C=48` `3,050.5 tok/s`)
 ```bash
 # Option 1 (Recommended): Single Unified 4+2 Instance (4x NVLink2 TP-EP-4 Target + 2x 64-Slot Dual DFlash2-B16)
-# Handles C=1 single-user bursts AND scales seamlessly up to C=32..48 (3,051-3,101 tok/s) with zero server restarts!
+# Handles C=1 single-user bursts AND scales seamlessly up to C=32..48 (3,050.5 tok/s on VTQ-5.1bpw; 3,100.8 tok/s on VTQ-4.2bpw) with zero server restarts!
 VX_DFLASH2_MODEL=./models/dflash2_qwen4 \
 VX_DFLASH2_DEVICE=4 VX_DFLASH2_DEVICE2=5 \
 VX_BUCKETS_POW2=1 \
-./build-volta/vx serve ./models/qwen4-vtq42/VX-Qwen4-35B-A3B-KO-VTQ-4.2bpw-00001-of-00003.gguf \
+./build-volta/vx serve ./models/qwen4-vtq51/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw-00001-of-00003.gguf \
   --stages 0,1,2,3 --parallel tp_ep \
   --slots 48 --rows 512 --max-save 64 --ctx 4096 \
   --lang-guard auto \

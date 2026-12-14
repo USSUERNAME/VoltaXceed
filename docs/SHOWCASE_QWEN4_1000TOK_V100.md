@@ -1,13 +1,13 @@
-# Breaking 1,000+ tok/s Single-Stream & 3,100+ tok/s Unified Multi-Request Decode on 2017 NVIDIA Tesla V100 (`sm_70`)
-# 2017년형 Tesla V100 (`sm_70`) 단일 요청 `1,002.26 tok/s` & 단일 `4+2` 다중 요청 `3,100.78 tok/s` 돌파 실측 및 완전 재현 레시피
+# Breaking 1,002.26 tok/s Single-Stream & 3,050.51 tok/s Unified Multi-Request Decode on 2017 NVIDIA Tesla V100 (`sm_70`, `VTQ-5.1bpw`)
+# 2017년형 Tesla V100 (`sm_70`) `VTQ-5.1bpw` 단일 요청 `1,002.26 tok/s` · 무재시작 `4+2` 다중 요청 `3,050.51 tok/s` · `4K` 프리필 `10,148.6 tok/s` 돌파 실측 및 완전 재현 레시피
 
-> **Models**: `Qwen4-35B-A3B-KO` (`VTQ-5.1bpw` & `VTQ-4.2bpw`, `100% ALL-VRAM` experts, `0 B` PCIe offload, `--max-tokens 256` fixed)  
+> **Primary Flagship Model**: `Qwen4-35B-A3B-KO` **`VTQ-5.1bpw`** *(+ companion `VTQ-4.2bpw`, `100% ALL-VRAM` experts, `0 B` PCIe offload, `--max-tokens 256` fixed)*  
 > **Single-Stream (`C=1`) Peak (`VTQ-5.1bpw`)**: **`1,002.26 tok/s`** (`Median 1,002.20 tok/s`, 3/3 measured reps `[1,002.26, 1,001.15, 1,002.20] tok/s`, `E[τ] = 11.59`, `TTFT = 62.0 ms`)  
 > **Zero-Restart Unified `4+2` (`C=1 -> C=48`, Single Server Instance)**:  
-> - **`VTQ-4.2bpw`**: **`C=1` `934.26 tok/s`** (`1,026 MHz` safe full-VRAM table) $\rightarrow$ **`C=32` `3,052.63 tok/s`** (`Steady 2,681.31`) $\rightarrow$ **`C=48` `3,100.78 tok/s` Overlap** (`Median 3,094.50`, **`2,693.26 tok/s` Steady**, `E[τ] = 405.10 tok/win`)  
-> - **`VTQ-5.1bpw`**: **`C=32` `3,010.26 tok/s`** (`Steady 2,647.92`) $\rightarrow$ **`C=48` `3,050.51 tok/s` Overlap** (`Median 3,044.95`, **`2,646.36 tok/s` Steady**, `E[τ] = 392.17 tok/win`)  
+> - **`VTQ-5.1bpw` (Flagship)**: **`C=1` `1,002.26 tok/s`** (`884.77 tok/s` on conservative `1,026 MHz` full-VRAM table) $\rightarrow$ **`C=32` `3,010.26 tok/s`** (`Steady 2,647.92`) $\rightarrow$ **`C=48` `3,050.51 tok/s` Overlap** (`Median 3,044.95`, **`2,646.36 tok/s` Steady**, `E[τ] = 392.17 tok/win`)  
+> - **`VTQ-4.2bpw` (Companion)**: **`C=1` `934.26 tok/s`** (`1,026 MHz` safe full-VRAM table) $\rightarrow$ **`C=32` `3,052.63 tok/s`** (`Steady 2,681.31`) $\rightarrow$ **`C=48` `3,100.78 tok/s` Overlap** (`Median 3,094.50`, **`2,693.26 tok/s` Steady**, `E[τ] = 405.10 tok/win`)  
 > **100% Strict Lossless (`C=1`, `--no-relax`)**: **`886.28 tok/s`** (`VTQ-5.1bpw`) / **`805.53 tok/s`** (`VTQ-4.2bpw`) (`invariance_mismatches = 0`)  
-> **Pure Prefill (`vx-prefill`, `4× V100 TP-EP-4`, `--opt-in pf_hi`)**: **`10,354.6 tok/s`** (`VTQ-4.2bpw` `4K`, `0.396 s`) / **`10,148.6 tok/s`** (`VTQ-5.1bpw` `4K`, `0.404 s`) · **`8,637.3 / 8,537.0 tok/s`** (`32K`)
+> **Pure Prefill (`vx-prefill`, `4× V100 TP-EP-4`, `--opt-in pf_hi`)**: **`10,148.6 tok/s`** (`VTQ-5.1bpw` `4K`, `0.404 s`) · **`8,699.7 tok/s`** (`16K`) · **`8,537.0 tok/s`** (`32K`) *(companion `VTQ-4.2bpw`: `10,354.6 / 8,810.3 / 8,637.3 tok/s`)*
 
 <p align="center">
   <img src="../assets/voltaxceed_qwen4_1000tok_live.gif" alt="VoltaXceed Live 1,000+ tok/s Decode on Tesla V100" width="92%" />
@@ -81,7 +81,7 @@ We disclose every hardware, clock, power, cooling, and acceptance parameter tran
 | **KO JSON (Schema-Guided)** | `sparkDash-KO` | **`409.92 tok/s`** *(med `366.91`)* | `4.81` | **`392.58 tok/s`** *(med `391.51`)* | `4.87` | **`423.12 tok/s`** | `5.31` |
 | **KO Prose (Hash-Map)** | `sparkDash-KO` | **`348.61 tok/s`** *(med `343.86`)* | `3.14` | **`320.41 tok/s`** *(med `315.36`)* | `2.85` | **`309.68 tok/s`** | `2.92` |
 
-> **All 3 Consecutive Measured Reps on `VTQ-5.1bpw` `EN Code` (`256` tokens, warmup excluded)**: **`1,002.26 / 1,001.15 / 1,002.20 tok/s`** (`22` verify windows, `min TTFT = 62.0 ms`). Under the conservative `1,026 MHz` full-VRAM clock table (`--slots 16 --rows 256` unified server), `VTQ-5.1bpw` `C=1` also sustains `846.97 tok/s` (`884.77 tok/s` at `--slots 1 --rows 16`).
+> **All 3 Consecutive Measured Reps on `VTQ-5.1bpw` `EN Code` (`256` tokens, warmup excluded, `1,053–1,107 MHz` `C=1` Half-VRAM 1-step safe clocks)**: **`1,002.26 / 1,001.15 / 1,002.20 tok/s`** (`22` verify windows, `min TTFT = 62.0 ms`). A/B verification of the new Unified `4+2` binary against the pre-PR-#32 binary at identical `1,026 MHz` clocks confirms **`0.00%` single-stream regression** (`884.77` vs `884.41 tok/s`, `3/3` reps `[884.77, 884.46, 883.89]`, `E[τ] = 10.24`). Under the conservative `1,026 MHz` Full-VRAM unified `16`-slot server (`--slots 16 --rows 256`), `VTQ-5.1bpw` `C=1` sustains **`846.97 tok/s`** (`EN Code`), **`811.09 tok/s`** (`KO Code`), **`794.34 tok/s`** (`KO Struct`), **`740.05 tok/s`** (`EN Struct`), and **`790.55 / 758.64 tok/s`** (`100% Strict Lossless` `T=0.0 / T=0.7`).
 
 ---
 
@@ -91,31 +91,32 @@ All `VTQ-4.2bpw` `C = 1` domains below were measured directly on the **16-slot u
 
 | Domain / 도메인 | Prompt Set | Default (`T=0.0`, `R=0.30/0.10`) | `E[τ]` | 100% Strict Lossless (`T=0.0`, `--no-relax`) | `E[τ]` | `T=0.7` Strict Lossless (`--no-relax`) | `E[τ]` |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **EN Code (`binary_search`)** | `sparkDash` | **`925.53 tok/s`** *(med `886.55`; `c16@1`: **`934.26`**)* | **`11.13`** | **`805.53 tok/s`** *(med `799.21`)* | `9.14` | **`680.34 tok/s`** *(med `593.49`)* | `7.25` |
-| **EN Structured (`1→200`)** | `sparkDash` | **`747.85 tok/s`** *(med `733.02`; `c16@1`: **`782.69`**)* | `8.83` | **`754.02 tok/s`** *(med `739.46`)* | `8.73` | **`753.18 tok/s`** *(med `740.67`)* | `9.25` |
-| **EN JSON (Free)** | `sparkDash` | **`512.89 tok/s`** *(med `505.95`)* | `5.45` | **`425.44 tok/s`** *(med `418.10`)* | `4.60` | **`462.41 tok/s`** *(med `453.12`)* | `4.86` |
-| **EN JSON (Schema-Guided)** | `sparkDash` | **`385.26 tok/s`** *(med `379.45`)* | `4.54` | **`388.14 tok/s`** *(med `381.90`)* | `4.57` | **`377.19 tok/s`** *(med `371.88`)* | `4.68` |
-| **EN Prose (Hash-Map)** | `sparkDash` | **`379.45 tok/s`** *(med `360.24`)* | `3.20` | **`329.62 tok/s`** *(med `321.14`)* | `2.84` | **`317.20 tok/s`** *(med `284.14`)* | `2.71` |
-| **KO Code (`binary_search`)** | `sparkDash-KO` | **`830.32 tok/s`** *(med `794.58`; `c16@1`: **`834.22`**)* | **`10.03`** | **`731.82 tok/s`** *(med `724.18`)* | `9.25` | **`702.97 tok/s`** *(med `684.32`)* | `8.44` |
-| **KO Structured (`1→200`)** | `sparkDash-KO` | **`798.12 tok/s`** *(med `789.85`; `c16@1`: **`801.92`**)* | `9.37` | **`751.43 tok/s`** *(med `746.12`)* | `9.14` | **`768.79 tok/s`** *(med `760.21`)* | **`9.48`** |
-| **KO JSON (Free)** | `sparkDash-KO` | **`654.12 tok/s`** *(med `577.43`)* | `6.80` | **`555.17 tok/s`** *(med `548.30`)* | `6.45` | **`563.98 tok/s`** *(med `556.59`)* | `6.19` |
-| **KO JSON (Schema-Guided)** | `sparkDash-KO` | **`458.72 tok/s`** *(med `448.04`)* | `6.30` | **`457.20 tok/s`** *(med `451.05`)* | `6.19` | **`468.74 tok/s`** *(med `440.85`)* | `6.19` |
-| **KO Prose (Hash-Map)** | `sparkDash-KO` | **`343.42 tok/s`** *(med `338.85`)* | `3.24` | **`305.01 tok/s`** *(med `298.40`)* | `2.80` | **`296.95 tok/s`** *(med `268.93`)* | `2.72` |
+| **EN Code (`binary_search`)** | `sparkDash` | **`925.53 tok/s`** *(med `886.55`; `c16@1`: **`934.26`**)* | **`11.13`** | **`805.53 tok/s`** *(med `754.53`)* | `9.14` | **`680.34 tok/s`** *(med `593.49`)* | `7.25` |
+| **EN Structured (`1→200`)** | `sparkDash` | **`747.85 tok/s`** *(med `733.02`; `c16@1`: **`782.69`**)* | `8.83` | **`754.02 tok/s`** *(med `732.20`)* | `8.73` | **`753.18 tok/s`** *(med `740.67`)* | `9.25` |
+| **EN JSON (Free)** | `sparkDash` | **`512.89 tok/s`** *(med `505.95`)* | `5.45` | **`425.44 tok/s`** *(med `424.09`)* | `4.60` | **`462.41 tok/s`** *(med `453.12`)* | `4.86` |
+| **EN JSON (Schema-Guided)** | `sparkDash` | **`385.26 tok/s`** *(med `379.45`)* | `4.54` | **`388.14 tok/s`** *(med `376.29`)* | `4.57` | **`377.19 tok/s`** *(med `371.88`)* | `4.68` |
+| **EN Prose (Hash-Map)** | `sparkDash` | **`379.45 tok/s`** *(med `360.24`)* | `3.20` | **`329.62 tok/s`** *(med `317.71`)* | `2.84` | **`317.20 tok/s`** *(med `284.14`)* | `2.71` |
+| **KO Code (`binary_search`)** | `sparkDash-KO` | **`830.32 tok/s`** *(med `794.58`; `c16@1`: **`834.22`**)* | **`10.03`** | **`731.82 tok/s`** *(med `718.03`)* | `9.25` | **`702.97 tok/s`** *(med `684.32`)* | `8.44` |
+| **KO Structured (`1→200`)** | `sparkDash-KO` | **`798.12 tok/s`** *(med `789.85`; `c16@1`: **`801.92`**)* | `9.37` | **`751.43 tok/s`** *(med `747.67`)* | `9.14` | **`768.79 tok/s`** *(med `760.21`)* | **`9.48`** |
+| **KO JSON (Free)** | `sparkDash-KO` | **`654.12 tok/s`** *(med `577.43`)* | `6.80` | **`555.17 tok/s`** *(med `532.33`)* | `6.45` | **`563.98 tok/s`** *(med `556.59`)* | `6.19` |
+| **KO JSON (Schema-Guided)** | `sparkDash-KO` | **`458.72 tok/s`** *(med `448.04`)* | `6.30` | **`457.20 tok/s`** *(med `449.03`)* | `6.19` | **`468.74 tok/s`** *(med `440.85`)* | `6.19` |
+| **KO Prose (Hash-Map)** | `sparkDash-KO` | **`343.42 tok/s`** *(med `338.85`)* | `3.24` | **`305.01 tok/s`** *(med `289.43`)* | `2.80` | **`296.95 tok/s`** *(med `268.93`)* | `2.72` |
 
 ---
 
-### 3.3 Unified `4+2` 6-GPU Multi-Request Scaling (`C = 2 .. 48`, Zero-Restart Single Instance, `256` tok)
+### 3.3 Unified `4+2` 6-GPU Zero-Restart Multi-Request Scaling (`C = 1 .. 48`, Single Instance @ `1,026 MHz` Safe Clocks, `256` tok)
 
 Measured on a **single unified `4+2` 6-GPU topology** (`4× V100 TP-EP-4 Target + 2× V100 Dual DFlash2-B16`, `1,026 MHz` full-VRAM safe clocks, Best-of-3 excluding warmup):
 
-| Concurrent Streams (`Unified 4+2`) | `VTQ-4.2bpw` EN Structured Overlap / Steady (`tok/s`) | `VTQ-4.2bpw` `E[τ]` (`tok/win`) | `VTQ-5.1bpw` EN Structured Overlap / Steady (`tok/s`) | `VTQ-5.1bpw` `E[τ]` (`tok/win`) | `VTQ-4.2bpw` EN Code Steady (`tok/s`) | `VTQ-5.1bpw` EN Code Steady (`tok/s`) |
+| Concurrent Streams (`Unified 4+2`) | `VTQ-5.1bpw` EN Structured Overlap / Steady (`tok/s`) | `VTQ-5.1bpw` `E[τ]` (`tok/win`) | `VTQ-5.1bpw` EN Code Steady (`tok/s`) | `VTQ-4.2bpw` EN Structured Overlap / Steady (`tok/s`) | `VTQ-4.2bpw` `E[τ]` (`tok/win`) | `VTQ-4.2bpw` EN Code Steady (`tok/s`) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`C = 2`** | **`904.53`** / `891.86` | `18.96` | **`852.34`** / `835.42` | `18.29` | **`918.36`** | `857.40` |
-| **`C = 4`** | **`1,388.99`** / `1,341.15` | `37.01` | **`1,372.71`** / `1,316.51` | `36.57` | **`1,168.15`** | `1,025.34` |
-| **`C = 8`** | **`1,863.87`** / `1,716.96` | `73.14` | **`1,806.10`** / `1,669.88` | `73.14` | **`1,527.71`** | `1,508.93` |
-| **`C = 16`** | **`2,152.14`** *(med `2,149.49`)* / **`1,954.12`** | `141.24` | **`2,110.70`** / **`1,914.52`** | `142.88` | **`1,687.31`** | **`1,611.45`** |
-| **`C = 32`** *(`--slots 32 --rows 320`)* | **`3,052.63`** / **`2,681.31`** | **`267.13`** | **`3,010.26`** *(med `3,002.47`)* / **`2,647.92`** | **`270.07`** | — | — |
-| **`C = 48`** *(`--slots 48 --rows 512`)* | **`3,100.78`** *(med `3,094.50`)* / **`2,693.26`** | **`405.10`** | **`3,050.51`** *(med `3,044.95`)* / **`2,646.36`** | **`392.17`** | — | — |
+| **`C = 1`** *(`--slots 16 --rows 256` @ `1,026 MHz`)* | **`740.05`** / `740.05` | `8.63` | **`846.97`** *(`c16@1`: `745.61`)* | **`782.69`** / `782.69` | `8.93` | **`934.26`** |
+| **`C = 2`** | **`852.34`** / `851.00` | `17.86` | `861.47` | **`904.53`** / `891.86` | `18.96` | **`918.36`** |
+| **`C = 4`** | **`1,372.71`** / `1,314.87` | `36.14` | `1,177.38` | **`1,388.99`** / `1,341.15` | `37.01` | **`1,168.15`** |
+| **`C = 8`** | **`1,806.10`** / `1,678.95` | `70.62` | `1,508.93` | **`1,863.87`** / `1,716.96` | `73.14` | **`1,527.71`** |
+| **`C = 16`** | **`2,110.70`** *(med `2,020.15`)* / **`1,914.52`** | `142.88` | **`1,611.45`** | **`2,152.14`** *(med `2,149.49`)* / **`1,954.12`** | `141.24` | **`1,687.31`** |
+| **`C = 32`** *(`--slots 32 --rows 320`)* | **`3,010.26`** *(med `3,002.47`)* / **`2,647.92`** | **`270.07`** | — | **`3,052.63`** *(med `3,026.77`)* / **`2,681.31`** | **`267.13`** | — |
+| **`C = 48`** *(`--slots 48 --rows 512`)* | **`3,050.51`** *(med `3,044.95`)* / **`2,646.36`** | **`392.17`** | — | **`3,100.78`** *(med `3,094.50`)* / **`2,693.26`** | **`405.10`** | — |
 
 - **Additional `C = 16` Unified `4+2` Benchmarks (`256` tok, Best-of-3)**:
   - **Korean (`sparkDash-KO` `structured_c16` / `code_c16`, `T=0.0` Default)**:
@@ -131,11 +132,11 @@ Measured on a **single unified `4+2` 6-GPU topology** (`4× V100 TP-EP-4 Target 
 
 ### 3.4 Pure Prefill Throughput (`vx-prefill`, `4× V100 TP-EP-4`, `--opt-in pf_hi`, `H2D = 0 B`)
 
-| Context Tokens | `VTQ-4.2bpw` Best-of-3 (`Median`) | `VTQ-4.2bpw` Elapsed | `VTQ-5.1bpw` Best-of-3 (`Median`) | `VTQ-5.1bpw` Elapsed | Host-to-Device Offload |
+| Context Tokens | `VTQ-5.1bpw` Best-of-3 (`Median`) | `VTQ-5.1bpw` Elapsed | `VTQ-4.2bpw` Best-of-3 (`Median`) | `VTQ-4.2bpw` Elapsed | Host-to-Device Offload |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| **`4K` (`4,096` tokens)** | **`10,354.6 tok/s`** *(`10,093.6`)* | **`0.396 s`** | **`10,148.6 tok/s`** *(`9,652.0`)* | **`0.404 s`** | `0.00 GB` (`100% VRAM`) |
-| **`16K` (`16,384` tokens)** | **`8,810.3 tok/s`** *(`8,401.2`)* | **`1.860 s`** | **`8,699.7 tok/s`** *(`8,560.6`)* | **`1.883 s`** | `0.00 GB` (`100% VRAM`) |
-| **`32K` (`32,768` tokens)** | **`8,637.3 tok/s`** *(`8,623.5`)* | **`3.794 s`** | **`8,537.0 tok/s`** *(`8,533.3`)* | **`3.838 s`** | `0.00 GB` (`100% VRAM`) |
+| **`4K` (`4,096` tokens)** | **`10,148.6 tok/s`** *(`9,652.0`)* | **`0.404 s`** | **`10,354.6 tok/s`** *(`10,093.6`)* | **`0.396 s`** | `0.00 GB` (`100% VRAM`) |
+| **`16K` (`16,384` tokens)** | **`8,699.7 tok/s`** *(`8,560.6`)* | **`1.883 s`** | **`8,810.3 tok/s`** *(`8,401.2`)* | **`1.860 s`** | `0.00 GB` (`100% VRAM`) |
+| **`32K` (`32,768` tokens)** | **`8,537.0 tok/s`** *(`8,533.3`)* | **`3.838 s`** | **`8,637.3 tok/s`** *(`8,623.5`)* | **`3.794 s`** | `0.00 GB` (`100% VRAM`) |
 
 ---
 
@@ -165,7 +166,7 @@ sudo /usr/local/sbin/v100-app-clock max
 sudo /usr/local/sbin/v100-hbm-clock apply
 ```
 
-### Step 3 — Reproduce `3,100.78 tok/s` (`VTQ-4.2bpw`) & `3,050.51 tok/s` (`VTQ-5.1bpw`) on a Single Unified `4+2` 6-GPU Instance
+### Step 3 — Reproduce `3,050.51 tok/s` (`VTQ-5.1bpw`) & `3,100.78 tok/s` (`VTQ-4.2bpw`) on a Single Unified `4+2` 6-GPU Instance
 ```bash
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 export CUDA_VISIBLE_DEVICES=2,3,4,5,1,0          # 0..3 = 4x V100 NVLink2 TP-EP-4, 4 & 5 = Dual V100 DFlash2-B16
@@ -178,19 +179,19 @@ export VX_DFLASH2_WORKER_CPU=46
 export VX_DFLASH2_WORKER2_CPU=47
 export VX_BUCKETS_POW2=1                         # Fast power-of-2 CUDA Graph capture up to R=512
 
-# Unified 4+2 High-Concurrency C=48 (3,100.78 tok/s Overlap on VTQ-4.2bpw; 3,050.51 tok/s on VTQ-5.1bpw)
-# Pass `--slots 32 --rows 320` for C=32 (3,052.63 tok/s on 4.2bpw; 3,010.26 tok/s on 5.1bpw)
+# Unified 4+2 High-Concurrency C=48 (3,050.51 tok/s Overlap on VTQ-5.1bpw; pass VTQ-4.2bpw for 3,100.78 tok/s)
+# Pass `--slots 32 --rows 320` for C=32 (3,010.26 tok/s on 5.1bpw; 3,052.63 tok/s on 4.2bpw)
 # or `--slots 16 --rows 256` (without --opt-in pf_hi) for zero-restart C=1..16 serving!
 numactl --physcpubind=40,41,42,43,44,45 --preferred=5 \
-  ./build-volta/vx bench ./models/VTQ-4.2bpw/VX-Qwen4-35B-A3B-KO-VTQ-4.2bpw-00001-of-00003.gguf \
+  ./build-volta/vx bench ./models/VTQ-5.1bpw/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw-00001-of-00003.gguf \
   --stages 0,1,2,3 --parallel tp_ep \
   --set ./benchmarks/prompts/qwen4_35b/sparkdash/structured_c16.json@48 \
   --slots 48 --rows 512 --max-save 64 --ctx 4096 \
   --reps 4 --max-tokens 256 --no-think --no-reuse \
-  --out ./c48_unified_4p2.json
+  --out ./c48_unified_4p2_vtq51.json
 ```
 
-### Step 4 — Reproduce `1,002.26 tok/s` Single-Stream (`C = 1`) Peak & `10,355 tok/s` Pure Prefill
+### Step 4 — Reproduce `1,002.26 tok/s` Single-Stream (`C = 1`) Peak & `10,148.6 tok/s` Pure Prefill (`VTQ-5.1bpw`)
 ```bash
 # 1. C=1 Single-Stream Peak on VTQ-5.1bpw (omit VX_BUCKETS_POW2 and --opt-in pf_hi for 0-ULP C=1 trajectory)
 unset VX_BUCKETS_POW2
@@ -203,10 +204,10 @@ numactl --physcpubind=40,41,42,43,44,45 --preferred=5 \
   --out ./c1_1000tok_result.json
 # Add `--no-relax` for 100% Strict Lossless mode, or `--temperature 0.7 --no-relax` for lossless sampling.
 
-# 2. Pure Prefill (4K / 16K / 32K, separated from TTFT)
+# 2. Pure Prefill on VTQ-5.1bpw (4K: 10,148.6 tok/s · 16K: 8,699.7 tok/s · 32K: 8,537.0 tok/s, separated from TTFT)
 CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=2,3,4,5 \
 numactl --cpunodebind=5 --preferred=5 \
-  ./build-volta/vx-prefill prefill ./models/VTQ-4.2bpw/VX-Qwen4-35B-A3B-KO-VTQ-4.2bpw-00001-of-00003.gguf \
+  ./build-volta/vx-prefill prefill ./models/VTQ-5.1bpw/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw-00001-of-00003.gguf \
   --stages 0,1,2,3 --parallel tp_ep --opt-in pf_hi \
   --prompts ./benchmarks/prompts/qwen4_35b/ctx_4k.tok,./benchmarks/prompts/qwen4_35b/ctx_16k.tok,./benchmarks/prompts/qwen4_35b/ctx_32k.tok \
   --max-requests 1 --max-context 33792 --bench 4

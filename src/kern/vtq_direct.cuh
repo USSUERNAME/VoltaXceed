@@ -300,8 +300,10 @@ __global__ void __launch_bounds__(128, 4) vtq_direct_kernel(
   for (int g = static_cast<int>(blockIdx.y); g < ng; g += static_cast<int>(gridDim.y)) {
     const uint8_t* w = reinterpret_cast<const uint8_t*>(ptr[g]) + offs;
     const int end = starts[g + 1];
-    for (int ec = starts[g]; ec < end; ec += 16) {
-      const int nc = min(end - ec, 16);
+    for (int ec = starts[g]; ec < end;) {
+      const int rem = end - ec;
+      const int nc = (rem == 9 || rem == 10) ? 8 : min(rem, 16);
+      const int next_ec = ec + nc;
       if (nc <= 2) {
         const int i0 = Down ? ec : index[ec];
         const int i1 = (nc == 2) ? (Down ? (ec + 1) : index[ec + 1]) : i0;
@@ -432,6 +434,7 @@ __global__ void __launch_bounds__(128, 4) vtq_direct_kernel(
           }
         }
       }
+      ec = next_ec;
     }
   }
 }

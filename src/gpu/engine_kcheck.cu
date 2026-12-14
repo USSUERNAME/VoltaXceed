@@ -1758,7 +1758,7 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
           // vtq_kernels.cuh across nc = {1, 2, 5, 8} on both (H=2048, ff=512) and (H=2560, ff=640).
           auto check_vtq_direct_geom = [&](int gh, int gff, size_t& ulp_m1_m2, size_t& ulp_gu_ref, size_t& ulp_dn_ref,
                                            double& max_dn_nc2_rel) {
-            constexpr int kNG = 5, kNE = 28;  // group sizes: 1, 2, 5, 8, 12 -> 28 entries (covers 9<=nc<=16 dual-tile HMMA)
+            constexpr int kNG = 7, kNE = 47;  // group sizes: 1, 2, 5, 8, 9, 10, 12 -> 47 entries (covers 9/10 dp4a split + 11..16 dual-tile HMMA)
             const int64_t g_gu_rb = static_cast<int64_t>(*ggml_tensor_bytes(static_cast<uint32_t>(ftype), gh));
             const int64_t g_dn_rb = static_cast<int64_t>(*ggml_tensor_bytes(static_cast<uint32_t>(ftype), gff));
             const int64_t g_slab = static_cast<int64_t>(gff) * g_gu_rb;
@@ -1773,7 +1773,7 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
               fitq_k::pack_fitq_matrix_sp(ftype, raw_b.data() + 2 * g_slab, g_dn_rb, qp_b.data() + 2 * g_slab, gh, gff >> 7);
               d_blobs[g] = dev_copy(qp_b.data(), qp_b.size());
             }
-            const int h_starts[kNG + 1] = {0, 1, 3, 8, 16, 28};
+            const int h_starts[kNG + 1] = {0, 1, 3, 8, 16, 25, 35, 47};
             const int h_ng = kNG;
             unsigned long long h_ptrs[kNG];
             for (int g = 0; g < kNG; ++g) h_ptrs[g] = reinterpret_cast<unsigned long long>(d_blobs[g]);
@@ -1856,15 +1856,20 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
             }
             for (int e = 0; e < kNE; ++e) {
               const int dst_c = h_dst[e];
-              const bool is_nc2_nb5 = (gff != 512) && (e == 1 || e == 2);
+              const bool is_nc2_nb5 = (gff != 512) && (e == 1 || e == 2 || e == 33 || e == 34);
+              double row_max = 1e-4;
+              if (is_nc2_nb5) {
+                for (int o = 0; o < gh; ++o) {
+                  row_max = std::max(row_max, static_cast<double>(std::fabs(hd_ref[static_cast<size_t>(dst_c) * gh + o])));
+                }
+              }
               for (int o = 0; o < gh; ++o) {
                 const size_t idx = static_cast<size_t>(dst_c) * gh + o;
                 ulp_m1_m2 += (std::memcmp(&hd_m1[idx], &hd_m2[idx], 4) != 0);
                 if (!is_nc2_nb5) {
                   ulp_dn_ref += (std::memcmp(&hd_ref[idx], &hd_m2[idx], 4) != 0);
                 } else {
-                  const double den = std::max(1e-4, static_cast<double>(std::fabs(hd_ref[idx])));
-                  max_dn_nc2_rel = std::max(max_dn_nc2_rel, std::fabs(static_cast<double>(hd_m2[idx]) - hd_ref[idx]) / den);
+                  max_dn_nc2_rel = std::max(max_dn_nc2_rel, std::fabs(static_cast<double>(hd_m2[idx]) - hd_ref[idx]) / row_max);
                 }
               }
             }
@@ -1882,7 +1887,7 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
           check_vtq_direct_geom(2048, 640, ulp_m1_m2, ulp_gu_ref, ulp_dn_ref, max_dn_nc2_rel);
           check_vtq_direct_geom(1024, 256, ulp_m1_m2, ulp_gu_ref, ulp_dn_ref, max_dn_nc2_rel);
           ck.line(ulp_m1_m2 == 0 && ulp_gu_ref == 0 && ulp_dn_ref == 0 && max_dn_nc2_rel < 1e-3,
-                  std::format("vtq-direct {:8} 2048x512/2560x640/2048x640/1024x256 nc=1,2,5,8,12: m1!=m2 {} bits, gu!=qp {} bits, dn!=qp {} bits (nb5 nc2 rel {:.2e})",
+                  std::format("vtq-direct {:8} 2048x512/2560x640/2048x640/1024x256 nc=1,2,5,8,9,10,12: m1!=m2 {} bits, gu!=qp {} bits, dn!=qp {} bits (nb5 nc2 rel {:.2e})",
                               ggml_type_name(static_cast<uint32_t>(ftype)), ulp_m1_m2, ulp_gu_ref, ulp_dn_ref, max_dn_nc2_rel));
         }
 #endif

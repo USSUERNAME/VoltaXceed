@@ -41,7 +41,7 @@ inline constexpr std::array<PublicEnvVar, 69> kPublicEnvVars = {{
     {"VX_PF_HI_DENSE64", "1", "volta", "Auto-enable 1-pass pf_gemm_hi on dense projections with nrows<32768 at high-batch R>=64 in default mode (0 keeps 2-pass HiLo)."},
     {"VX_BUCKETS_POW2", "0", "runtime", "Use power-of-2 CUDA Graph decode window buckets above R=16 to accelerate high-row startup capture (0 uses standard fine buckets)."},
     {"VX_VTQ_LOCAL_SPLIT", "3", "volta", "Intra-CTA 4-warp K-split Volta Tensor Core decode GEMV bitmask (1=Q8S, 2=Q8_0, 3=both, 0=off)."},
-    {"VX_VTQ_GDN_STAGE4", "1", "volta", "4-row float4 warp-staged GDN tree recurrence step for single-request kd=vd=128 windows (0 disables)."},
+    {"VX_VTQ_GDN_STAGE4", "1", "volta", "4-row float4 warp-staged GDN tree recurrence step for single- and multi-request kd=vd=128 windows (0 disables)."},
     {"VX_P15_L1X_Q8", "1", "volta", "Coalesced Q8_0 22-bit Volta Tensor Core decode GEMV for R in [min_r, 16] (default mode only)."},
     {"VX_P15_L1X_Q8_MIN_R", "9", "volta", "Minimum row count R for coalesced Q8_0 Volta Tensor Core decode GEMV."},
     {"VX_P15_RTBF16", "1", "volta", "BF16 22-bit Volta Tensor Core decode GEMV for K=2048, 512<=M0<=640 (default mode only)."},
