@@ -4367,7 +4367,7 @@ bool on_multi_commit_and_kick(Session* s, const void* d_tap_buf,
       for (int i = 0; i < n_items && i < kMaxBatchReqs; ++i) {
         if (valid_item[i]) s->slot_kv_valid[static_cast<size_t>(items[i].req)] = 0;
       }
-      return;
+      return true;
     }
   }
 

@@ -2418,9 +2418,13 @@ struct Engine::Impl {
           kern::register_s4_prefill_entries(reg, 1 << 24, false, false);
         pf_prepare_smem_for_capture();
         pf_r_gemm_on = true;
-        const bool pf_hi_req = (cfg.sel.has_opt_in("pf_hi") || cfg.sel.has_opt_in("pf-hi")) &&
-                               !cfg.sel.has_disable("pf_hi") && !cfg.sel.has_disable("pf_gemm_hi");
+        const bool pf_hi_dis = cfg.sel.has_disable("pf_hi") || cfg.sel.has_disable("pf-hi") || cfg.sel.has_disable("pf_gemm_hi");
+        const bool pf_hi_req = (cfg.sel.has_opt_in("pf_hi") || cfg.sel.has_opt_in("pf-hi")) && !pf_hi_dis;
+        static const bool env_pf_hi_d64_init = [] { const char* v = std::getenv("VX_PF_HI_DENSE64"); return (!v || !*v) ? true : (std::atoi(v) != 0); }();
         if (pf_hi_req) record_lossy("pf-hi (opt-in)");
+        else if (!pf_hi_dis && env_pf_hi_d64_init && pf_r_max_rows >= 64 &&
+                 !cfg.sel.verify && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance)
+          record_lossy("pf-hi-dense64");
       }
     }
     hs = dalloc<float>(r * fs, &buf_bytes);
@@ -3251,9 +3255,6 @@ struct Engine::Impl {
       used[{"pf_gemm_hilo", impl_used, T_F32}][R] = gr;
     } else if (use_pf_hi && pe_hi) {
       used[{"pf_gemm_hi", pe_hi->impl, w.type}][R] = pe_hi->grade(2048);
-      if (pe_hi->grade(2048) == Precision::Lossy) {
-        record_lossy(pf_hi_req ? "pf-hi (opt-in)" : "pf-hi-dense64");
-      }
     } else if (const Entry* pe = reg.find("pf_gemm_hilo", w.type, 2048, cfg.card, cfg.sel)) {
       used[{"pf_gemm_hilo", pe->impl, w.type}][R] = pe->grade(2048);
     }
