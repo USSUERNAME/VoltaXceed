@@ -630,7 +630,9 @@ struct Session {
   // Per-slot contiguity tracking: guarantees live DFlash2/DMTP KV covers [0 .. slot_kv_end[req]) with no holes.
   // Invalidated on Radix/snapshot restore to pos > 0, N>=2 single-slot bypass, or non-contiguous commits.
   std::vector<uint8_t> slot_kv_valid;
+  std::vector<uint8_t> slot_kv_valid2;
   std::vector<int> slot_kv_end;
+  std::atomic<uint64_t> w2_slot_fail_mask{0};
   TapConfig tap_cfg;
   std::unique_ptr<std::atomic<int32_t>[]> req_guard_on;
   int req_guard_cap = 0;
@@ -644,6 +646,22 @@ struct Session {
   bool slot_valid(int req) const {
     return req >= 0 && req < static_cast<int>(slot_kv_valid.size()) &&
            slot_kv_valid[static_cast<size_t>(req)] != 0;
+  }
+
+  bool slot_valid2(int req) const {
+    if (req < 0 || req >= static_cast<int>(slot_kv_valid2.size()) || slot_kv_valid2[static_cast<size_t>(req)] == 0)
+      return false;
+    if (req < 64 && ((w2_slot_fail_mask.load(std::memory_order_acquire) >> req) & 1ULL) != 0ULL)
+      return false;
+    return true;
+  }
+
+  void set_slot_valid_both(int req, uint8_t v) {
+    if (req >= 0 && req < static_cast<int>(slot_kv_valid.size())) slot_kv_valid[static_cast<size_t>(req)] = v;
+    if (req >= 0 && req < static_cast<int>(slot_kv_valid2.size())) slot_kv_valid2[static_cast<size_t>(req)] = v;
+    if (v != 0 && req >= 0 && req < 64) {
+      w2_slot_fail_mask.fetch_and(~(1ULL << req), std::memory_order_acq_rel);
+    }
   }
 
   std::mutex mu;
@@ -889,11 +907,19 @@ struct Session {
   // ---- Multi-Request (N >= 2) 1-Pass Dual-GPU Ingest & Sharded Async Pre-Draft ----
   uint16_t* h_multi_ingest_taps = nullptr; // [kMultiEarlyMaxRows * kNumTapLayers * H] pinned
   int32_t h_multi_ingest_slots[kMultiEarlyMaxRows] = {};
+  int32_t h_multi_ingest_slots_w2[kMultiEarlyMaxRows] = {};
   int32_t h_multi_ingest_pos[kMultiEarlyMaxRows] = {};
   int multi_ingest_rows = 0;
+  std::atomic<bool> multi_ingest_pending{false};
+  bool multi_ingest_had_w2 = false;
+  int multi_ingest_n_items = 0;
+  int32_t multi_ingest_req[kMaxBatchReqs] = {};
+  int32_t multi_ingest_end[kMaxBatchReqs] = {};
+  uint8_t multi_ingest_w2_targeted[kMaxBatchReqs] = {};
 
   struct MultiShardPlan {
     bool do_ingest = false;
+    bool ingest_ok = false;
     int n_batch = 0;
     int B = 16;
     int32_t slots[kMaxBatchReqs] = {};
@@ -1077,6 +1103,46 @@ struct Session {
         cpu_pause();
       }
     }
+    finalize_multi_ingest_unlocked();
+  }
+
+  void finalize_multi_ingest_unlocked() {
+    const uint64_t fmask = w2_slot_fail_mask.exchange(0ULL, std::memory_order_acq_rel);
+    if (fmask != 0ULL) {
+      for (int b = 0; b < 64 && b < static_cast<int>(slot_kv_valid2.size()); ++b) {
+        if ((fmask >> b) & 1ULL) {
+          slot_kv_valid2[static_cast<size_t>(b)] = 0;
+          if (engine2 && b < engine2->kv_slots) {
+            engine2->slot_ctx_len[b] = 0;
+            if (b == 0) engine2->ctx_len = 0;
+          }
+        }
+      }
+    }
+    if (!multi_ingest_pending.load(std::memory_order_acquire)) return;
+    const bool ok0 = multi_w0_plan.ingest_ok;
+    const bool ok2 = multi_ingest_had_w2 && !w2_dead.load(std::memory_order_acquire) && multi_w2_plan.ingest_ok;
+    for (int i = 0; i < multi_ingest_n_items; ++i) {
+      const int r = multi_ingest_req[i];
+      if (r < 0 || r >= static_cast<int>(slot_kv_valid.size())) continue;
+      if (ok0) {
+        slot_kv_end[static_cast<size_t>(r)] = multi_ingest_end[i];
+      } else {
+        slot_kv_valid[static_cast<size_t>(r)] = 0;
+        slot_kv_end[static_cast<size_t>(r)] = 0;
+        if (engine && r < engine->kv_slots) engine->reset_slot(r);
+      }
+      if (multi_ingest_w2_targeted[i] && !ok2) {
+        if (r < static_cast<int>(slot_kv_valid2.size())) slot_kv_valid2[static_cast<size_t>(r)] = 0;
+        if (engine2 && r < engine2->kv_slots) {
+          engine2->slot_ctx_len[r] = 0;
+          if (r == 0) engine2->ctx_len = 0;
+        }
+      }
+    }
+    multi_ingest_pending.store(false, std::memory_order_release);
+    multi_ingest_had_w2 = false;
+    multi_ingest_n_items = 0;
   }
 
   void wake_worker0() {
@@ -1205,6 +1271,7 @@ struct Session {
     sp.guard_on = em.guard_on;
     const bool multi_slot_e = (engine && engine->kv_slots > 1);
     const bool w2_can_run = (em.is_chain && engine2 && (!multi_slot_e || (em.req >= 0 && em.req < engine2->kv_slots)) &&
+                             slot_valid2(multi_slot_e ? em.req : 0) &&
                              !w2_dead.load(std::memory_order_acquire));
     const bool w2_avail = (w2_can_run && spec_a1_on);
     const bool w0_avail = (em.is_chain && solo_lookahead && !is_dmtp &&
@@ -1827,30 +1894,68 @@ struct Session {
           } else if (cmd.kind == 3) {
             // Dual-Drafter Shard 1: mirrored 1-pass multi-slot KV ingest + parallel half-batch standalone draft!
             auto t_sh = std::chrono::steady_clock::now();
+            multi_w2_plan.ok = false;
+            multi_w2_plan.ingest_ok = !multi_w2_plan.do_ingest;
             if (multi_w2_plan.do_ingest && multi_ingest_rows > 0 && h_multi_ingest_taps) {
-              engine2->ingest_multi_context_host(h_multi_ingest_taps, h_multi_ingest_slots,
-                                                 h_multi_ingest_pos, multi_ingest_rows);
-            }
-            if (multi_w2_plan.n_batch > 0) {
-              for (int b = 0; b < multi_w2_plan.n_batch; ++b) {
-                const int sl = multi_w2_plan.slots[b];
-                if (sl >= 0 && sl < engine2->kv_slots) {
-                  multi_w2_plan.ctx_lens[b] = engine2->slot_ctx_len[sl];
-                }
+              try {
+                engine2->ingest_multi_context_host(h_multi_ingest_taps, h_multi_ingest_slots_w2,
+                                                   h_multi_ingest_pos, multi_ingest_rows);
+                multi_w2_plan.ingest_ok = true;
+              } catch (const std::exception& e) {
+                std::fprintf(stderr, "dflash2: worker2 multi_ingest error: %s\n", e.what());
+                (void)cudaSetDevice(draft_device2);
+                if (engine2 && engine2->st) (void)cudaStreamSynchronize(engine2->st);
+                (void)cudaGetLastError();
+                multi_w2_plan.ingest_ok = false;
+              } catch (...) {
+                (void)cudaSetDevice(draft_device2);
+                if (engine2 && engine2->st) (void)cudaStreamSynchronize(engine2->st);
+                (void)cudaGetLastError();
+                multi_w2_plan.ingest_ok = false;
               }
-              multi_w2_plan.ok = engine2->draft_batch_standalone(
-                  multi_w2_plan.n_batch, multi_w2_plan.slots, multi_w2_plan.anchors,
-                  multi_w2_plan.start_pos, multi_w2_plan.ctx_lens, multi_w2_plan.B,
-                  multi_w2_plan.out_toks, multi_w2_plan.out_probs, multi_w2_plan.guard_on,
-                  multi_w2_plan.out_topi, multi_w2_plan.out_alt_toks, multi_w2_plan.out_alt_probs);
-            } else {
-              multi_w2_plan.ok = true;
+            }
+            if (multi_w2_plan.ingest_ok) {
+              if (multi_w2_plan.n_batch > 0) {
+                try {
+                  for (int b = 0; b < multi_w2_plan.n_batch; ++b) {
+                    const int sl = multi_w2_plan.slots[b];
+                    if (sl >= 0 && sl < engine2->kv_slots) {
+                      multi_w2_plan.ctx_lens[b] = engine2->slot_ctx_len[sl];
+                    }
+                  }
+                  multi_w2_plan.ok = engine2->draft_batch_standalone(
+                      multi_w2_plan.n_batch, multi_w2_plan.slots, multi_w2_plan.anchors,
+                      multi_w2_plan.start_pos, multi_w2_plan.ctx_lens, multi_w2_plan.B,
+                      multi_w2_plan.out_toks, multi_w2_plan.out_probs, multi_w2_plan.guard_on,
+                      multi_w2_plan.out_topi, multi_w2_plan.out_alt_toks, multi_w2_plan.out_alt_probs);
+                } catch (const std::exception& e) {
+                  std::fprintf(stderr, "dflash2: worker2 multi_draft error: %s\n", e.what());
+                  (void)cudaSetDevice(draft_device2);
+                  if (engine2 && engine2->st) (void)cudaStreamSynchronize(engine2->st);
+                  (void)cudaGetLastError();
+                  multi_w2_plan.ok = false;
+                } catch (...) {
+                  (void)cudaSetDevice(draft_device2);
+                  if (engine2 && engine2->st) (void)cudaStreamSynchronize(engine2->st);
+                  (void)cudaGetLastError();
+                  multi_w2_plan.ok = false;
+                }
+              } else {
+                multi_w2_plan.ok = true;
+              }
             }
             multi_w2_plan.exec_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - t_sh).count();
           }
         } catch (const std::exception& e) {
           std::fprintf(stderr, "dflash2: worker2 error: %s\n", e.what());
+          (void)cudaSetDevice(draft_device2);
+          if (engine2 && engine2->st) (void)cudaStreamSynchronize(engine2->st);
+          (void)cudaGetLastError();
+          const int kv_slot2 = (engine2 && engine2->kv_slots > 1 && cmd.req >= 0 && cmd.req < engine2->kv_slots) ? cmd.req : 0;
+          if (kv_slot2 >= 0 && kv_slot2 < 64 && (cmd.kind == 1 || cmd.kind == 2)) {
+            w2_slot_fail_mask.fetch_or(1ULL << kv_slot2, std::memory_order_acq_rel);
+          }
           if (cmd.kind == 1) {
             w2_b2_done_seq.store(cmd.early_seq, std::memory_order_release);
             for (int b = 0; b < 4; ++b) spec_results_multi[cmd.early_seq & 1ULL][b].valid = false;
@@ -1858,6 +1963,13 @@ struct Session {
             spec_done_seq.store(cmd.early_seq, std::memory_order_release);
           }
         } catch (...) {
+          (void)cudaSetDevice(draft_device2);
+          if (engine2 && engine2->st) (void)cudaStreamSynchronize(engine2->st);
+          (void)cudaGetLastError();
+          const int kv_slot2 = (engine2 && engine2->kv_slots > 1 && cmd.req >= 0 && cmd.req < engine2->kv_slots) ? cmd.req : 0;
+          if (kv_slot2 >= 0 && kv_slot2 < 64 && (cmd.kind == 1 || cmd.kind == 2)) {
+            w2_slot_fail_mask.fetch_or(1ULL << kv_slot2, std::memory_order_acq_rel);
+          }
           if (cmd.kind == 1) {
             w2_b2_done_seq.store(cmd.early_seq, std::memory_order_release);
             for (int b = 0; b < 4; ++b) spec_results_multi[cmd.early_seq & 1ULL][b].valid = false;
@@ -1952,32 +2064,56 @@ struct Session {
       while (last_multi_seq < cur_multi) {
         ++last_multi_seq;
         auto tm0 = std::chrono::steady_clock::now();
+        multi_w0_plan.ok = false;
+        multi_w0_plan.ingest_ok = !multi_w0_plan.do_ingest;
         try {
           d2_ck(cudaSetDevice(draft_device), "worker0 multi cudaSetDevice");
           if (multi_w0_plan.do_ingest && multi_ingest_rows > 0 && h_multi_ingest_taps) {
             engine->ingest_multi_context_host(h_multi_ingest_taps, h_multi_ingest_slots,
                                               h_multi_ingest_pos, multi_ingest_rows);
+            multi_w0_plan.ingest_ok = true;
           }
+        } catch (const std::exception& e) {
+          std::fprintf(stderr, "dflash2: worker0 multi_ingest error: %s\n", e.what());
+          (void)cudaSetDevice(draft_device);
+          if (engine && engine->st) (void)cudaStreamSynchronize(engine->st);
+          (void)cudaGetLastError();
+          multi_w0_plan.ingest_ok = false;
+        } catch (...) {
+          (void)cudaSetDevice(draft_device);
+          if (engine && engine->st) (void)cudaStreamSynchronize(engine->st);
+          (void)cudaGetLastError();
+          multi_w0_plan.ingest_ok = false;
+        }
+        if (multi_w0_plan.ingest_ok) {
           if (multi_w0_plan.n_batch > 0) {
-            for (int b = 0; b < multi_w0_plan.n_batch; ++b) {
-              const int sl = multi_w0_plan.slots[b];
-              if (sl >= 0 && sl < engine->kv_slots) {
-                multi_w0_plan.ctx_lens[b] = engine->slot_ctx_len[sl];
+            try {
+              for (int b = 0; b < multi_w0_plan.n_batch; ++b) {
+                const int sl = multi_w0_plan.slots[b];
+                if (sl >= 0 && sl < engine->kv_slots) {
+                  multi_w0_plan.ctx_lens[b] = engine->slot_ctx_len[sl];
+                }
               }
+              multi_w0_plan.ok = engine->draft_batch_standalone(
+                  multi_w0_plan.n_batch, multi_w0_plan.slots, multi_w0_plan.anchors,
+                  multi_w0_plan.start_pos, multi_w0_plan.ctx_lens, multi_w0_plan.B,
+                  multi_w0_plan.out_toks, multi_w0_plan.out_probs, multi_w0_plan.guard_on,
+                  multi_w0_plan.out_topi, multi_w0_plan.out_alt_toks, multi_w0_plan.out_alt_probs);
+            } catch (const std::exception& e) {
+              std::fprintf(stderr, "dflash2: worker0 multi_draft error: %s\n", e.what());
+              (void)cudaSetDevice(draft_device);
+              if (engine && engine->st) (void)cudaStreamSynchronize(engine->st);
+              (void)cudaGetLastError();
+              multi_w0_plan.ok = false;
+            } catch (...) {
+              (void)cudaSetDevice(draft_device);
+              if (engine && engine->st) (void)cudaStreamSynchronize(engine->st);
+              (void)cudaGetLastError();
+              multi_w0_plan.ok = false;
             }
-            multi_w0_plan.ok = engine->draft_batch_standalone(
-                multi_w0_plan.n_batch, multi_w0_plan.slots, multi_w0_plan.anchors,
-                multi_w0_plan.start_pos, multi_w0_plan.ctx_lens, multi_w0_plan.B,
-                multi_w0_plan.out_toks, multi_w0_plan.out_probs, multi_w0_plan.guard_on,
-                multi_w0_plan.out_topi, multi_w0_plan.out_alt_toks, multi_w0_plan.out_alt_probs);
           } else {
             multi_w0_plan.ok = true;
           }
-        } catch (const std::exception& e) {
-          std::fprintf(stderr, "dflash2: worker0 multi_batch error: %s\n", e.what());
-          multi_w0_plan.ok = false;
-        } catch (...) {
-          multi_w0_plan.ok = false;
         }
         multi_w0_plan.exec_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - tm0).count();
@@ -2478,6 +2614,10 @@ void on_window_begin(Session* s, int req, const void* d_tap_buf, int base_pos,
   if (!s) return;
   s->multi_bypass = false;
   s->dmtp_multi_bypass = false;
+  if (s->multi_ingest_pending.load(std::memory_order_acquire)) {
+    std::lock_guard<std::mutex> lk(s->mu);
+    s->wait_worker_idle();
+  }
   // Always drain previous window's early D2H/D2D copy before target overwrites d_tap_buf, even on disarm early returns.
   wait_prev_early_copy(s);
   drain_slow_ingest(s);
@@ -2539,6 +2679,10 @@ void on_window_begin_multi(Session* s, const void* d_tap_buf, int total_rows) {
   if (!s) return;
   s->multi_bypass = false;
   s->dmtp_multi_bypass = false;
+  if (s->multi_ingest_pending.load(std::memory_order_acquire)) {
+    std::lock_guard<std::mutex> lk(s->mu);
+    s->wait_worker_idle();
+  }
   wait_prev_early_copy(s);
   drain_slow_ingest(s);
   if (!s->early_l45_on || !s->h_l45_armed || !d_tap_buf ||
@@ -2866,6 +3010,7 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
 
   s->req_taps.resize(static_cast<size_t>(s->max_reqs));
   s->slot_kv_valid.assign(static_cast<size_t>(s->max_reqs), 1);
+  s->slot_kv_valid2.assign(static_cast<size_t>(s->max_reqs), 1);
   s->slot_kv_end.assign(static_cast<size_t>(s->max_reqs), 0);
   D2_CK(cudaSetDevice(target_device));
   D2_CK(cudaStreamCreateWithFlags(&s->copy_st, cudaStreamNonBlocking));
@@ -3354,7 +3499,7 @@ void reset_req(Session* s, int req) {
   s->flush_req_tap(req);
   s->req_taps[static_cast<size_t>(req)] = {};
   s->req_taps[static_cast<size_t>(req)].seq_id = s->next_seq_id++;
-  s->slot_kv_valid[static_cast<size_t>(req)] = 1;
+  s->set_slot_valid_both(req, 1);
   s->slot_kv_end[static_cast<size_t>(req)] = 0;
   if (s->engine) {
     if (multi_slot) {
@@ -3455,7 +3600,7 @@ void invalidate_req(Session* s, int req) {
     for (auto& pr : s->prop_ring)
       if (pr.req == req) pr.valid = false;
   }
-  s->slot_kv_valid[static_cast<size_t>(req)] = 0;
+  s->set_slot_valid_both(req, 0);
   s->slot_kv_end[static_cast<size_t>(req)] = 0;
   if (s->engine) {
     if (multi_slot) {
@@ -3572,6 +3717,10 @@ void on_commit(Session* s, int req, const void* d_tap_buf,
   // Fast-path A: lock-free async offload to dedicated aux GPU 0 (+ optional aux GPU 1) worker thread (N==1 any slot)
   if (s->worker_on && !is_prefill && count <= Session::kDecMaxRows && s->tap_dir.empty() &&
       (!multi_slot || (!s->multi_bypass && req >= 0 && req < s->engine->kv_slots))) {
+    if (s->multi_ingest_pending.load(std::memory_order_acquire)) {
+      std::lock_guard<std::mutex> lk(s->mu);
+      s->wait_worker_idle();
+    }
     if (s->w0_kv_invalidated.exchange(false, std::memory_order_acq_rel)) {
       if (s->slot_valid(req)) {
         s->slot_kv_valid[static_cast<size_t>(req)] = 0;
@@ -3787,6 +3936,11 @@ void on_commit(Session* s, int req, const void* d_tap_buf,
   // Overlaps D2H/D2D tap copy + CUDA-Graphed per-slot ingest on Worker 0 with Target Pass-0 MTP!
   if (s->worker_on && !is_prefill && count <= Session::kDecMaxRows && s->tap_dir.empty() &&
       multi_slot && !s->dmtp_multi_bypass && req >= 0 && req < s->engine->kv_slots && req < kMaxBatchReqs) {
+    if (s->multi_ingest_pending.load(std::memory_order_acquire)) {
+      std::lock_guard<std::mutex> lk(s->mu);
+      s->wait_worker_idle();
+    }
+    if (req < static_cast<int>(s->slot_kv_valid2.size())) s->slot_kv_valid2[static_cast<size_t>(req)] = 0;
     if (s->w0_kv_invalidated.exchange(false, std::memory_order_acq_rel)) {
       if (s->slot_valid(0)) {
         s->slot_kv_valid[0] = 0;
@@ -3895,7 +4049,7 @@ void on_commit(Session* s, int req, const void* d_tap_buf,
   const int p_last = positions[count - 1];
   if (do_live_ingest) {
     if (is_prefill && p0 == 0 && p_last < s->max_ctx) {
-      s->slot_kv_valid[static_cast<size_t>(req)] = 1;
+      s->set_slot_valid_both(req, 1);
       s->slot_kv_end[static_cast<size_t>(req)] = 0;
     } else if (!s->slot_valid(req) || p0 < 0 || p0 > s->slot_kv_end[static_cast<size_t>(req)] || p_last >= s->max_ctx) {
       s->slot_kv_valid[static_cast<size_t>(req)] = 0;
@@ -4365,7 +4519,10 @@ bool on_multi_commit_and_kick(Session* s, const void* d_tap_buf,
     if (!cp_ok) {
       (void)cudaGetLastError();
       for (int i = 0; i < n_items && i < kMaxBatchReqs; ++i) {
-        if (valid_item[i]) s->slot_kv_valid[static_cast<size_t>(items[i].req)] = 0;
+        if (valid_item[i]) {
+          s->set_slot_valid_both(items[i].req, 0);
+          s->slot_kv_end[static_cast<size_t>(items[i].req)] = 0;
+        }
       }
       return true;
     }
@@ -4375,20 +4532,42 @@ bool on_multi_commit_and_kick(Session* s, const void* d_tap_buf,
   const bool w2_alive = (s->engine2 && s->worker2_thr.joinable() &&
                          !s->w2_dead.load(std::memory_order_acquire));
   bool any_w2_ingest = false;
+  bool item_w2_ok[kMaxBatchReqs] = {};
+  s->multi_ingest_n_items = 0;
   for (int i = 0; i < n_items && i < kMaxBatchReqs; ++i) {
     if (!valid_item[i]) continue;
     const auto& it = items[i];
     const int new_end = it.base_pos + it.count;
-    s->slot_kv_end[static_cast<size_t>(it.req)] = new_end;
     s->engine->slot_ctx_len[it.req] = it.base_pos;
     if (it.req == 0) s->engine->ctx_len = it.base_pos;
+    bool w2_target = false;
     if (w2_alive && it.req < s->engine2->kv_slots) {
-      s->engine2->slot_ctx_len[it.req] = it.base_pos;
-      if (it.req == 0) s->engine2->ctx_len = it.base_pos;
-      any_w2_ingest = true;
+      if (it.base_pos == 0) {
+        if (it.req < static_cast<int>(s->slot_kv_valid2.size())) s->slot_kv_valid2[static_cast<size_t>(it.req)] = 1;
+        if (it.req < 64) s->w2_slot_fail_mask.fetch_and(~(1ULL << it.req), std::memory_order_acq_rel);
+      }
+      if (s->slot_valid2(it.req) && (it.base_pos == 0 || s->engine2->slot_ctx_len[it.req] >= it.base_pos)) {
+        s->engine2->slot_ctx_len[it.req] = it.base_pos;
+        if (it.req == 0) s->engine2->ctx_len = it.base_pos;
+        any_w2_ingest = true;
+        w2_target = true;
+      } else {
+        if (it.req < static_cast<int>(s->slot_kv_valid2.size())) s->slot_kv_valid2[static_cast<size_t>(it.req)] = 0;
+        s->engine2->slot_ctx_len[it.req] = 0;
+        if (it.req == 0) s->engine2->ctx_len = 0;
+      }
     }
+    item_w2_ok[it.req] = w2_target;
+    const int mi = s->multi_ingest_n_items++;
+    s->multi_ingest_req[mi] = it.req;
+    s->multi_ingest_end[mi] = new_end;
+    s->multi_ingest_w2_targeted[mi] = w2_target ? 1 : 0;
     ++s->total_commits;
     s->total_tap_rows += static_cast<uint64_t>(it.count);
+  }
+  for (int r = 0; r < total_rows; ++r) {
+    const int sl = s->h_multi_ingest_slots[r];
+    s->h_multi_ingest_slots_w2[r] = (sl >= 0 && sl < kMaxBatchReqs && item_w2_ok[sl]) ? sl : -1;
   }
 
   // Build sharded pre-draft request list across worker0 (draft_device) and worker2 (draft_device2)!
@@ -4416,7 +4595,7 @@ bool on_multi_commit_and_kick(Session* s, const void* d_tap_buf,
   bool dual_shard_ok = (w2_alive && n_cands >= 2);
   if (dual_shard_ok) {
     for (int b = (n_cands + 1) / 2; b < n_cands; ++b) {
-      if (cands[b].req < 0 || cands[b].req >= s->engine2->kv_slots) {
+      if (cands[b].req < 0 || cands[b].req >= s->engine2->kv_slots || !item_w2_ok[cands[b].req]) {
         dual_shard_ok = false;
         break;
       }
@@ -4430,6 +4609,7 @@ bool on_multi_commit_and_kick(Session* s, const void* d_tap_buf,
   const int B_use = (n1 > 0) ? std::min(B0, B1) : B0;
 
   s->multi_w0_plan.do_ingest = true;
+  s->multi_w0_plan.ingest_ok = false;
   s->multi_w0_plan.n_batch = (B_use >= 2) ? n0 : 0;
   s->multi_w0_plan.B = B_use;
   s->multi_w0_plan.out_topi = nullptr;
@@ -4446,6 +4626,7 @@ bool on_multi_commit_and_kick(Session* s, const void* d_tap_buf,
   const int w2_nb = (dual_shard_ok && B_use >= 2) ? n1 : 0;
   if (w2_alive && (any_w2_ingest || w2_nb > 0)) {
     s->multi_w2_plan.do_ingest = any_w2_ingest;
+    s->multi_w2_plan.ingest_ok = !any_w2_ingest;
     s->multi_w2_plan.n_batch = w2_nb;
     s->multi_w2_plan.B = B_use;
     s->multi_w2_plan.out_topi = nullptr;
@@ -4467,13 +4648,33 @@ bool on_multi_commit_and_kick(Session* s, const void* d_tap_buf,
 
   uint64_t w0_seq = 0;
   if (s->worker_on && s->worker_thr.joinable()) {
+    s->multi_ingest_had_w2 = (w2_seq > 0 && any_w2_ingest);
+    s->multi_ingest_pending.store(true, std::memory_order_release);
     w0_seq = ++s->multi_w0_submitted_seq;
     s->multi_w0_job_seq.store(w0_seq, std::memory_order_seq_cst);
     s->wake_worker0();
   } else {
     D2DevGuard dg;
-    s->engine->ingest_multi_context_host(s->h_multi_ingest_taps, s->h_multi_ingest_slots,
-                                         s->h_multi_ingest_pos, s->multi_ingest_rows);
+    bool sync_ing_ok = false;
+    try {
+      s->engine->ingest_multi_context_host(s->h_multi_ingest_taps, s->h_multi_ingest_slots,
+                                           s->h_multi_ingest_pos, s->multi_ingest_rows);
+      sync_ing_ok = true;
+    } catch (...) {
+      (void)cudaSetDevice(s->draft_device);
+      if (s->engine && s->engine->st) (void)cudaStreamSynchronize(s->engine->st);
+      (void)cudaGetLastError();
+    }
+    s->multi_w0_plan.ingest_ok = sync_ing_ok;
+    s->multi_ingest_had_w2 = (w2_seq > 0 && any_w2_ingest);
+    s->multi_ingest_pending.store(true, std::memory_order_release);
+    if (w2_seq > 0) {
+      while (!s->w2_dead.load(std::memory_order_acquire) &&
+             s->w2_done_seq.load(std::memory_order_acquire) < w2_seq) {
+        cpu_pause();
+      }
+    }
+    s->finalize_multi_ingest_unlocked();
     s->multi_w0_plan.n_batch = 0;
   }
 
@@ -5436,7 +5637,8 @@ bool propose_standalone_batch(Session* s, const std::vector<DraftReq>& reqs,
     if (all_e2_valid) {
       for (int m = (n_miss + 1) / 2; m < n_miss; ++m) {
         const int sl = slots[miss_b[m]];
-        if (sl < 0 || sl >= s->engine2->kv_slots || s->engine2->slot_ctx_len[sl] != start_pos[miss_b[m]]) {
+        if (sl < 0 || sl >= s->engine2->kv_slots || !s->slot_valid2(sl) ||
+            s->engine2->slot_ctx_len[sl] != start_pos[miss_b[m]]) {
           all_e2_valid = false;
           break;
         }
@@ -5451,6 +5653,7 @@ bool propose_standalone_batch(Session* s, const std::vector<DraftReq>& reqs,
         s->multi_w2_plan.topi_buf.resize(static_cast<size_t>(n1 * M_per * kTopK));
       }
       s->multi_w2_plan.do_ingest = false;
+      s->multi_w2_plan.ingest_ok = true;
       s->multi_w2_plan.n_batch = n1;
       s->multi_w2_plan.B = B;
       s->multi_w2_plan.out_topi = need_topi ? s->multi_w2_plan.topi_buf.data() : nullptr;

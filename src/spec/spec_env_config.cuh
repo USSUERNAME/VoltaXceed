@@ -1367,7 +1367,8 @@ struct SpecEngine::Impl {
       s3_tier = s3 && s3->regime().tier;
       if (!s3 && (!E->d_vram_ptr || !E->d_host_ptr))
         fail("spec: the experts were placed by a track that is not S3's stage and S1's placement tables are empty");
-      Rw = s3 ? std::min(Rm, E->cfg.max_rows) : Rm;  // the stage's cell tables are sized for the engine's max_rows
+      const int win_cap = std::min(gpu::kMaxWindowRows, exec::kMaxGroups);
+      Rw = s3 ? std::min({Rm, E->cfg.max_rows, win_cap}) : std::min(Rm, win_cap);  // stage cell tables & MoE group masks cap at 512
       if (s3) s3_stats = dalloc<unsigned long long>(4 * E->L.size());
       // the QSA attention S1 decode selects: the split kernel when the registry picks dense2 (certain rows then give S1
       // dense2 decode's bits), else the serial one; sc.tree_attn_serial forces the serial kernel (diagnosis / A-B)
@@ -1450,7 +1451,7 @@ struct SpecEngine::Impl {
       E->disable_gdn_state_f16();
       st = E->st;
       Rm = std::max(1, sc.max_rows);
-      Rw = Rm;
+      Rw = std::min({Rm, E->cfg.max_rows, gpu::kMaxWindowRows, exec::kMaxGroups});
       Rmtp = std::max(1, sc.mtp_max_rows);
       max_rows_all = std::max(Rm, Rmtp);
       max_req_slots = cfg.max_requests;
@@ -1545,7 +1546,7 @@ struct SpecEngine::Impl {
       sc.device_sampler = false;
     }
     Rm = std::max(1, sc.max_rows);
-    Rw = std::min(Rm, cfg.max_rows);
+    Rw = std::min({Rm, cfg.max_rows, gpu::kMaxWindowRows, exec::kMaxGroups});
     Rmtp = (terminal || tp_mtp_pre) ? std::max(1, sc.mtp_max_rows) : 1;
     max_rows_all = std::max(Rm, Rmtp);
     max_req_slots = cfg.max_requests;

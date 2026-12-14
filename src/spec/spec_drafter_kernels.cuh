@@ -454,8 +454,8 @@
     return use;
   }
   bool s2_hc_prenormed = false;
-  bool s2_hc_q8s_will_run(const gpu::HcW& h, int R = 1) const {
-    if (!E || (E->tp_dense_active && E->tp_shard_hc) || R > 512) return false;
+  bool s2_hc_q8s_will_run(const gpu::HcW& h, int R = 1, bool require_ss4_fit = true) const {
+    if (!E || (E->tp_dense_active && E->tp_shard_hc) || (require_ss4_fit && R > 512)) return false;
     if (R >= std::max(gpu::Engine::Impl::pf_r_min_rows(), gpu::Engine::Impl::pf_hc_min_rows()) &&
         sc.diag_s1 == 0 && E->pf_r_gemm_on &&
         E->can_pf_dense_r_gemm(h.down.type, h.down.ncols, h.down.nrows, R, st, true) &&
@@ -494,7 +494,7 @@
       ck();
       return;
     }
-    if (s2_hc_q8s_will_run(h, R)) {
+    if (s2_hc_q8s_will_run(h, R, /*require_ss4_fit=*/false)) {
       h6_offer = nullptr;
       const bool hc_hi_ok = E && E->cfg.sel.mode == kern::Mode::Default &&
                             !E->cfg.sel.require_batch_invariance && !E->cfg.sel.verify && sc.diag_s1 == 0;
@@ -1177,7 +1177,7 @@
   // kernels on the same cells: bits unchanged.
   void moe_s3(int l, const gpu::LayerW& w, int R, int C) {
     offload::DeviceView v = s3_view();
-    if (s2_hc_q8s_will_run(w.hc_ffn, R) || E->hc_fused(w.hc_ffn, R)) v.mw = nullptr;  // fused/Q8S HC mix writes no mw (S3's mean gates read it)
+    if (s2_hc_q8s_will_run(w.hc_ffn, R, /*require_ss4_fit=*/false) || E->hc_fused(w.hc_ffn, R)) v.mw = nullptr;  // fused/Q8S HC mix writes no mw (S3's mean gates read it)
     cudaEvent_t sh_done = nullptr;
     bool down_done = false;
     // s3:shared_at: where the shared gate/up + silu (+ down) forks onto sh_st - 0 the MoE step start

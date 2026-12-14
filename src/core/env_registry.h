@@ -36,7 +36,7 @@ inline constexpr std::array<PublicEnvVar, 69> kPublicEnvVars = {{
     {"VX_VTQ_DIRECT_DN", "2", "volta", "Volta sm_70 direct VTQ_T2..T5 MoE down kernel across R=1..512 (2=reg LUT, 1=SMEM LUT, 0=off)."},
     {"VX_VTQ_PREP_ONCE", "1", "volta", "Single-pass float4 HiLo activation packing for Volta Q8_0/Q8S L1X decode GEMV (0 disables)."},
     {"VX_VTQ_HC_REDUCE", "4", "volta", "Fused non-atomic HC workspace reduction + HiLo packing bitmask for H=2048 (1|2|4 for NP=1,2,4; 0 disables)."},
-    {"VX_VTQ_HC_MT", "1", "volta", "Multi-token 8-tokens-per-MMA L2-resident Volta Tensor Core Hyper-Connection kernel for R>=16 (0 disables)."},
+    {"VX_VTQ_HC_MT", "1", "volta", "Multi-token 8-tokens-per-MMA L2-resident Volta Tensor Core Hyper-Connection kernel for R>16 (0 disables)."},
     {"VX_HC_MT_HI", "1", "volta", "1-pass Hi-only FP16 Tensor Core accumulation inside multi-token HC kernel in default mode (0 uses 2-pass HiLo)."},
     {"VX_PF_HI_DENSE64", "1", "volta", "Auto-enable 1-pass pf_gemm_hi on dense projections with nrows<32768 at high-batch R>=64 in default mode (0 keeps 2-pass HiLo)."},
     {"VX_BUCKETS_POW2", "0", "runtime", "Use power-of-2 CUDA Graph decode window buckets above R=16 to accelerate high-row startup capture (0 uses standard fine buckets)."},

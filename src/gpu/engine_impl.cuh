@@ -3400,8 +3400,8 @@ struct Engine::Impl {
     }();
     return v;
   }
-  bool hc_q8s_will_run(const HcW& h, int R = 1) const {
-    if ((tp_dense_active && tp_shard_hc) || R > 512) return false;
+  bool hc_q8s_will_run(const HcW& h, int R = 1, bool require_ss4_fit = true) const {
+    if ((tp_dense_active && tp_shard_hc) || (require_ss4_fit && R > 512)) return false;
     if (R >= std::max(pf_r_min_rows(), pf_hc_min_rows()) && pf_r_gemm_on &&
         can_pf_dense_r_gemm(h.down.type, h.down.ncols, h.down.nrows, R, st, true) &&
         can_pf_dense_r_gemm(h.up.type, h.up.ncols, h.up.nrows, R, st, true))
@@ -3445,7 +3445,7 @@ struct Engine::Impl {
       ck();
       return;
     }
-    if (hc_q8s_will_run(h, R)) {
+    if (hc_q8s_will_run(h, R, /*require_ss4_fit=*/false)) {
 #if defined(CX_ARCH_PACK_VOLTA)
       const bool do_clr = clear_ffn_ss4 && (R == 1);
       dense::p15::launch_hc_q8s(

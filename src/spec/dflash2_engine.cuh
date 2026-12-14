@@ -6289,48 +6289,55 @@ class DFlash2Engine {
       pos_ring_used = 0;
     }
     int done = 0;
-    while (done < total_rows) {
-      const int chunk = std::min(total_rows - done, max_ctx_batch);
-      D2_CK(cudaMemcpyAsync(d_tap_in, h_tap_fp16 + static_cast<size_t>(done) * 5 * kH,
-                            static_cast<size_t>(chunk) * 5 * kH * sizeof(uint16_t),
-                            cudaMemcpyHostToDevice, st));
-      std::memcpy(h_slot_tmp, h_slots + done, static_cast<size_t>(chunk) * sizeof(int32_t));
-      std::memcpy(h_pos_tmp, h_positions + done, static_cast<size_t>(chunk) * sizeof(int32_t));
-      D2_CK(cudaMemcpyAsync(d_slot_tmp, h_slot_tmp, static_cast<size_t>(chunk) * sizeof(int32_t),
-                            cudaMemcpyHostToDevice, st));
-      D2_CK(cudaMemcpyAsync(d_pos_tmp, h_pos_tmp, static_cast<size_t>(chunk) * sizeof(int32_t),
-                            cudaMemcpyHostToDevice, st));
-      if (chunk <= 16 && fc.use_q8 && !fc.use_q4 && (fc.K % 512 == 0) && splitk_fits(chunk, fc.N, 8)) {
-        launch_q8_mma64<4, 256, false, 8>(
-            reinterpret_cast<const uint8_t*>(fc.d_q8), reinterpret_cast<const __half2*>(fc.d_q8s),
-            fc.N, fc.K, d_tap_in, chunk, d_splitk_buf, nullptr);
-        const int tot = chunk * fc.N;
-        d2_splitk_reduce_kernel<false><<<(tot + 255) / 256, 256, 0, st>>>(
-            d_splitk_buf, 8, tot, d_ctx_f32, nullptr);
-      } else {
-        matmul_f32(fc, d_tap_in, chunk, d_ctx_f32);
-      }
-      d2_rmsnorm_f32_kernel<<<chunk, 256, 0, st>>>(
-          d_ctx_f32, d_hidden_norm, chunk, kH, kEps, nullptr, d_ctx_f16);
-      for (int l = 0; l < kLayers; ++l) {
-        const auto& L = layers[l];
-        matmul_f32(L.kv_proj, d_ctx_f16, chunk, d_kv_tmp);
-        d2_kv_ingest_multislot_kernel<<<dim3(2 * kKVHeads, chunk), 128, 0, st>>>(
-            d_kv_tmp, L.d_k_norm, d_slot_tmp, d_pos_tmp, chunk, kKVHeads, kEps, kRopeTheta,
-            d_k_cache[l], d_v_cache[l], static_cast<int64_t>(kv_slot_stride), kv_slots, max_ctx);
-      }
-      for (int j = 0; j < chunk; ++j) {
-        const int sl = h_slots[done + j];
-        const int p = h_positions[done + j];
-        if (sl >= 0 && sl < kv_slots && p + 1 > slot_ctx_len[sl]) {
-          slot_ctx_len[sl] = p + 1;
+    try {
+      while (done < total_rows) {
+        const int chunk = std::min(total_rows - done, max_ctx_batch);
+        D2_CK(cudaMemcpyAsync(d_tap_in, h_tap_fp16 + static_cast<size_t>(done) * 5 * kH,
+                              static_cast<size_t>(chunk) * 5 * kH * sizeof(uint16_t),
+                              cudaMemcpyHostToDevice, st));
+        std::memcpy(h_slot_tmp, h_slots + done, static_cast<size_t>(chunk) * sizeof(int32_t));
+        std::memcpy(h_pos_tmp, h_positions + done, static_cast<size_t>(chunk) * sizeof(int32_t));
+        D2_CK(cudaMemcpyAsync(d_slot_tmp, h_slot_tmp, static_cast<size_t>(chunk) * sizeof(int32_t),
+                              cudaMemcpyHostToDevice, st));
+        D2_CK(cudaMemcpyAsync(d_pos_tmp, h_pos_tmp, static_cast<size_t>(chunk) * sizeof(int32_t),
+                              cudaMemcpyHostToDevice, st));
+        if (chunk <= 16 && fc.use_q8 && !fc.use_q4 && (fc.K % 512 == 0) && splitk_fits(chunk, fc.N, 8)) {
+          launch_q8_mma64<4, 256, false, 8>(
+              reinterpret_cast<const uint8_t*>(fc.d_q8), reinterpret_cast<const __half2*>(fc.d_q8s),
+              fc.N, fc.K, d_tap_in, chunk, d_splitk_buf, nullptr);
+          const int tot = chunk * fc.N;
+          d2_splitk_reduce_kernel<false><<<(tot + 255) / 256, 256, 0, st>>>(
+              d_splitk_buf, 8, tot, d_ctx_f32, nullptr);
+        } else {
+          matmul_f32(fc, d_tap_in, chunk, d_ctx_f32);
         }
+        d2_rmsnorm_f32_kernel<<<chunk, 256, 0, st>>>(
+            d_ctx_f32, d_hidden_norm, chunk, kH, kEps, nullptr, d_ctx_f16);
+        for (int l = 0; l < kLayers; ++l) {
+          const auto& L = layers[l];
+          matmul_f32(L.kv_proj, d_ctx_f16, chunk, d_kv_tmp);
+          d2_kv_ingest_multislot_kernel<<<dim3(2 * kKVHeads, chunk), 128, 0, st>>>(
+              d_kv_tmp, L.d_k_norm, d_slot_tmp, d_pos_tmp, chunk, kKVHeads, kEps, kRopeTheta,
+              d_k_cache[l], d_v_cache[l], static_cast<int64_t>(kv_slot_stride), kv_slots, max_ctx);
+        }
+        D2_CK(cudaStreamSynchronize(st));
+        for (int j = 0; j < chunk; ++j) {
+          const int sl = h_slots[done + j];
+          const int p = h_positions[done + j];
+          if (sl >= 0 && sl < kv_slots && p + 1 > slot_ctx_len[sl]) {
+            slot_ctx_len[sl] = p + 1;
+          }
+        }
+        ctx_len = slot_ctx_len[0];
+        done += chunk;
       }
-      ctx_len = slot_ctx_len[0];
-      done += chunk;
-      D2_CK(cudaStreamSynchronize(st));
+      pos_ring_used = 0;
+    } catch (...) {
+      if (st) (void)cudaStreamSynchronize(st);
+      (void)cudaGetLastError();
+      pos_ring_used = 0;
+      throw;
     }
-    pos_ring_used = 0;
   }
 
   // Co-resident 4+0 zero-PCIe direct-D2D ingest (same GPU HBM2 copy at 817 GB/s!).

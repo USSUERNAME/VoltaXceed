@@ -401,8 +401,10 @@ using namespace vx::kern;
         for (size_t k = tb; k < controller_stages.size(); ++k) {
           Impl* sk = controller_stages[k];
           if (!sk || !sk->E || sk->E->ple_layer < 0 || sk->lay.ple_stride != pstride) continue;
-          sk->controller_ple_buf.resize(nr * pstride);
-          std::memcpy(sk->controller_ple_buf.data(), controller_ple_buf.data(), nr * pstride);
+          if (sk != this) {
+            sk->controller_ple_buf.resize(nr * pstride);
+            std::memcpy(sk->controller_ple_buf.data(), controller_ple_buf.data(), nr * pstride);
+          }
           sk->controller_ple_rows = nr;
           sk->controller_ple_stride = pstride;
         }
