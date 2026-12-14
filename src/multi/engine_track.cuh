@@ -4255,9 +4255,17 @@ inline bool tp_ll8_hcnorm_on() {
 inline bool tp_vtq_eager() {
   static const bool on = [] {
     const char* v = std::getenv("VX_VTQ_LL16_EAGER");
-    return v && std::atoi(v) == 1;
+    return (!v || !*v) ? true : (std::atoi(v) != 0);
   }();
   return on;
+}
+
+inline bool tp_ll16_4peer_mesh_ready(const Stage* s) {
+  if (!s || !s->nvlink_clique || s->host_link || s->h_tpep.host != 0u || s->h_tpep.world != 4) return false;
+  for (int p = 0; p < 4; ++p) {
+    if (!s->h_tpep.peer_ll8[p] || (reinterpret_cast<uintptr_t>(s->h_tpep.peer_ll8[p]) & 15u) != 0u) return false;
+  }
+  return true;
 }
 
 inline bool tp_ll16_enabled(const Stage* s, int R) {
@@ -4450,9 +4458,9 @@ bool tp_push_allreduce_inject_hcnorm(Engine::Impl& e, const exec::WindowHeader* 
       if (tp_ll16_enabled(s, R)) {
         if (e.D.H == 2048) {
           if (w2) tp_ll16_allreduce_inject_ss4_kernel<2048, 2><<<8 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
-          else if (tp_vtq_eager() && s->nvlink_clique && s->h_tpep.world == 4 && tp_ll16_3peer_on())
+          else if (tp_ll16_4peer_mesh_ready(s) && tp_ll16_3peer_on())
             tp_ll16_allreduce_3peer_inject_ss4_kernel<2048, 48><<<8 * R, 288, 0, st>>>(hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
-          else if (tp_vtq_eager() && s->nvlink_clique && s->h_tpep.world == 4)
+          else if (tp_ll16_4peer_mesh_ready(s) && tp_vtq_eager())
             tp_ll16_allreduce_inject_ss4_kernel<2048, 4, true><<<8 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
           else tp_ll16_allreduce_inject_ss4_kernel<2048, 4><<<8 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
         } else {
@@ -4526,9 +4534,9 @@ bool tp_push_allreduce_moe_inject_hcnorm(Engine::Impl& e, const exec::WindowHead
       if (tp_ll16_enabled(s, R)) {
         if (e.D.H == 2048) {
           if (w2) tp_ll16_allreduce_moe_inject_ss4_kernel<2048, 2><<<8 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, e.D.n_used, s->stamps_dev, hyper, next_nw, xn, ss_slot);
-          else if (tp_vtq_eager() && s->nvlink_clique && s->h_tpep.world == 4 && e.D.n_used == 8 && tp_ll16_3peer_on())
+          else if (tp_ll16_4peer_mesh_ready(s) && e.D.n_used == 8 && tp_ll16_3peer_on())
             tp_ll16_allreduce_3peer_moe_inject_ss4_kernel<2048, 48><<<8 * R, 288, 0, st>>>(hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
-          else if (tp_vtq_eager() && s->nvlink_clique && s->h_tpep.world == 4 && e.D.n_used == 8)
+          else if (tp_ll16_4peer_mesh_ready(s) && e.D.n_used == 8 && tp_vtq_eager())
             tp_ll16_allreduce_moe_inject_ss4_kernel<2048, 4, true><<<8 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, e.D.n_used, s->stamps_dev, hyper, next_nw, xn, ss_slot);
           else tp_ll16_allreduce_moe_inject_ss4_kernel<2048, 4><<<8 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, e.D.n_used, s->stamps_dev, hyper, next_nw, xn, ss_slot);
         } else {
@@ -5496,6 +5504,23 @@ void link_tp_ep_stages(const std::vector<gpu::Engine*>& stages, bool host_mailbo
     else VX_CK(cudaMemset(s->tp_logits_ctr, 0, 6 * sizeof(uint32_t)));
   }
 
+  bool full_p2p_mesh = !host_mailbox && (world >= 2);
+  if (full_p2p_mesh) {
+    for (int a = 0; a < world && full_p2p_mesh; ++a) {
+      const int da = stages[static_cast<size_t>(a)]->device();
+      for (int b = 0; b < world; ++b) {
+        if (a == b) continue;
+        const int db = stages[static_cast<size_t>(b)]->device();
+        int can_access = 0;
+        if (da == db || cudaDeviceCanAccessPeer(&can_access, da, db) != cudaSuccess || can_access == 0) {
+          (void)cudaGetLastError();
+          full_p2p_mesh = false;
+          break;
+        }
+      }
+    }
+  }
+
   for (int k = 0; k < world; ++k) {
     Stage* s = st[static_cast<size_t>(k)];
     s->h_tpep.host = host_mailbox ? gpu::s7track::tp_host_flags() : 0u;
@@ -5528,6 +5553,7 @@ void link_tp_ep_stages(const std::vector<gpu::Engine*>& stages, bool host_mailbo
     s->h_tpep.terminal_logits_flag = term_logits_flag;
     s->h_tpep.terminal_top1 = term_top1_ptr;
     s->host_link = host_mailbox;
+    if (host_mailbox || !full_p2p_mesh) s->nvlink_clique = false;
     VX_CK(cudaMemcpy(s->tpep_view, &s->h_tpep, sizeof(TpEpView), cudaMemcpyHostToDevice));
     s->tpep_published = true;
   }

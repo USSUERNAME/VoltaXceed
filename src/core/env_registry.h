@@ -14,7 +14,7 @@ struct PublicEnvVar {
   bool secret = false;
 };
 
-inline constexpr std::array<PublicEnvVar, 50> kPublicEnvVars = {{
+inline constexpr std::array<PublicEnvVar, 63> kPublicEnvVars = {{
     {"VX_DEFAULT_RELAX", "1", "precision", "Enable default-on greedy relaxed acceptance (0 disables, equivalent to --no-relax)."},
     {"VX_LANG_GUARD", "off", "generation", "Prompt-aware script guard mode (off|auto|force) applied across target and drafter heads."},
     {"VX_BAN_MASK", "", "generation", "Path to custom token ban-mask file applied across target and drafter heads."},
@@ -25,9 +25,17 @@ inline constexpr std::array<PublicEnvVar, 50> kPublicEnvVars = {{
     {"VX_PP_LANES", "1", "parallel", "Async 2-lane pipeline-parallel concurrent serving (0 disables; OFF in exact/reproducible)."},
     {"VX_L1_PW", "auto", "parallel", "Multi-GPU L1 pipeline wavefront overlap (0 serialized, 1 overlapped)."},
     {"VX_TP_LL16", "1", "parallel", "NVLink LL16 low-latency allreduce for TP+EP decode windows (0 falls back to legacy path)."},
+    {"VX_VTQ_LL16_EAGER", "1", "parallel", "Eager peer-read NVLink2 LL16 SS4 allreduce on verified 4-GPU TP+EP cliques (0 disables)."},
+    {"VX_VTQ_LL16_3PEER", "1", "parallel", "Dedicated 3-peer warp NVLink2 LL16 SS4 allreduce on verified 4-GPU full-mesh TP+EP cliques (0 disables)."},
     {"VX_TP_HOST_FP16", "0", "parallel", "Pure-PCIe Host-L3 AllReduce wire precision (0=FP32, 2=FP16 D2H/FP32 H2D, 1=FP16)."},
     {"VX_DENSE_Q8S", "1", "volta", "Volta sm_70 global dense Q8S lane-repacked GEMV weights (0 keeps raw Q8_0)."},
     {"VX_FITQ_SP", "1", "volta", "Volta sm_70 FITQ-SP split-plane zero-SMEM MoE routed-expert kernels (0 falls back to canonical)."},
+    {"VX_VTQ_DIRECT_GU", "2", "volta", "Volta sm_70 direct VTQ_T5 MoE gate/up kernel for H=2048, ff=512, 3<=R<=16 (2=reg LUT, 1=SMEM LUT, 0=off)."},
+    {"VX_VTQ_DIRECT_DN", "2", "volta", "Volta sm_70 direct VTQ_T5 MoE down kernel for H=2048, ff=512, 3<=R<=16 (2=reg LUT, 1=SMEM LUT, 0=off)."},
+    {"VX_VTQ_PREP_ONCE", "1", "volta", "Single-pass float4 HiLo activation packing for Volta Q8_0/Q8S L1X decode GEMV (0 disables)."},
+    {"VX_VTQ_HC_REDUCE", "4", "volta", "Fused non-atomic HC workspace reduction + HiLo packing bitmask for H=2048 (1|2|4 for NP=1,2,4; 0 disables)."},
+    {"VX_VTQ_LOCAL_SPLIT", "3", "volta", "Intra-CTA 4-warp K-split Volta Tensor Core decode GEMV bitmask (1=Q8S, 2=Q8_0, 3=both, 0=off)."},
+    {"VX_VTQ_GDN_STAGE4", "1", "volta", "4-row float4 warp-staged GDN tree recurrence step for single-request kd=vd=128 windows (0 disables)."},
     {"VX_P15_L1X_Q8", "1", "volta", "Coalesced Q8_0 22-bit Volta Tensor Core decode GEMV for R in [min_r, 16] (default mode only)."},
     {"VX_P15_L1X_Q8_MIN_R", "9", "volta", "Minimum row count R for coalesced Q8_0 Volta Tensor Core decode GEMV."},
     {"VX_P15_RTBF16", "1", "volta", "BF16 22-bit Volta Tensor Core decode GEMV for K=2048, 512<=M0<=640 (default mode only)."},
@@ -39,7 +47,12 @@ inline constexpr std::array<PublicEnvVar, 50> kPublicEnvVars = {{
     {"VX_ASSETS_DIR", "", "runtime", "Override path to relocated assets/ directory."},
     {"VX_DFLASH2_MODEL", "", "dmtp", "Auxiliary DFlash2/DMTP model directory or .safetensors path."},
     {"VX_DFLASH2_VOCAB", "", "dmtp", "64K-128K compact vocab token-ID list for auxiliary DFlash2/DMTP drafter (128K auto-discovered)."},
-    {"VX_DFLASH2_DEVICE", "", "dmtp", "Auxiliary GPU device index for 4+1 or 4+0 co-resident DFlash2/DMTP drafting."},
+    {"VX_DFLASH2_DEVICE", "", "dmtp", "Auxiliary GPU device index (or comma-separated replica pool) for DFlash2/DMTP drafting."},
+    {"VX_DFLASH2_DEVICE2", "", "dmtp", "Optional secondary GPU device index for dual-drafter (4+2) async DFlash2 bonus-token lookahead."},
+    {"VX_DFLASH2_BLOCK", "16", "dmtp", "Override DFlash2/DMTP speculative draft block size B in [2, 16] (defaults to config.json or 16 for DFlash2)."},
+    {"VX_DFLASH2_SOLO_LOOKAHEAD", "auto", "dmtp", "Speculative worker0 bonus-token lookahead (auto=1 when VX_DFLASH2_DEVICE2 is set and slots==1; 0 disables)."},
+    {"VX_DFLASH2_WORKER_CPU", "", "dmtp", "Optional physical CPU core ID pinning primary DFlash2/DMTP worker0 thread."},
+    {"VX_DFLASH2_WORKER2_CPU", "", "dmtp", "Optional physical CPU core ID pinning secondary DFlash2 worker2 thread."},
     {"VX_DFLASH2_S4_PREFILL", "1", "dmtp", "Capture 5-layer DFlash2/DMTP hidden taps directly inside S4 chunked prefill."},
     {"VX_DFLASH2_TAP_MODE", "auto", "dmtp", "Override 5-layer tap extraction mode (attn_mix|mixed|1 vs hc4_mean|hc4|0)."},
     {"VX_DFLASH2_TAP_LAYERS", "auto", "dmtp", "Override 5 strictly ascending 0-based target body tap layer indices."},

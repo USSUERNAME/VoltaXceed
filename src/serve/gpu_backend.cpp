@@ -1485,7 +1485,7 @@ class GpuBackend final : public Backend {
         const double fv_thresh = d2_attached ? 0.80 : 0.95;
         const bool all_vram_auto = !sr_dr.tier && fv_ap >= fv_thresh &&
                                    c.sel.mode == kern::Mode::Default && !c.sel.require_batch_invariance && !c.sel.verify;
-        int d2_bs = 8;
+        int d2_bs = d2_is_dmtp_dir ? 8 : 16;
         if (d2_attached) {
           if (const char* bse = std::getenv("VX_DFLASH2_BLOCK"); bse && *bse) {
             d2_bs = std::clamp(std::atoi(bse), 2, 16);

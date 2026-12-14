@@ -2543,6 +2543,9 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
   s->gamma_dmtp = parse_env_f("VX_DMTP_GAMMA", s->gamma_dmtp, 0.05f, 10.0f);
   s->gamma_dmtp_relax = parse_env_f("VX_DMTP_GAMMA_RELAX", s->gamma_dmtp_relax, 0.05f, 10.0f);
   if (s->H == 2048) {
+    s->gamma = 1.15f;
+    s->gamma_relax = 0.68f;
+    s->use_suffix = true;
     s->dmtp_min_t1_p = 0.45f;
     s->dmtp_r2_ms = 6.10f;
     s->dmtp_r3_ms = 6.40f;
@@ -2634,7 +2637,11 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
   s->early_gate_p1_d3 = parse_env_f("VX_DFLASH2_EG_P1_D3", s->early_gate_p1_d3, 0.0f, 1.0f);
   s->early_gate_p2_d3 = parse_env_f("VX_DFLASH2_EG_P2_D3", s->early_gate_p2_d3, 0.0f, 1.0f);
   if (const char* sf = std::getenv("VX_DFLASH2_SUFFIX"); sf && *sf) s->use_suffix = (std::atoi(sf) != 0);
-  if (const char* sl = std::getenv("VX_DFLASH2_SOLO_LOOKAHEAD")) s->solo_lookahead = std::atoi(sl) == 1;
+  bool solo_explicit = false;
+  if (const char* sl = std::getenv("VX_DFLASH2_SOLO_LOOKAHEAD"); sl && *sl) {
+    s->solo_lookahead = (std::atoi(sl) != 0);
+    solo_explicit = true;
+  }
   s->solo_min_p = parse_env_f("VX_DFLASH2_SOLO_MIN_P", s->solo_min_p, 0.0f, 1.0f);
   s->r16_fa_reach = parse_env_f("VX_DFLASH2_R16_FA_REACH", s->r16_fa_reach, 0.0f, 1.0f);
   if (const char* wb2 = std::getenv("VX_DFLASH2_W2_BATCH"); wb2 && *wb2) s->w2_batch_max = std::clamp(std::atoi(wb2), 1, 4);
@@ -2808,6 +2815,9 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
       }
     }
     s->is_dmtp = s->engine->is_dmtp;
+    if (!solo_explicit && !s->is_dmtp && s->draft_device2 >= 0 && s->max_reqs == 1) {
+      s->solo_lookahead = true;
+    }
     if (s->is_dmtp) {
       if (!bs_explicit && !cfg_has_bs) s->block_size = 8;
       s->spec_a1_on = false;

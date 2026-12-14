@@ -50,6 +50,10 @@ def main():
     r = run_cmd([args.vx, "pull", "--list", "--tool", args.script, "--python", sys.executable])
     assert r.returncode == 0, f"vx pull --list failed: {r.stderr}"
     assert "qwen4-4.5bpw" in r.stdout and "qwen4-dmtp-v4" in r.stdout and "flash-3.4bpw" in r.stdout, r.stdout
+    for tier in ("2.2", "2.8", "3.4", "3.7", "4.2", "4.5", "5.1"):
+        preset = f"flash-vtq-{tier}bpw"
+        repo_id = f"karwin7664/VX-P6-Uncensored-VTQ-{tier}bpw"
+        assert preset in r.stdout and repo_id in r.stdout, f"missing {preset} -> {repo_id} in --list:\n{r.stdout}"
 
     model_blob = b"GGUF" + b"VoltaXceed-test-shard-" * 200
     cfg_blob = b'{"model_type":"qwen4_dmtp"}\n'

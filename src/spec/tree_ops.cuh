@@ -653,7 +653,7 @@ inline void launch_tree_gdn_step(int nreq, const TreeHdr* th, const TreeReq* tre
   const int m = (d.kd == 128 && d.vd % 16 == 0) ? kern::gdn_step_mode(d.v_heads, d.vd, nreq) : 0;
   static const bool stage4 = [] {
     const char* v = std::getenv("VX_VTQ_GDN_STAGE4");
-    return v && std::atoi(v) == 1;
+    return (!v || !*v) ? true : (std::atoi(v) != 0);
   }();
   if (stage4 && m == 1 && nreq == 1 && d.kd == 128 && d.vd == 128 && d.conv_dim % 4 == 0 &&
       (reinterpret_cast<uintptr_t>(conv_out) & 15u) == 0u) {

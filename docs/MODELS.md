@@ -27,6 +27,19 @@ All 7 tiers retain the 7 dense projections (`2.8B`) in near-lossless `Q8_0` and 
 | [VX-P6-Uncensored-FITQ-4.5bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-FITQ-4.5bpw) | `72.66 GB` (`4.62`) | `FITQ_T4 / T5` (`22.2/28.0 dB`) | `0.00558` `[0.0040, 0.0073]` | `80–96 GB` |
 | [VX-P6-Uncensored-FITQ-5.1bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-FITQ-5.1bpw) | `82.73 GB` (`5.26`) | `FITQ_T5` (`27.95 dB`) | `0.00290` `[0.0021, 0.0038]` | `96 GB` (`6×16 GB`, `3×32 GB`) |
 
+### A2. Calibration-Free 7-Tier `VX-P6-Uncensored-VTQ-*` Ladder (`2.2 → 5.1 bpw`, [VTQ 1.0](https://github.com/wjsghk7664/VTQ))
+Built specifically for Volta `sm_70` Direct-HMMA (`mma.sync.aligned.m8n8k4`) All-VRAM execution (`0-ULP` FP16 decode & prefill, `0 B` SMEM staging), keeping all 7 dense projections (`2.8B`) in `Q8_0`, routers in `BF16`, MoE routed experts in `VTQ_T2..VTQ_T5` (`GGUF types 64..69`), universal `mtp.vxd` (`1.89 GB`) + `qwen38fn_vocab64k_ids.txt` + `qwen38fn_popularity.txt` bundled, and paired with the shared `28.80 GB` RAM-resident `IQ4_NL` PLE shard (`VX-P6-Uncensored-PLE-IQ4NL.gguf`):
+
+| Hugging Face Repository (`karwin7664`) | `vx pull` Preset | Core Size (`bpw`, `+ 28.80 GB` RAM PLE) | VTQ Recipe (`SQNR gu / dn`) | Recommended VRAM Topology |
+|---|---|---:|---|---|
+| [VX-P6-Uncensored-VTQ-2.2bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-VTQ-2.2bpw) | `flash-vtq-2.2bpw` | `37.43 GB` (`2.38`) | `VTQ_T2` (`10.22 / 10.21 dB`) | `48 GB` All-VRAM (`3×16 GB` / `16+32 GB`) or `2×16 GB` + RAM offload |
+| [VX-P6-Uncensored-VTQ-2.8bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-VTQ-2.8bpw) | `flash-vtq-2.8bpw` | `47.49 GB` (`3.02`) | `VTQ_T2P5 / VTQ_T3` (`12.81 / 16.17 dB`) | `64 GB` All-VRAM (`4×16 GB` / `2×32 GB`) or `3×16 GB` + light offload |
+| **[VX-P6-Uncensored-VTQ-3.4bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-VTQ-3.4bpw)** | `flash-vtq-3.4bpw` | `55.05 GB` (`3.50`) | `VTQ_T3 / VTQ_T3P5` (`16.17 / 18.93 dB`) | **`64 GB` Flagship (`4×16 GB` / `16+16+32 GB` / `2×32 GB`, `128K f16 KV`)** |
+| [VX-P6-Uncensored-VTQ-3.7bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-VTQ-3.7bpw) | `flash-vtq-3.7bpw` | `60.08 GB` (`3.82`) | `VTQ_T3P5` (`18.93 / 18.93 dB`) | `64–80 GB` (`5×16 GB` / `3×32 GB` All-VRAM, or `4×16 GB` short-ctx) |
+| **[VX-P6-Uncensored-VTQ-4.2bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-VTQ-4.2bpw)** | `flash-vtq-4.2bpw` | `67.63 GB` (`4.30`) | `VTQ_T4` (`22.31 / 22.31 dB`) | **`80 GB` Hybrid Flagship (`5×16 GB` `1+4` NVLink / `3×32 GB`)** |
+| [VX-P6-Uncensored-VTQ-4.5bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-VTQ-4.5bpw) | `flash-vtq-4.5bpw` | `72.66 GB` (`4.62`) | `VTQ_T4 / VTQ_T5` (`22.31 / 28.37 dB`) | `80–96 GB` (`6×16 GB` / `3×32 GB` All-VRAM, or `5×16 GB` short-ctx) |
+| **[VX-P6-Uncensored-VTQ-5.1bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-VTQ-5.1bpw)** | `flash-vtq-5.1bpw` | `82.73 GB` (`5.26`) | `VTQ_T5` (`28.37 / 28.37 dB`) | **`96 GB` Near-Lossless Flagship (`6×16 GB` / `3×32 GB`)** |
+
 ### B. 300K-Calibrated `NL3` / `NL4` & Standard `llama.cpp`-Compatible GGUF Catalog
 
 | Hugging Face Repository (`karwin7664`) | Bit-Width & Recipe (`+ 28.8 GB` RAM PLE) | Target VRAM Tier | Engine Compatibility |

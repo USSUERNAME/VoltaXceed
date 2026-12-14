@@ -45,7 +45,7 @@ __global__ void __launch_bounds__(256, 4) vtq_hc_reduce_pack_kernel(
 inline bool vtq_hc_reduce_on(int np) {
   static const int flag = [] {
     const char* s = std::getenv("VX_VTQ_HC_REDUCE");
-    return s ? std::atoi(s) : 0;
+    return (s && *s) ? std::atoi(s) : 4;
   }();
   return (flag & np) != 0;
 }

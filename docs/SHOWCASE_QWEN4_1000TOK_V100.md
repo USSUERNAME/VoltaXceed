@@ -116,7 +116,7 @@ cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=70
 ninja -C build vx vx-prefill
 
 # 2. Download Qwen4-35B-A3B-KO VTQ-5.1bpw and the Block-16 DFlash2 drafter
-./build/vx pull karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw --dir ./models/VTQ-5.1bpw --yes
+./build/vx pull qwen4-vtq-5.1bpw --dir ./models/VTQ-5.1bpw --yes
 ./build/vx pull qwen4-dflash2-b16 --dir ./models/DFlash2-B16 --yes
 
 # 3. (Optional) Generate deterministic 16K / 32K long-context token fixtures for Step 4 pure-prefill benchmarking
@@ -140,30 +140,17 @@ sudo /usr/local/sbin/v100-hbm-ndiv --card 0000:c8:00.0 --ndiv 82   # 1107.0 MHz
 ```
 
 ### Step 3 — Reproduce `1,000+ tok/s` Single-Stream (`C = 1`) Decode
+> All Volta `VTQ` direct/dense/AllReduce kernels (`VX_VTQ_DIRECT_GU/DN=2`, `VX_VTQ_PREP_ONCE=1`, `VX_VTQ_HC_REDUCE=4`, `VX_VTQ_LOCAL_SPLIT=3`, `VX_VTQ_LL16_EAGER=1`, `VX_VTQ_LL16_3PEER=1`, `VX_VTQ_GDN_STAGE4=1`) and `DFlash2-B16` dual-GPU lookahead defaults (`VX_DFLASH2_BLOCK=16`, `VX_DFLASH2_SOLO_LOOKAHEAD=auto` on `DEVICE2` + `--slots 1`) are enabled **out of the box** — only hardware device assignment and optional NUMA core pinning are specified below:
+
 ```bash
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 export CUDA_VISIBLE_DEVICES=2,3,4,5,1,0          # 0..3 = TP-EP-4 Target, 4 & 5 = Dual-GPU DFlash2-B16
 export VX_DFLASH2_MODEL=./models/DFlash2-B16
-export VX_DFLASH2_VOCAB=./assets/qwen4_ko_vocab64k_ids.txt
+export VX_DFLASH2_VOCAB=./assets/qwen4_ko_vocab64k_ids.txt  # Optional 64K sprint head (omit for auto 128K EN+KO)
 export VX_DFLASH2_DEVICE=4
 export VX_DFLASH2_DEVICE2=5
-export VX_DFLASH2_BLOCK=16
-export VX_DFLASH2_SOLO_LOOKAHEAD=1
-export VX_DFLASH2_WORKER_CPU=46                  # Exclusive physical core for worker0
-export VX_DFLASH2_WORKER2_CPU=47                 # Exclusive physical core for worker2
-export VX_DFLASH2_CUTOFF_MODE=2
-export VX_DFLASH2_GAMMA=1.15
-export VX_DFLASH2_GAMMA_RELAX=0.68
-export VX_DFLASH2_SUFFIX=1
-export VX_VTQ_DIRECT_GU=2
-export VX_VTQ_DIRECT_DN=2
-export VX_VTQ_PREP_ONCE=1
-export VX_VTQ_HC_REDUCE=4
-export VX_VTQ_LOCAL_SPLIT=3
-export VX_VTQ_LL16_EAGER=1
-export VX_VTQ_LL16_3PEER=1
-export VX_VTQ_GDN_STAGE4=1
-export VX_COMMIT_SYNC=0
+export VX_DFLASH2_WORKER_CPU=46                  # Optional: exclusive physical core for worker0
+export VX_DFLASH2_WORKER2_CPU=47                 # Optional: exclusive physical core for worker2
 
 # Bind main + scheduler + 4x TP-EP threads to 6 dedicated physical cores (40..45) on NUMA 5:
 numactl --physcpubind=40,41,42,43,44,45 --preferred=5 \
@@ -188,8 +175,7 @@ sudo /usr/local/sbin/v100-hbm-clock apply
 CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=2,3,4,5,1,0 \
 VX_DFLASH2_MODEL=./models/DFlash2-B16 \
 VX_DFLASH2_VOCAB=./assets/qwen4_ko_vocab64k_ids.txt \
-VX_DFLASH2_DEVICE=4,5 VX_DFLASH2_BLOCK=16 \
-VX_TPEP_FAIR_M2=16 VX_TPEP_FAIR_M4=16 VX_TPEP_FAIR_M8=8 \
+VX_DFLASH2_DEVICE=4,5 \
 numactl --cpunodebind=5 --preferred=5 \
   ./build/vx bench ./models/VTQ-5.1bpw/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw-00001-of-00003.gguf \
   --stages "0,1;2,3" --parallel tp_ep \

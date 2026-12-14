@@ -3,8 +3,8 @@
 #include "kern/vtq_kernels.cuh"
 namespace vx::kern::vtq_k {
 inline int direct_mode(bool down) {
-  static const int gu = [] { const char* v = std::getenv("VX_VTQ_DIRECT_GU"); return v ? std::atoi(v) : 0; }();
-  static const int dn = [] { const char* v = std::getenv("VX_VTQ_DIRECT_DN"); return v ? std::atoi(v) : 0; }();
+  static const int gu = [] { const char* v = std::getenv("VX_VTQ_DIRECT_GU"); return (v && *v) ? std::atoi(v) : 2; }();
+  static const int dn = [] { const char* v = std::getenv("VX_VTQ_DIRECT_DN"); return (v && *v) ? std::atoi(v) : 2; }();
   const int m = down ? dn : gu;
   return m == 1 || m == 2 ? m : 0;
 }

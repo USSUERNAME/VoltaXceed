@@ -26,14 +26,14 @@
 
 ### 1.2 `Qwen3.8-Flash-Next` (`120B MoE`, `+ 28.80 GB` Host-RAM `PLE`)
 
-| GPU Hardware / 하드웨어 구성 | Aggregate VRAM | Recommended Model (`karwin7664` HF) | Optimal Parallelism & Memory Regime | Key Notes & Real-World Sweet Spot |
+| GPU Hardware / 하드웨어 구성 | Aggregate VRAM | Recommended Model (`vx pull`) | Optimal Parallelism & Memory Regime | Key Notes & Real-World Sweet Spot |
 | :--- | ---: | :--- | :--- | :--- |
-| **`1× V100-16GB` / `1× 32GB`** *(`>= 96 GB` RAM)* | `16–32 GB` | **`VX-P6-Uncensored-FITQ-3.4bpw`** (`55.0 GB` core) | Single-GPU `VR` (`AVX2 int8` FITQ CPU lane `||` PCIe, bundled `mtp.vxd`) | `FITQ` AVX2 CPU lane overlaps `~50:50` with PCIe (`120.1 tok/s` `slots=1`; `109.4 tok/s` default `slots=8`) |
-| **`2× V100-16GB` / `16+32 GB`** *(`>= 96 GB` RAM)* | `32–48 GB` | **`VX-P6-Uncensored-FITQ-3.4bpw`** *(offload)* or **`VTQ-2.2bpw` / `FITQ-2.2bpw`** (`37.4 GB`, 48 GB all-VRAM) | `PP-2` (`--stages auto`, `mtp.vxd`) | On `48 GB` (`3×16G` / `16+32G`), `2.2bpw` (`37.4 GB`) or `NL3-XXS` (`46.5 GB`) runs `0`-miss All-VRAM |
-| **`16+16+32 GB` (Pure PCIe)** | **`64 GB`** | **`VX-P6-Uncensored-VTQ-3.4bpw`** or **`FITQ-3.4bpw`** (`55.0 GB` core) | **`PP-3` (`13/13/22` layer split, `0` expert misses)** | **Critical `64 GB` Cliff Rule**: `3.4bpw` fits `100%` static VRAM (`249.0 tok/s` stock), whereas `3.7bpw` (`60.1 GB`) spills into dynamic offload (`183.7 tok/s`)! |
-| **`4× V100-16GB` (NVLink2)** | **`64 GB`** | **`VX-P6-Uncensored-VTQ-3.4bpw`** *(Volta native)* or **`FITQ-3.4bpw`** (`55.0 GB`) | **`TP-EP-4` (`--stages 0,1,2,3 --parallel tp_ep`, `0` miss, `128K f16 KV`)** | `64 GB` NVLink flagship (`383.9+ tok/s` lossless stock on `FITQ-3.4`, even faster with `VTQ-3.4`) |
-| **`5× V100-16GB` (NVLink2)** | **`80 GB`** | **`VX-P6-Uncensored-VTQ-4.2bpw`** or **`FITQ-4.2bpw`** (`67.6 GB` core) | **`1+4 NVLink Hybrid` (`--stages auto`, `0` miss)** | `80 GB` quality/speed sweet spot (`390.8+ tok/s` lossless stock, `32K pf_hi 3,419+ tok/s`) |
-| **`6× V100-16GB` / `3× V100-32GB`** | **`96 GB`** | **`VX-P6-Uncensored-VTQ-5.1bpw`** or **`FITQ-5.1bpw`** (`82.7 GB` core) | **All-VRAM `96 GB` (`0` miss)** | Near-lossless `5.1 bpw` (`28+ dB` SQNR, `KL_mean 0.0029` vs `Q8_0`) completely resident in V100 HBM2 |
+| **`1× V100-16GB` / `1× 32GB`** *(`>= 96 GB` RAM)* | `16–32 GB` | **`VX-P6-Uncensored-FITQ-3.4bpw`** (`flash-3.4bpw`, `55.0 GB` core) | Single-GPU `VR` (`AVX2 int8` FITQ CPU lane `||` PCIe, bundled `mtp.vxd`) | `FITQ` AVX2 CPU lane overlaps `~50:50` with PCIe (`120.1 tok/s` `slots=1`; `109.4 tok/s` default `slots=8`) |
+| **`2× V100-16GB` / `16+32 GB`** *(`>= 96 GB` RAM)* | `32–48 GB` | **`VX-P6-Uncensored-FITQ-3.4bpw`** (`flash-3.4bpw`, offload) or **`VTQ-2.2bpw`** (`flash-vtq-2.2bpw`, `37.4 GB`, 48 GB all-VRAM) | `PP-2` (`--stages auto`, `mtp.vxd`) | On `48 GB` (`3×16G` / `16+32G`), `flash-vtq-2.2bpw` (`37.4 GB`) or `flash-nl3` / `NL3-XXS` (`46.5 GB`) runs `0`-miss All-VRAM |
+| **`16+16+32 GB` (Pure PCIe)** | **`64 GB`** | **`VX-P6-Uncensored-VTQ-3.4bpw`** (`flash-vtq-3.4bpw`) or **`FITQ-3.4bpw`** (`55.0 GB` core) | **`PP-3` (`13/13/22` layer split, `0` expert misses)** | **Critical `64 GB` Cliff Rule**: `3.4bpw` fits `100%` static VRAM (`249.0 tok/s` stock), whereas `3.7bpw` (`60.1 GB`) spills into dynamic offload (`183.7 tok/s`)! |
+| **`4× V100-16GB` (NVLink2)** | **`64 GB`** | **`VX-P6-Uncensored-VTQ-3.4bpw`** (`flash-vtq-3.4bpw`) or **`FITQ-3.4bpw`** (`55.0 GB`) | **`TP-EP-4` (`--stages 0,1,2,3 --parallel tp_ep`, `0` miss, `128K f16 KV`)** | `64 GB` NVLink flagship (`383.9+ tok/s` lossless stock on `FITQ-3.4`, even faster with `VTQ-3.4`) |
+| **`5× V100-16GB` (NVLink2)** | **`80 GB`** | **`VX-P6-Uncensored-VTQ-4.2bpw`** (`flash-vtq-4.2bpw`) or **`FITQ-4.2bpw`** (`67.6 GB` core) | **`1+4 NVLink Hybrid` (`--stages auto`, `0` miss)** | `80 GB` quality/speed sweet spot (`390.8+ tok/s` lossless stock, `32K pf_hi 3,419+ tok/s`) |
+| **`6× V100-16GB` / `3× V100-32GB`** | **`96 GB`** | **`VX-P6-Uncensored-VTQ-5.1bpw`** (`flash-vtq-5.1bpw`) or **`FITQ-5.1bpw`** (`82.7 GB` core) | **All-VRAM `96 GB` (`0` miss)** | Near-lossless `5.1 bpw` (`28.4 dB` SQNR, `KL_mean 0.0029` vs `Q8_0`) completely resident in V100 HBM2 |
 
 ---
 
@@ -95,8 +95,10 @@ VX_DFLASH2_MODEL=./models/dflash2_qwen4 \
 
 ### Template B — `4× V100-16GB` NVLink `120B Qwen3.8-Flash-Next` (`64 GB` All-VRAM `128K`-Ready Server)
 ```bash
-# 55.0 GB core fits 100% in 64 GB VRAM with zero expert misses + generous f16 KV headroom
-./build-volta/vx serve /path/to/VX-P6-Uncensored-VTQ-3.4bpw-00001.gguf \
+./build-volta/vx pull flash-vtq-3.4bpw --dir ./models/flash-vtq34 --yes
+
+# 55.05 GB core fits 100% in 64 GB VRAM with zero expert misses + generous f16 KV headroom
+./build-volta/vx serve ./models/flash-vtq34/VX-P6-Uncensored-VTQ-3.4bpw-00001-of-00004.gguf \
   --stages 0,1,2,3 --parallel tp_ep \
   --slots 4 --ctx 32768 \
   --opt-in pf_hi \

@@ -2277,17 +2277,21 @@ void Scheduler::decode_window_sync() {
       if (!offload && (b_.info().tp_ep || d2_batch_on || (f_res >= 0.95 && !ms_explicit_off))) {
         static const int env_f2 = [] {
           const char* s = std::getenv("VX_TPEP_FAIR_M2");
-          return (s && *s) ? std::atoi(s) : (d2_batch_on ? 8 : 4);
+          return (s && *s) ? std::atoi(s) : -1;
         }();
         static const int env_f4 = [] {
           const char* s = std::getenv("VX_TPEP_FAIR_M4");
-          return (s && *s) ? std::atoi(s) : (d2_batch_on ? 8 : 4);
+          return (s && *s) ? std::atoi(s) : -1;
         }();
         static const int env_f8 = [] {
           const char* s = std::getenv("VX_TPEP_FAIR_M8");
-          return (s && *s) ? std::atoi(s) : (d2_batch_on ? 8 : 2);
+          return (s && *s) ? std::atoi(s) : -1;
         }();
-        const int cap = (m == 2) ? env_f2 : (m <= 4 ? env_f4 : env_f8);
+        const int d2_b_cap = d2_batch_on ? std::clamp(1 + b_.info().auto_draft_nodes, 8, 16) : 4;
+        const int f2 = (env_f2 >= 0) ? env_f2 : d2_b_cap;
+        const int f4 = (env_f4 >= 0) ? env_f4 : d2_b_cap;
+        const int f8 = (env_f8 >= 0) ? env_f8 : (d2_batch_on ? 8 : 2);
+        const int cap = (m == 2) ? f2 : (m <= 4 ? f4 : f8);
         if (cap > 0) fair = std::min(fair, cap);
       } else if (m >= 3) {
         const bool allow_d1 = (!offload && ((ms_explicit_on ? m <= 8 : m <= 4) && rows >= 2 * m)) ||
@@ -2440,17 +2444,21 @@ void Scheduler::launch_lane(int lane, int n_decoding) {
       if (!offload && (b_.info().tp_ep || d2_batch_on || (f_res >= 0.95 && !ms_explicit_off))) {
         static const int env_f2 = [] {
           const char* s = std::getenv("VX_TPEP_FAIR_M2");
-          return (s && *s) ? std::atoi(s) : (d2_batch_on ? 8 : 4);
+          return (s && *s) ? std::atoi(s) : -1;
         }();
         static const int env_f4 = [] {
           const char* s = std::getenv("VX_TPEP_FAIR_M4");
-          return (s && *s) ? std::atoi(s) : (d2_batch_on ? 8 : 4);
+          return (s && *s) ? std::atoi(s) : -1;
         }();
         static const int env_f8 = [] {
           const char* s = std::getenv("VX_TPEP_FAIR_M8");
-          return (s && *s) ? std::atoi(s) : (d2_batch_on ? 8 : 2);
+          return (s && *s) ? std::atoi(s) : -1;
         }();
-        const int cap = (m == 2) ? env_f2 : (m <= 4 ? env_f4 : env_f8);
+        const int d2_b_cap = d2_batch_on ? std::clamp(1 + b_.info().auto_draft_nodes, 8, 16) : 4;
+        const int f2 = (env_f2 >= 0) ? env_f2 : d2_b_cap;
+        const int f4 = (env_f4 >= 0) ? env_f4 : d2_b_cap;
+        const int f8 = (env_f8 >= 0) ? env_f8 : (d2_batch_on ? 8 : 2);
+        const int cap = (m == 2) ? f2 : (m <= 4 ? f4 : f8);
         if (cap > 0) fair = std::min(fair, cap);
       } else if (m >= 3) {
         const bool allow_d1 = (!offload && ((ms_explicit_on ? m <= 8 : m <= 4) && rows >= 2 * m)) ||

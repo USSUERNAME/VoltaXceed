@@ -2363,7 +2363,8 @@ inline void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, co
   } else {
 #if defined(CX_ARCH_PACK_VOLTA)
     if (gu_type == T_VTQ_T5 && fitq_sp_gu && rows >= 3 && rows <= 16 && L.n_ff == 512 &&
-        L.n_embd == 2048 && vtq_k::direct_mode(false)) {
+        L.n_embd == 2048 && L.gu_row * 8 == 16 * vx::quant::vtq::Traits<vx::quant::vtq::kVTQ_T5>::kTileBytes &&
+        vtq_k::direct_mode(false)) {
       vtq_k::launch_direct<false>(vtq_k::direct_mode(false), cells, s, G->grp_ptr, G->grp_start,
           &G->n_groups, G->ent_tok, reinterpret_cast<const vtq_k::VtqAct128*>(sc.xq), L.up_off, sc.gate, sc.up);
     } else
@@ -2520,7 +2521,9 @@ inline void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, co
     if (fitq_sp_dn && ((d.H % 8) == 0) && d.ff == 512) {
       const dim3 vdn_grid(static_cast<unsigned>((d.H + 31) / 32), dn_gy);
 #if defined(CX_ARCH_PACK_VOLTA)
-      if (down_type == T_VTQ_T5 && rows >= 3 && rows <= 16 && L.n_embd == 2048 && vtq_k::direct_mode(true)) {
+      if (down_type == T_VTQ_T5 && rows >= 3 && rows <= 16 && L.n_embd == 2048 && L.n_ff == 512 &&
+          L.d_row * 8 == 4 * vx::quant::vtq::Traits<vx::quant::vtq::kVTQ_T5>::kTileBytes &&
+          vtq_k::direct_mode(true)) {
         vtq_k::launch_direct<true>(vtq_k::direct_mode(true), cells, s, G->grp_ptr, G->grp_start,
             &G->n_groups, G->ent_dst, reinterpret_cast<const vtq_k::VtqAct128*>(sc.hq), L.down_off, dbuf, nullptr);
       } else
