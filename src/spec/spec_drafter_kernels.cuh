@@ -873,9 +873,8 @@
       launch_gdn_step(R, d_hdr, d_rows, E->d_slots, E->P, w.gl, conv_out, ab_a, ab_b, w.A, w.dt, D, ob, st);
       ck();
     } else {
-      const bool gdn_fast_ilp = (E && E->cfg.sel.mode == Mode::Default && !E->cfg.sel.require_batch_invariance);
       sd::launch_tree_gdn_step(std::min(nreq_grid(), R), d_thdr, d_treq, d_rows, E->d_slots, d_trow, E->P, w.gl, conv_out, ab_a, ab_b,
-                               w.A, w.dt, D, ob, scr, st, gdn_fast_ilp);
+                               w.A, w.dt, D, ob, scr, st);
       ck();
     }
     l2s(5);

@@ -3210,16 +3210,25 @@ struct Engine::Impl {
     a.ldy = ldy;
     a.epi = epi;
     a.flags = pb.flags;
+    const Entry* pe_hilo = reg.find("pf_gemm_hilo", w.type, 2048, cfg.card, cfg.sel);
+    if (!pe_hilo) return false;
     static const bool env_pf_hi = [] { const char* v = std::getenv("VX_PF_HI"); return v && *v && std::atoi(v) != 0; }();
     static const bool env_pf_hi_d64 = [] { const char* v = std::getenv("VX_PF_HI_DENSE64"); return (!v || !*v) ? true : (std::atoi(v) != 0); }();
     const bool pf_hi_dis = cfg.sel.has_disable("pf_hi") || cfg.sel.has_disable("pf-hi") || cfg.sel.has_disable("pf_gemm_hi");
     const bool pf_hi_req = (cfg.sel.has_opt_in("pf_hi") || cfg.sel.has_opt_in("pf-hi")) && !pf_hi_dis;
-    const bool auto_pf_hi_d64 = !pf_hi_dis && env_pf_hi_d64 && R >= 64 && w.nrows < 32768 &&
+    const bool auto_pf_hi_d64 = !pf_hi_dis && env_pf_hi_d64 && R >= 64 && w.nrows < 32768 && w.type != T_F32 &&
                                 !cfg.sel.verify && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance;
     const bool want_pf_hi = pf_hi_req || auto_pf_hi_d64 ||
-                            (!pf_hi_dis && env_pf_hi && !cfg.sel.verify && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance);
+                            (!pf_hi_dis && env_pf_hi && w.type != T_F32 &&
+                             !cfg.sel.verify && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance);
+    bool f32_tc_env_on = true;
+    if (w.type == T_F32) {
+      const char* s_tc = std::getenv("VX_PF_F32_TC");
+      f32_tc_env_on = (s_tc && *s_tc && std::atoi(s_tc) != 0) &&
+                      cfg.card.cc_major >= 7 && !cfg.sel.has_disable("pf_f32_tc");
+    }
     const Entry* pe_hi = nullptr;
-    if (want_pf_hi) {
+    if (want_pf_hi && (w.type != T_F32 || f32_tc_env_on)) {
       if (pf_hi_req) {
         pe_hi = reg.find("pf_gemm_hi", w.type, 2048, cfg.card, cfg.sel);
       } else {
@@ -3228,36 +3237,23 @@ struct Engine::Impl {
         pe_hi = reg.find("pf_gemm_hi", w.type, 2048, cfg.card, sel_hi);
       }
     }
-    const bool use_pf_hi = (pe_hi != nullptr);
-    a.hilo = use_pf_hi ? 0 : 1;
-    bool f32_tc_ok = false;
+    const Entry* pe_exec = pe_hi ? pe_hi : pe_hilo;
+    if (w.type == T_F32 && pe_exec->op == "pf_gemm_hilo" && pe_exec->impl == "tc22" && !f32_tc_env_on) {
+      Selection sel_s1 = cfg.sel;
+      sel_s1.disable.push_back("pf_gemm_hilo/tc22");
+      pe_exec = reg.find("pf_gemm_hilo", T_F32, 2048, cfg.card, sel_s1);
+      if (!pe_exec) return false;
+    }
+    a.hilo = (pe_exec->op == "pf_gemm_hi") ? 0 : 1;
     if (w.type == T_F32) {
-      const char* s_tc = std::getenv("VX_PF_F32_TC");
-      const bool env_tc = (s_tc && *s_tc) ? (std::atoi(s_tc) != 0) : !cfg.sel.verify;
-      const bool dis_tc = cfg.sel.has_disable("pf_f32_tc");
-      f32_tc_ok = env_tc && !dis_tc && cfg.card.cc_major >= 7 &&
-                  cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance;
-      a.exact_f32 = f32_tc_ok ? 0 : 1;
+      const bool use_f32_tc = (pe_exec->op == "pf_gemm_hi") || (pe_exec->impl == "tc22");
+      a.exact_f32 = use_f32_tc ? 0 : 1;
     }
     const dim3 grid(static_cast<unsigned>((w.nrows + kern::kPfRows - 1) / kern::kPfRows),
                     static_cast<unsigned>((R + kern::kPfTok - 1) / kern::kPfTok));
     if (w.hc_q8s || w.dense_q8s) pf_launch_hc_q8s(a, w.hc_q8s && (w.nrows > w.ncols), grid, s);
     else pf_launch(w.type, a, grid, s);
-    if (w.type == T_F32) {
-      const char* impl_used = f32_tc_ok ? "tc22" : "s1";
-      Precision gr = f32_tc_ok ? Precision::Unverified : Precision::Exact;
-      for (const Entry& e_it : reg.entries()) {
-        if (e_it.op == "pf_gemm_hilo" && e_it.impl == impl_used && e_it.format == T_F32) {
-          gr = e_it.grade(2048);
-          break;
-        }
-      }
-      used[{"pf_gemm_hilo", impl_used, T_F32}][R] = gr;
-    } else if (use_pf_hi && pe_hi) {
-      used[{"pf_gemm_hi", pe_hi->impl, w.type}][R] = pe_hi->grade(2048);
-    } else if (const Entry* pe = reg.find("pf_gemm_hilo", w.type, 2048, cfg.card, cfg.sel)) {
-      used[{"pf_gemm_hilo", pe->impl, w.type}][R] = pe->grade(2048);
-    }
+    used[{pe_exec->op, pe_exec->impl, w.type}][R] = pe_exec->grade(2048);
     return true;
   }
 

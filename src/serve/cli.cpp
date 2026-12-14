@@ -2307,7 +2307,20 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
     fail("vx bench: --out has {} entries but --set has {} entries", out_specs.size(), set_specs.size());
   int total_mismatches = 0;
   for (size_t set_idx = 0; set_idx < set_specs.size(); ++set_idx) {
-  const SchedStats st_base = sched->stats();
+  SchedStats st_base = sched->stats();
+  SchedStats st_acc{};
+  auto accum_sched_delta = [](SchedStats& dst, const SchedStats& cur, const SchedStats& base) {
+    auto sub = [](uint64_t c, uint64_t b) -> uint64_t { return c >= b ? (c - b) : 0ULL; };
+    dst.windows += sub(cur.windows, base.windows);
+    dst.decode_rows += sub(cur.decode_rows, base.decode_rows);
+    dst.prefill_tokens += sub(cur.prefill_tokens, base.prefill_tokens);
+    dst.reuse_hits += sub(cur.reuse_hits, base.reuse_hits);
+    dst.est_window_us = cur.est_window_us;
+    dst.est_prefill_us_per_token = cur.est_prefill_us_per_token;
+    dst.lane_windows[0] += sub(cur.lane_windows[0], base.lane_windows[0]);
+    dst.lane_windows[1] += sub(cur.lane_windows[1], base.lane_windows[1]);
+    for (int sm = 0; sm < 4; ++sm) dst.stagger_mode[sm] += sub(cur.stagger_mode[sm], base.stagger_mode[sm]);
+  };
   Args a_set = a;
   std::vector<int> cur_parsed_ns = parsed_ns;
   bool cur_has_n = a.has("n") || a.has("concurrency");
@@ -2405,6 +2418,7 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
     if (a.get("replicas", "1") == "auto" && total_cards >= 2) {
       const int want_rep = resolve_replica_plan(a, m, gpu, n).n_rep;
       if (want_rep != static_cast<int>(backends.size())) {
+        accum_sched_delta(st_acc, sched->stats(), st_base);
         sched->stop();
         sched.reset();
         backends.clear();
@@ -2415,6 +2429,7 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
                     backends[0]->info().mode.c_str(), notes.c_str());
         sched = std::make_unique<Scheduler>(*backends[0], sched_config(a, *backends[0], &m));
         for (size_t r = 1; r < backends.size(); ++r) sched->add_replica(*backends[r]);
+        st_base = sched->stats();
       }
     }
     std::vector<double> rep_steady, rep_overlap, rep_ttft;
@@ -2534,20 +2549,16 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
     }
     report["turns"] = turns;
   }
-  const SchedStats st = sched->stats();
-  auto sub_u64 = [](uint64_t cur, uint64_t base) -> uint64_t { return cur >= base ? (cur - base) : 0ULL; };
-  report["scheduler"] = {{"windows", sub_u64(st.windows, st_base.windows)},
-                         {"decode_rows", sub_u64(st.decode_rows, st_base.decode_rows)},
-                         {"prefill_tokens", sub_u64(st.prefill_tokens, st_base.prefill_tokens)},
-                         {"reuse_hits", sub_u64(st.reuse_hits, st_base.reuse_hits)},
-                         {"est_window_us", st.est_window_us},
-                         {"est_prefill_us_per_token", st.est_prefill_us_per_token},
-                         {"lane_windows", {sub_u64(st.lane_windows[0], st_base.lane_windows[0]),
-                                           sub_u64(st.lane_windows[1], st_base.lane_windows[1])}},
-                         {"stagger_mode", {sub_u64(st.stagger_mode[0], st_base.stagger_mode[0]),
-                                           sub_u64(st.stagger_mode[1], st_base.stagger_mode[1]),
-                                           sub_u64(st.stagger_mode[2], st_base.stagger_mode[2]),
-                                           sub_u64(st.stagger_mode[3], st_base.stagger_mode[3])}}};
+  accum_sched_delta(st_acc, sched->stats(), st_base);
+  report["scheduler"] = {{"windows", st_acc.windows},
+                         {"decode_rows", st_acc.decode_rows},
+                         {"prefill_tokens", st_acc.prefill_tokens},
+                         {"reuse_hits", st_acc.reuse_hits},
+                         {"est_window_us", st_acc.est_window_us},
+                         {"est_prefill_us_per_token", st_acc.est_prefill_us_per_token},
+                         {"lane_windows", {st_acc.lane_windows[0], st_acc.lane_windows[1]}},
+                         {"stagger_mode", {st_acc.stagger_mode[0], st_acc.stagger_mode[1],
+                                           st_acc.stagger_mode[2], st_acc.stagger_mode[3]}}};
   report["invariance_mismatches"] = mismatches;
   total_mismatches += mismatches;
   if (!out_specs.empty()) {

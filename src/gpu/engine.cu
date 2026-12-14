@@ -1673,8 +1673,8 @@ void kcheck_volta_p15(int& fails) {
           else dense::p15::hc_ss4_hyp4s_kernel<2560><<<dim3(10, 1), 256, 0, run_st>>>(nullptr, 0, 1, slot_hc_b, d_hyp, d_nw, d_hyp4s);
           float* dst_ffn = dense::p15::hc_q8s_ffn_ss4_ptr(slot_hc_b);
           const float* src_ss0 = dense::p15::hc_q8s_ss4_ptr(slot_hc_b);
-          check(slot_hc_b >= 1 && dst_ffn != nullptr && src_ss0 != nullptr,
-                "hc_q8s_ffn_ss4_ptr/hc_q8s_ss4_ptr must resolve non-null on multi-stream slot >= 1");
+          if (!(slot_hc_b >= 1 && dst_ffn != nullptr && src_ss0 != nullptr))
+            fail("hc_q8s_ffn_ss4_ptr/hc_q8s_ss4_ptr must resolve non-null on multi-stream slot >= 1");
           VX_CK(cudaMemcpyAsync(dst_ffn, src_ss0, static_cast<size_t>(4 * (H_hc / 256)) * sizeof(float),
                                 cudaMemcpyDeviceToDevice, run_st));
         }

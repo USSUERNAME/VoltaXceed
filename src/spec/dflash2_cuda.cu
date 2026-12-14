@@ -4372,6 +4372,9 @@ bool on_multi_commit_and_kick(Session* s, const void* d_tap_buf,
   }
 
   s->multi_ingest_rows = total_rows;
+  const bool w2_alive = (s->engine2 && s->worker2_thr.joinable() &&
+                         !s->w2_dead.load(std::memory_order_acquire));
+  bool any_w2_ingest = false;
   for (int i = 0; i < n_items && i < kMaxBatchReqs; ++i) {
     if (!valid_item[i]) continue;
     const auto& it = items[i];
@@ -4379,9 +4382,10 @@ bool on_multi_commit_and_kick(Session* s, const void* d_tap_buf,
     s->slot_kv_end[static_cast<size_t>(it.req)] = new_end;
     s->engine->slot_ctx_len[it.req] = it.base_pos;
     if (it.req == 0) s->engine->ctx_len = it.base_pos;
-    if (s->engine2 && it.req < s->engine2->kv_slots && !s->w2_dead.load(std::memory_order_acquire)) {
+    if (w2_alive && it.req < s->engine2->kv_slots) {
       s->engine2->slot_ctx_len[it.req] = it.base_pos;
       if (it.req == 0) s->engine2->ctx_len = it.base_pos;
+      any_w2_ingest = true;
     }
     ++s->total_commits;
     s->total_tap_rows += static_cast<uint64_t>(it.count);
@@ -4409,14 +4413,20 @@ bool on_multi_commit_and_kick(Session* s, const void* d_tap_buf,
     }
   }
 
-  const bool dual_ok = (s->engine2 && s->worker2_thr.joinable() &&
-                        !s->w2_dead.load(std::memory_order_acquire) &&
-                        s->engine2->kv_slots >= s->engine->kv_slots);
-  const int n0 = (dual_ok && n_cands >= 2) ? ((n_cands + 1) / 2) : n_cands;
-  const int n1 = (dual_ok && n_cands >= 2) ? (n_cands - n0) : 0;
+  bool dual_shard_ok = (w2_alive && n_cands >= 2);
+  if (dual_shard_ok) {
+    for (int b = (n_cands + 1) / 2; b < n_cands; ++b) {
+      if (cands[b].req < 0 || cands[b].req >= s->engine2->kv_slots) {
+        dual_shard_ok = false;
+        break;
+      }
+    }
+  }
+  const int n0 = dual_shard_ok ? ((n_cands + 1) / 2) : n_cands;
+  const int n1 = dual_shard_ok ? (n_cands - n0) : 0;
   const int max_blk = std::min(16, s->engine->max_block);
   const int B0 = (n0 > 0) ? std::clamp(std::min({s->block_size, max_blk, s->engine->max_batch_rows / n0}), 2, max_blk) : s->block_size;
-  const int B1 = (n1 > 0 && dual_ok) ? std::clamp(std::min({s->block_size, max_blk, s->engine2->max_batch_rows / n1}), 2, max_blk) : B0;
+  const int B1 = (n1 > 0) ? std::clamp(std::min({s->block_size, max_blk, s->engine2->max_batch_rows / n1}), 2, max_blk) : B0;
   const int B_use = (n1 > 0) ? std::min(B0, B1) : B0;
 
   s->multi_w0_plan.do_ingest = true;
@@ -4433,13 +4443,14 @@ bool on_multi_commit_and_kick(Session* s, const void* d_tap_buf,
   }
 
   uint64_t w2_seq = 0;
-  if (dual_ok) {
-    s->multi_w2_plan.do_ingest = true;
-    s->multi_w2_plan.n_batch = (B_use >= 2) ? n1 : 0;
+  const int w2_nb = (dual_shard_ok && B_use >= 2) ? n1 : 0;
+  if (w2_alive && (any_w2_ingest || w2_nb > 0)) {
+    s->multi_w2_plan.do_ingest = any_w2_ingest;
+    s->multi_w2_plan.n_batch = w2_nb;
     s->multi_w2_plan.B = B_use;
     s->multi_w2_plan.out_topi = nullptr;
     s->multi_w2_plan.ok = false;
-    for (int b = 0; b < s->multi_w2_plan.n_batch; ++b) {
+    for (int b = 0; b < w2_nb; ++b) {
       const auto& c = cands[n0 + b];
       s->multi_w2_plan.slots[b] = c.req;
       s->multi_w2_plan.anchors[b] = c.anchor;
@@ -4451,7 +4462,7 @@ bool on_multi_commit_and_kick(Session* s, const void* d_tap_buf,
     cmd2.kind = 3;
     s->push_w2_cmd(cmd2);
     w2_seq = s->w2_submitted_seq;
-    if (s->multi_w2_plan.n_batch > 0) ++s->total_dual_shard_batches;
+    if (w2_nb > 0) ++s->total_dual_shard_batches;
   }
 
   uint64_t w0_seq = 0;
@@ -4466,18 +4477,16 @@ bool on_multi_commit_and_kick(Session* s, const void* d_tap_buf,
     s->multi_w0_plan.n_batch = 0;
   }
 
-  if (B_use >= 2 && (s->multi_w0_plan.n_batch > 0 || (dual_ok && s->multi_w2_plan.n_batch > 0))) {
+  if (B_use >= 2 && (s->multi_w0_plan.n_batch > 0 || w2_nb > 0)) {
     int idx = 0;
     for (int b = 0; b < s->multi_w0_plan.n_batch; ++b) {
       s->multi_predraft[idx++] = {true, cands[b].req, cands[b].anchor, cands[b].start_pos,
                                   cands[b].guard, B_use, 0, b};
     }
-    if (dual_ok) {
-      for (int b = 0; b < s->multi_w2_plan.n_batch; ++b) {
-        const auto& c = cands[n0 + b];
-        s->multi_predraft[idx++] = {true, c.req, c.anchor, c.start_pos,
-                                    c.guard, B_use, 1, b};
-      }
+    for (int b = 0; b < w2_nb; ++b) {
+      const auto& c = cands[n0 + b];
+      s->multi_predraft[idx++] = {true, c.req, c.anchor, c.start_pos,
+                                  c.guard, B_use, 1, b};
     }
     s->multi_predraft_count = idx;
     s->multi_predraft_w0_seq = w0_seq;
@@ -5422,8 +5431,7 @@ bool propose_standalone_batch(Session* s, const std::vector<DraftReq>& reqs,
   if (n_miss > 0) {
     auto t0 = std::chrono::steady_clock::now();
     const bool dual_ok = (n_miss >= 2 && s->engine2 && s->worker2_thr.joinable() &&
-                          !s->w2_dead.load(std::memory_order_acquire) &&
-                          s->engine2->kv_slots >= s->engine->kv_slots);
+                          !s->w2_dead.load(std::memory_order_acquire));
     bool all_e2_valid = dual_ok;
     if (all_e2_valid) {
       for (int m = (n_miss + 1) / 2; m < n_miss; ++m) {
