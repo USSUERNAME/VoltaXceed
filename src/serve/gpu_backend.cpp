@@ -52,6 +52,7 @@
 #include "multi/multi_engine.h"
 #include "multi/split_plan.h"
 #include "spec/dflash2_bridge.h"
+#include "spec/dflash2_pin.h"
 #include "spec/drafter_file.h"
 #include "spec/lang_guard.h"
 #include "spec/pipeline_caller.h"
@@ -1293,6 +1294,10 @@ class GpuBackend final : public Backend {
     cfg_ = c;
     scfg_ = sc;
     opts_ = eff_opts;
+    if (sc.allow_dflash2 && spec::dflash2::live_enabled()) {
+      dflash2_pin_.dev = spec::dflash2::acquire_replica_draft_device();
+    }
+    spec::dflash2::ScopedPinnedDraftDevice d2_pin_scope(dflash2_pin_.dev);
     const bool auto_multi = has_multi_stages && orig_auto_multi;
     try {
       se_ = spec::internal::make_pipeline_spec(mf, mb, c, sc, opts_);
@@ -2487,6 +2492,7 @@ class GpuBackend final : public Backend {
   bool wake() override {
     if (se_) return true;
     const auto t0 = std::chrono::steady_clock::now();
+    spec::dflash2::ScopedPinnedDraftDevice d2_pin_scope(dflash2_pin_.dev);
     auto next_se = spec::internal::make_pipeline_spec(*mf_, *mb_, cfg_, scfg_, opts_);
     bool next_lent = false;
     next_se->set_device_sampler(scfg_.device_sampler);
@@ -2683,6 +2689,15 @@ class GpuBackend final : public Backend {
     se_->set_slot_lang_guard(slot, on);
   }
 
+  struct PinnedDFlash2Lease {
+    int dev = -1;
+    PinnedDFlash2Lease() = default;
+    PinnedDFlash2Lease(const PinnedDFlash2Lease&) = delete;
+    PinnedDFlash2Lease& operator=(const PinnedDFlash2Lease&) = delete;
+    ~PinnedDFlash2Lease() {
+      if (dev >= 0) spec::dflash2::release_replica_draft_device(dev);
+    }
+  } dflash2_pin_;
   std::unique_ptr<spec::SpecEngine> se_;
   spec::LangGuardMode lg_mode_ = spec::LangGuardMode::Off;
   spec::LangGuardMask lg_mask_;

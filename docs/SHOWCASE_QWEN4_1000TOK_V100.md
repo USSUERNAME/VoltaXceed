@@ -115,8 +115,11 @@ We disclose every hardware, clock, power, cooling, and acceptance parameter tran
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=70
 ninja -C build vx vx-prefill
 
-# 2. Download Qwen4-35B-A3B-KO VTQ-5.1bpw from Hugging Face
+# 2. Download Qwen4-35B-A3B-KO VTQ-5.1bpw (plus the DFlash2-B16 block-diffusion drafter directory in ./models/DFlash2-B16)
 ./build/vx pull karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw --dir ./models/VTQ-5.1bpw --yes
+
+# 3. (Optional) Generate deterministic 16K / 32K long-context token fixtures for Step 4 pure-prefill benchmarking
+python3 ./benchmarks/prompts/qwen4_35b/gen_long_ctx.py
 ```
 
 ### Step 2 — (Optional) Apply `volta-doctor` Per-Card Zero-SBE Safe Unlock
@@ -174,6 +177,9 @@ numactl --physcpubind=40,41,42,43,44,45 --preferred=5 \
 
 ### Step 4 — Reproduce `C = 2, 4, 8, 16` Multi-Request Dual-Replica (`2,357 tok/s` Steady / `2,474 tok/s` Overlap) & `vx-prefill`
 ```bash
+# Clear single-stream dual-drafter env overrides if continuing in the same shell after Step 3
+unset VX_DFLASH2_DEVICE2 VX_DFLASH2_WORKER_CPU VX_DFLASH2_WORKER2_CPU
+
 # Apply verified full-VRAM (12.66 GB/card) safe HBM2 table (/etc/v100-hbm-clock.conf)
 sudo /usr/local/sbin/v100-hbm-clock apply
 

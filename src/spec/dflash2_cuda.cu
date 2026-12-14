@@ -1,5 +1,6 @@
 // Separate fast-compiling CUDA translation unit for DFlash2 tap capture & live 4+1 / 4+2 GPU block-diffusion drafting.
 #include "spec/dflash2_bridge.h"
+#include "spec/dflash2_pin.h"
 #include "spec/solo_lookahead.h"
 #include "spec/dflash2_engine.cuh"
 #include "spec/drafter_file.h"
@@ -914,10 +915,11 @@ struct Session {
   uint64_t total_a1_miss_long_pos = 0;
   uint64_t total_a1_c2_fullacc = 0;
   uint64_t total_a1_spec_used = 0;
-  // Updated by the early worker only, read after wait_worker_idle().
-  unsigned req_arm = 0, req_hit = 0, req_used = 0;
-  unsigned req_short = 0, req_same = 0, req_long = 0, req_case1 = 0;
-  unsigned req_ingest2 = 0;
+  // Updated across worker0 / worker2, read after wait_worker_idle().
+  std::atomic<unsigned> req_arm{0}, req_case1{0}, req_ingest2{0};
+  unsigned req_hit = 0, req_used = 0;
+  unsigned req_short = 0, req_same = 0, req_long = 0;
+  bool owns_pool_lease = false;
   uint64_t total_handoff_deferred = 0;
   // Zero-overhead forensic handoff acceptance audit (bucketed by mtp_len: 0=d<=2, 1=d3, 2=d4, 3=d>=5)
   bool pending_ho_valid = false;
@@ -1418,8 +1420,8 @@ struct Session {
         sp.spec_pos = sp.spec_pos_arr[0];
         sp.spec_root = sp.spec_root_arr[0];
         sp.spec_root2 = sp.spec_root2_arr[0];
-        ++req_arm;
-        req_case1 += (sp.spec_case == 1);
+        req_arm.fetch_add(1, std::memory_order_relaxed);
+        if (sp.spec_case == 1) req_case1.fetch_add(1, std::memory_order_relaxed);
         total_a1_spec_armed.fetch_add(1, std::memory_order_relaxed);
       }
       if (sp.b2_pending) {
@@ -1427,7 +1429,7 @@ struct Session {
         total_a1_spec_armed.fetch_add(1, std::memory_order_relaxed);
       }
     }
-    const bool w2_fallback_b2 = (w2_can_run && !sp.b2_pending && !sp.has_spec &&
+    const bool w2_fallback_b2 = (w2_can_run && !is_dmtp && spec_a1_on && !sp.b2_pending && !sp.has_spec &&
                                  em.n_rows >= 2 && (em.base_pos + em.n_rows + 1 < max_ctx) && em.spec_B >= 2);
     EarlyPlan ep{};
     ep.seq = lseq;
@@ -1476,7 +1478,7 @@ struct Session {
         cmd.do_spec = sp.has_spec;
         cmd.n_spec = sp.n_spec;
         cmd.spec_pos = sp.has_spec ? sp.spec_pos : (em.base_pos + em.n_rows);
-        cmd.spec_root = sp.has_spec ? sp.spec_root : (em.n_rows >= 2 ? (-2 - em.tokens[em.n_rows - 1]) : -1);
+        cmd.spec_root = sp.has_spec ? sp.spec_root : (w2_fallback_b2 ? (-2 - em.tokens[em.n_rows - 1]) : -1);
         std::copy_n(sp.spec_pos_arr, 4, cmd.spec_pos_arr);
         std::copy_n(sp.spec_root_arr, 4, cmd.spec_root_arr);
       }
@@ -1503,27 +1505,28 @@ struct Session {
       }
       d2_spin_sync_stream(engine.get(), "do_early_l45_w0 cudaStreamSynchronize(engine)");
       if (w0_avail && n_w0_batch > 0) {
-        ++w0_attempts;
         if (n_w0_batch == 1) {
           engine->ctx_len = w0_positions[0];
           engine->slot_ctx_len[0] = w0_positions[0];
         }
-        engine->launch_draft_batch_lookahead_async(n_w0_batch, w0_roots, w0_positions, em.spec_B, em.guard_on);
-        d2_spin_sync_stream(engine.get(), "w0 batch alt lookahead");
-        const int M_la = em.spec_B - 1;
-        for (int b = 0; b < n_w0_batch; ++b) {
-          auto& wa = w0_ahead_multi[b];
-          for (int m = 0; m < M_la; ++m) {
-            wa.toks[m] = engine->h_out_toks[b * 32 + m];
-            wa.toks2[m] = engine->h_out_toks[b * 32 + 16 + m];
-            wa.probs[m] = engine->h_out_probs[b * 32 + m];
-            wa.probs2[m] = engine->h_out_probs[b * 32 + 16 + m];
+        if (engine->launch_draft_batch_lookahead_async(n_w0_batch, w0_roots, w0_positions, em.spec_B, em.guard_on)) {
+          ++w0_attempts;
+          d2_spin_sync_stream(engine.get(), "w0 batch alt lookahead");
+          const int M_la = em.spec_B - 1;
+          for (int b = 0; b < n_w0_batch; ++b) {
+            auto& wa = w0_ahead_multi[b];
+            for (int m = 0; m < M_la; ++m) {
+              wa.toks[m] = engine->h_out_toks[b * 32 + m];
+              wa.toks2[m] = engine->h_out_toks[b * 32 + 16 + m];
+              wa.probs[m] = engine->h_out_probs[b * 32 + m];
+              wa.probs2[m] = engine->h_out_probs[b * 32 + 16 + m];
+            }
+            w0_tickets[b] = {lseq, em.req, w0_roots[b], w0_positions[b], em.spec_B, em.guard_on};
           }
-          w0_tickets[b] = {lseq, em.req, w0_roots[b], w0_positions[b], em.spec_B, em.guard_on};
+          w0_n_tickets = n_w0_batch;
+          w0_ahead = w0_ahead_multi[0];
+          w0_ticket = w0_tickets[0];
         }
-        w0_n_tickets = n_w0_batch;
-        w0_ahead = w0_ahead_multi[0];
-        w0_ticket = w0_tickets[0];
       }
     }
 
@@ -1578,7 +1581,8 @@ struct Session {
             spec_results[cmd.early_seq & 1ULL].valid = false;
             engine2->ctx_len = cmd.base_pos;
             engine2->slot_ctx_len[0] = cmd.base_pos;
-            engine2->ingest_context_host(h_stage_early[cmd.slot], cmd.positions, cmd.count); ++req_ingest2;
+            engine2->ingest_context_host(h_stage_early[cmd.slot], cmd.positions, cmd.count);
+            req_ingest2.fetch_add(1, std::memory_order_relaxed);
             int n_eff = cmd.do_spec ? std::clamp(cmd.n_spec, 0, 4) : 0;
             int32_t eff_positions[4] = {-1, -1, -1, -1};
             int32_t eff_roots[4] = {-1, -1, -1, -1};
@@ -1590,7 +1594,7 @@ struct Session {
               const char* e = std::getenv("VX_DFLASH2_B2_TOP2_REACH");
               return (e && *e) ? std::atof(e) : 0.95f;
             }();
-            if (cmd.do_b2_fa && cmd.b2_last_tok >= 0 && cmd.count >= 2 &&
+            if (!is_dmtp && cmd.do_b2_fa && cmd.b2_last_tok >= 0 && cmd.count >= 2 &&
                 cmd.b2_fa_pos + 1 < max_ctx && cmd.spec_B >= 2) {
               const int prev_end = cmd.base_pos + cmd.count;
               engine2->ctx_len = prev_end - 1;
@@ -1647,9 +1651,9 @@ struct Session {
               esp.guard_on = cmd.guard_on;
               std::atomic_thread_fence(std::memory_order_release);
               esp.has_spec = (n_eff > 0);
-              if (n_eff > 0) ++req_arm;
+              if (n_eff > 0) req_arm.fetch_add(1, std::memory_order_relaxed);
               w2_b2_done_seq.store(cmd.early_seq, std::memory_order_release);
-            } else if (n_eff == 0 && cmd.spec_root <= -2 && cmd.count >= 2 && cmd.spec_pos + 1 < max_ctx && cmd.spec_B >= 2) {
+            } else if (!is_dmtp && n_eff == 0 && cmd.spec_root <= -2 && cmd.count >= 2 && cmd.spec_pos + 1 < max_ctx && cmd.spec_B >= 2) {
               const int32_t last_tok = -2 - cmd.spec_root;
               engine2->ctx_len = cmd.base_pos + cmd.count - 1;
               engine2->slot_ctx_len[0] = engine2->ctx_len;
@@ -1672,7 +1676,7 @@ struct Session {
                 esp.guard_on = cmd.guard_on;
                 std::atomic_thread_fence(std::memory_order_release);
                 esp.has_spec = true;
-                ++req_arm;
+                req_arm.fetch_add(1, std::memory_order_relaxed);
                 n_eff = 1;
                 eff_positions[0] = cmd.spec_pos;
                 eff_roots[0] = b2_root;
@@ -1681,36 +1685,39 @@ struct Session {
             } else {
               w2_b2_done_seq.store(cmd.early_seq, std::memory_order_release);
             }
-            if (n_eff > 0 && eff_roots[0] >= 0 && eff_positions[0] > 0 &&
+            if (!is_dmtp && n_eff > 0 && eff_roots[0] >= 0 && eff_positions[0] > 0 &&
                 eff_positions[0] + 1 < max_ctx && cmd.spec_B >= 2) {
               if (n_eff == 1) {
                 engine2->ctx_len = eff_positions[0];
                 engine2->slot_ctx_len[0] = eff_positions[0];
               }
-              engine2->launch_draft_batch_lookahead_async(n_eff, eff_roots, eff_positions, cmd.spec_B, cmd.guard_on);
-              d2_spin_sync_stream(engine2.get(), "worker2 batch draft cudaStreamSynchronize");
-              const int M = cmd.spec_B - 1;
-              const double wms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
-              const int64_t fns = steady_now_ns();
-              for (int b = 0; b < n_eff; ++b) {
-                WorkerResult& sr = spec_results_multi[cmd.early_seq & 1ULL][b];
-                for (int m = 0; m < M; ++m) {
-                  sr.toks[m] = engine2->h_out_toks[b * 32 + m];
-                  sr.toks2[m] = engine2->h_out_toks[b * 32 + 16 + m];
-                  sr.probs[m] = engine2->h_out_probs[b * 32 + m];
-                  sr.probs2[m] = engine2->h_out_probs[b * 32 + 16 + m];
+              if (engine2->launch_draft_batch_lookahead_async(n_eff, eff_roots, eff_positions, cmd.spec_B, cmd.guard_on)) {
+                d2_spin_sync_stream(engine2.get(), "worker2 batch draft cudaStreamSynchronize");
+                const int M = cmd.spec_B - 1;
+                const double wms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
+                const int64_t fns = steady_now_ns();
+                for (int b = 0; b < n_eff; ++b) {
+                  WorkerResult& sr = spec_results_multi[cmd.early_seq & 1ULL][b];
+                  for (int m = 0; m < M; ++m) {
+                    sr.toks[m] = engine2->h_out_toks[b * 32 + m];
+                    sr.toks2[m] = engine2->h_out_toks[b * 32 + 16 + m];
+                    sr.probs[m] = engine2->h_out_probs[b * 32 + m];
+                    sr.probs2[m] = engine2->h_out_probs[b * 32 + 16 + m];
+                  }
+                  sr.B = cmd.spec_B;
+                  sr.req = cmd.req;
+                  sr.root = eff_roots[b];
+                  sr.pos = eff_positions[b];
+                  sr.guard_on = cmd.guard_on;
+                  sr.valid = true;
+                  sr.worker_ms = wms;
+                  sr.finish_ns = fns;
                 }
-                sr.B = cmd.spec_B;
-                sr.req = cmd.req;
-                sr.root = eff_roots[b];
-                sr.pos = eff_positions[b];
-                sr.guard_on = cmd.guard_on;
-                sr.valid = true;
-                sr.worker_ms = wms;
-                sr.finish_ns = fns;
+                spec_results[cmd.early_seq & 1ULL] = spec_results_multi[cmd.early_seq & 1ULL][0];
+                spec_done_seq.store(cmd.early_seq, std::memory_order_release);
+              } else {
+                d2_spin_sync_stream(engine2.get(), "worker2 ingest cudaStreamSynchronize");
               }
-              spec_results[cmd.early_seq & 1ULL] = spec_results_multi[cmd.early_seq & 1ULL][0];
-              spec_done_seq.store(cmd.early_seq, std::memory_order_release);
             } else {
               d2_spin_sync_stream(engine2.get(), "worker2 ingest cudaStreamSynchronize");
             }
@@ -1794,7 +1801,6 @@ struct Session {
         } catch (const std::exception& e) {
           std::fprintf(stderr, "dflash2: worker0 early_l45 error: %s\n", e.what());
           w0_l45_seq = cur_l45;
-          early_spec[cur_l45 & 1ULL].has_spec = false;
           early_failed_seq.store(cur_l45, std::memory_order_release);
           w0_kv_invalidated.store(true, std::memory_order_release);
           if (engine && engine->kv_slots > 1) engine->reset_slot(0);
@@ -1805,7 +1811,6 @@ struct Session {
           early_ingested_seq.store(cur_l45, std::memory_order_release);
         } catch (...) {
           w0_l45_seq = cur_l45;
-          early_spec[cur_l45 & 1ULL].has_spec = false;
           early_failed_seq.store(cur_l45, std::memory_order_release);
           w0_kv_invalidated.store(true, std::memory_order_release);
           if (engine && engine->kv_slots > 1) engine->reset_slot(0);
@@ -2365,6 +2370,113 @@ void on_window_begin(Session* s, int req, const void* d_tap_buf, int base_pos,
   s->wake_worker0();
 }
 
+namespace {
+
+thread_local int g_tls_pinned_draft_dev = -1;
+
+std::vector<int> parse_dflash2_device_env_checked(int ndev) {
+  std::vector<int> dlist;
+  const char* dd = std::getenv("VX_DFLASH2_DEVICE");
+  if (!dd || !*dd) return dlist;
+  const char* p = dd;
+  while (true) {
+    while (*p == ' ' || *p == '\t') ++p;
+    errno = 0;
+    char* endp = nullptr;
+    const long val = std::strtol(p, &endp, 10);
+    if (endp == p || errno == ERANGE) {
+      throw std::runtime_error("dflash2: invalid VX_DFLASH2_DEVICE='" + std::string(dd) + "'");
+    }
+    while (*endp == ' ' || *endp == '\t') ++endp;
+    if (*endp != '\0' && *endp != ',') {
+      throw std::runtime_error("dflash2: invalid VX_DFLASH2_DEVICE='" + std::string(dd) + "'");
+    }
+    if (val < 0 || val >= static_cast<long>(ndev)) {
+      throw std::runtime_error("dflash2: VX_DFLASH2_DEVICE entry " + std::to_string(val) +
+                               " out of range [0, " + std::to_string(ndev) + ")");
+    }
+    dlist.push_back(static_cast<int>(val));
+    if (*endp == '\0') break;
+    p = endp + 1;
+  }
+  return dlist;
+}
+
+struct D2ReplicaPool {
+  std::mutex mu;
+  std::vector<int> dlist;
+  std::vector<int> active;
+  size_t cursor = 0;
+
+  int acquire_locked(const std::vector<int>& cur_dlist) {
+    if (cur_dlist.empty()) return -1;
+    if (dlist != cur_dlist) {
+      dlist = cur_dlist;
+      active.assign(dlist.size(), 0);
+      cursor = 0;
+    }
+    const size_t n = dlist.size();
+    if (n == 1) {
+      ++active[0];
+      return dlist[0];
+    }
+    size_t best = cursor % n;
+    for (size_t k = 1; k < n; ++k) {
+      const size_t idx = (cursor + k) % n;
+      if (active[idx] < active[best]) best = idx;
+    }
+    ++active[best];
+    cursor = (best + 1) % n;
+    return dlist[best];
+  }
+
+  void release_locked(int dev) {
+    if (dev < 0 || dlist.empty() || active.size() != dlist.size()) return;
+    size_t best = dlist.size();
+    for (size_t i = 0; i < dlist.size(); ++i) {
+      if (dlist[i] == dev && active[i] > 0 && (best == dlist.size() || active[i] > active[best])) {
+        best = i;
+      }
+    }
+    if (best < dlist.size()) --active[best];
+  }
+};
+
+D2ReplicaPool& d2_replica_pool() {
+  static D2ReplicaPool pool;
+  return pool;
+}
+
+}  // namespace
+
+int acquire_replica_draft_device() {
+  if (!live_enabled()) return -1;
+  const char* dd = std::getenv("VX_DFLASH2_DEVICE");
+  if (!dd || !*dd) return -1;
+  int ndev = 1;
+  D2_CK(cudaGetDeviceCount(&ndev));
+  const std::vector<int> dlist = parse_dflash2_device_env_checked(ndev);
+  if (dlist.empty()) return -1;
+  auto& pool = d2_replica_pool();
+  std::lock_guard<std::mutex> lk(pool.mu);
+  return pool.acquire_locked(dlist);
+}
+
+void release_replica_draft_device(int draft_device) {
+  if (draft_device < 0) return;
+  auto& pool = d2_replica_pool();
+  std::lock_guard<std::mutex> lk(pool.mu);
+  pool.release_locked(draft_device);
+}
+
+ScopedPinnedDraftDevice::ScopedPinnedDraftDevice(int dev) : prev(g_tls_pinned_draft_dev) {
+  g_tls_pinned_draft_dev = dev;
+}
+
+ScopedPinnedDraftDevice::~ScopedPinnedDraftDevice() {
+  g_tls_pinned_draft_dev = prev;
+}
+
 Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidden_size,
                         int vocab_size, int max_req_slots, int max_context,
                         int target_body_layers) {
@@ -2553,33 +2665,18 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
     // Default to Same-GPU Zero-Copy on target_device (avoids silently touching another GPU during 1x GPU runs
     // and avoids PCIe host bounce during 2x/4x TP+EP). Set VX_DFLASH2_DEVICE=<id> to place on a separate GPU.
     s->draft_device = target_device;
-    if (const char* dd = std::getenv("VX_DFLASH2_DEVICE"); dd && *dd) {
-      std::vector<int> dlist;
-      const char* p = dd;
-      while (true) {
-        while (*p == ' ' || *p == '\t') ++p;
-        errno = 0;
-        char* endp = nullptr;
-        const long val = std::strtol(p, &endp, 10);
-        if (endp == p || errno == ERANGE) {
-          throw std::runtime_error("dflash2: invalid VX_DFLASH2_DEVICE='" + std::string(dd) + "'");
-        }
-        while (*endp == ' ' || *endp == '\t') ++endp;
-        if (*endp != '\0' && *endp != ',') {
-          throw std::runtime_error("dflash2: invalid VX_DFLASH2_DEVICE='" + std::string(dd) + "'");
-        }
-        if (val < 0 || val >= static_cast<long>(ndev)) {
-          throw std::runtime_error("dflash2: VX_DFLASH2_DEVICE entry " + std::to_string(val) +
-                                   " out of range [0, " + std::to_string(ndev) + ")");
-        }
-        dlist.push_back(static_cast<int>(val));
-        if (*endp == '\0') break;
-        p = endp + 1;
+    const std::vector<int> dlist = parse_dflash2_device_env_checked(ndev);
+    if (g_tls_pinned_draft_dev >= 0) {
+      if (g_tls_pinned_draft_dev >= ndev) {
+        throw std::runtime_error("dflash2: pinned draft device " + std::to_string(g_tls_pinned_draft_dev) +
+                                 " out of range [0, " + std::to_string(ndev) + ")");
       }
-      static std::atomic<unsigned> rr_idx{0};
-      s->draft_device = (dlist.size() == 1)
-                            ? dlist[0]
-                            : dlist[rr_idx.fetch_add(1, std::memory_order_relaxed) % dlist.size()];
+      s->draft_device = g_tls_pinned_draft_dev;
+    } else if (!dlist.empty()) {
+      auto& pool = d2_replica_pool();
+      std::lock_guard<std::mutex> lk(pool.mu);
+      s->draft_device = pool.acquire_locked(dlist);
+      s->owns_pool_lease = (s->draft_device >= 0);
     }
     if (const char* d2 = std::getenv("VX_DFLASH2_DEVICE2"); d2 && *d2) {
       const int v2 = std::atoi(d2);
@@ -2943,6 +3040,10 @@ bool destroy_session(Session* s) {
     std::fprintf(stderr, "dflash2: draft_device drain failed during destroy; retaining cross-device DMA buffers\n");
   }
   if (got_prev && prev >= 0) (void)cudaSetDevice(prev);
+  if (drained1 && s->owns_pool_lease && s->draft_device >= 0) {
+    release_replica_draft_device(s->draft_device);
+    s->owns_pool_lease = false;
+  }
   delete s;
   return target_drained;
 }
@@ -2981,7 +3082,9 @@ void reset_req(Session* s, int req) {
       std::fprintf(stderr, "d2round: drafts=%u wait_total_ms=%.4f solo=%u/%u",
                    s->draft_wait_count, s->draft_wait_total, s->w0_hits, s->w0_attempts);
       if (s->engine2) std::fprintf(stderr, " aux_ingest=%u aux_arm=%u aux_hit=%u aux_used=%u aux_c1=%u aux_short=%u aux_same=%u aux_long=%u aux_dead=%d",
-              s->req_ingest2,s->req_arm,s->req_hit,s->req_used,s->req_case1,s->req_short,s->req_same,s->req_long,
+              s->req_ingest2.load(std::memory_order_relaxed), s->req_arm.load(std::memory_order_relaxed),
+              s->req_hit, s->req_used, s->req_case1.load(std::memory_order_relaxed),
+              s->req_short, s->req_same, s->req_long,
               int(s->w2_dead.load(std::memory_order_acquire)));
       for (int r = 1; r <= 16; ++r) {
         if (s->verify_counts[r]) std::fprintf(stderr, " r%d=%u/%.4f", r, s->verify_counts[r], s->verify_totals[r]);
@@ -2993,8 +3096,10 @@ void reset_req(Session* s, int req) {
     for (auto& tk : s->w0_tickets) tk = {};
     s->expected_spec_idx = 0;
     s->w0_pending_a1_pred_idx = 0;
-    s->req_arm = s->req_hit = s->req_used = s->req_case1 = s->req_short = s->req_same = s->req_long = 0;
-    s->req_ingest2 = 0;
+    s->req_arm.store(0, std::memory_order_relaxed);
+    s->req_case1.store(0, std::memory_order_relaxed);
+    s->req_ingest2.store(0, std::memory_order_relaxed);
+    s->req_hit = s->req_used = s->req_short = s->req_same = s->req_long = 0;
     s->w0_hits = s->w0_attempts = s->draft_wait_count = 0;
     s->draft_wait_total = 0;
     std::fill_n(s->verify_counts, 17, 0u);
@@ -3885,15 +3990,16 @@ void on_bonus_token(Session* s, int req, int pos, int32_t token) {
     if (s->engine2 && !s->w2_dead.load(std::memory_order_acquire) && j.early_l45_seq > 0 && token >= 0 &&
         pos + 1 < s->max_ctx && j.block_size >= 2 &&
         ([&]() -> bool {
-          if (s->early_copied_seq.load(std::memory_order_acquire) >= j.early_l45_seq) return true;
           if (s->early_failed_seq.load(std::memory_order_acquire) >= j.early_l45_seq) return false;
+          if (s->early_copied_seq.load(std::memory_order_acquire) >= j.early_l45_seq) return true;
           const auto tec0 = std::chrono::steady_clock::now();
           while (s->early_copied_seq.load(std::memory_order_acquire) < j.early_l45_seq &&
                  s->early_failed_seq.load(std::memory_order_acquire) < j.early_l45_seq) {
             if (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tec0).count() >= 0.35) break;
             cpu_pause();
           }
-          return s->early_copied_seq.load(std::memory_order_acquire) >= j.early_l45_seq;
+          return s->early_failed_seq.load(std::memory_order_acquire) < j.early_l45_seq &&
+                 s->early_copied_seq.load(std::memory_order_acquire) >= j.early_l45_seq;
         })()) {
       const auto& ep = s->early_plan[j.early_l45_seq & 1ULL];
       bool w0_will_hit = false;
@@ -3931,7 +4037,7 @@ void on_bonus_token(Session* s, int req, int pos, int32_t token) {
         }
         w2_ready = (s->w2_b2_done_seq.load(std::memory_order_acquire) >= j.early_l45_seq);
       }
-      if (!w0_will_hit && w2_ready) {
+      if (!w0_will_hit && w2_ready && s->early_failed_seq.load(std::memory_order_acquire) < j.early_l45_seq) {
         const auto& sp = s->early_spec[j.early_l45_seq & 1ULL];
       if (sp.seq == j.early_l45_seq && sp.has_spec && sp.n_spec > 0 &&
           sp.spec_B == j.block_size && sp.guard_on == j.guard_on) {

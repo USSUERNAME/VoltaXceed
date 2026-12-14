@@ -101,7 +101,9 @@ struct HttpServer::Impl {
   std::mutex log_mu;
   std::ofstream log;
 
-  Impl(Api& a, const HttpConfig& cfg) : api(a), c(cfg) {}
+  Impl(Api& a, const HttpConfig& cfg) : api(a), c(cfg) {
+    svr.set_tcp_nodelay(true);
+  }
 
   static std::string sanitize_log_field(std::string_view s) {
     std::string out;

@@ -422,6 +422,7 @@ void Scheduler::loop() {
   for (;;) {
     std::vector<uint64_t> cancels;
     bool sleep_req = false, wake_req = false;
+    uint64_t snap_next_id = 0;
     {
       std::lock_guard lk(mu_);
       while (!inbox_.empty()) {
@@ -433,6 +434,7 @@ void Scheduler::loop() {
       cancels.swap(cancel_ids_);
       std::swap(sleep_req, want_sleep_);
       std::swap(wake_req, want_wake_);
+      snap_next_id = next_id_;
     }
     if (sleep_req) sleep_pending_ = true;
     if (wake_req) sleep_pending_ = false;
@@ -665,7 +667,7 @@ void Scheduler::loop() {
         (static_cast<uint64_t>(n_pf & 0xFFu) << 23) ^
         (static_cast<uint64_t>(cache_.size() & 0xFFu) << 15) ^
         (static_cast<uint64_t>(static_cast<uint32_t>(rx_held) & 0x7FFFu)) ^
-        (next_id_ * 0x9E3779B97F4A7C15ull);
+        (snap_next_id * 0x9E3779B97F4A7C15ull);
     const auto now_st = Clock::now();
     const bool rebuild_json = (!worked || status_sig != last_status_sig || ms_between(last_status_ts, now_st) >= 50.0);
     {
