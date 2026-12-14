@@ -115,8 +115,9 @@ We disclose every hardware, clock, power, cooling, and acceptance parameter tran
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=70
 ninja -C build vx vx-prefill
 
-# 2. Download Qwen4-35B-A3B-KO VTQ-5.1bpw (plus the DFlash2-B16 block-diffusion drafter directory in ./models/DFlash2-B16)
+# 2. Download Qwen4-35B-A3B-KO VTQ-5.1bpw and the Block-16 DFlash2 drafter
 ./build/vx pull karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw --dir ./models/VTQ-5.1bpw --yes
+./build/vx pull qwen4-dflash2-b16 --dir ./models/DFlash2-B16 --yes
 
 # 3. (Optional) Generate deterministic 16K / 32K long-context token fixtures for Step 4 pure-prefill benchmarking
 python3 ./benchmarks/prompts/qwen4_35b/gen_long_ctx.py

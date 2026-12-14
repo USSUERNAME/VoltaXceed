@@ -1,6 +1,6 @@
 # VoltaXceed
 
-**English** · [한국어](README.ko.md) · [**1,000+ tok/s Showcase**](docs/SHOWCASE_QWEN4_1000TOK_V100.md) · [Benchmarks](docs/BENCHMARKS.md) · [Models & Drafters](docs/MODELS.md) · [Precision Modes](docs/PRECISION_MODES.md) · [CLI & Env Reference](docs/CLI_AND_ENV.md) · [Architecture](docs/ARCHITECTURE.md)
+**English** · [한국어](README.ko.md) · [**1,000+ tok/s Showcase**](docs/SHOWCASE_QWEN4_1000TOK_V100.md) · [**Optimal Setup Guide**](docs/OPTIMAL_SETUP_GUIDE.md) · [Benchmarks](docs/BENCHMARKS.md) · [Models & Drafters](docs/MODELS.md) · [Precision Modes](docs/PRECISION_MODES.md) · [CLI & Env Reference](docs/CLI_AND_ENV.md) · [Architecture](docs/ARCHITECTURE.md)
 
 [![Target: NVIDIA Volta sm_70](https://img.shields.io/badge/Target-NVIDIA%20Volta%20sm__70-76B900.svg)](#scope--requirements)
 [![CUDA](https://img.shields.io/badge/CUDA-12.8%20%7C%2012.9-blue.svg)](docs/CLI_AND_ENV.md#1-build-instructions-linux-x86_64--volta-sm_70--cuda-128--129)
@@ -75,6 +75,22 @@ All numbers in both tables below are **directly measured on `VoltaXceed v0.3.2�
 
 ---
 
+## Optimal Real-World Setup Cheat-Sheet (`sm_70` V100)
+
+Choosing the right codec (`VTQ` vs `FITQ`), parallelism (`TP-EP` vs `PP` vs Multi-Replica), and drafter for your exact V100 rig makes a **`1.3×–2.3×` difference** in real-world throughput:
+
+| V100 Hardware | Best `Qwen4-35B-A3B` Pick | Best `Qwen3.8-Flash-Next` (`120B`) Pick | Key Topology & Parallelism Rule |
+| :--- | :--- | :--- | :--- |
+| **`1× V100-16GB`** *(PCIe/SXM2)* | `qwen4-4.2bpw` (`FITQ-4.2` AVX2 offload, `361.9 tok/s`) or `qwen4-vtq-2.2bpw` (`0`-miss VRAM) | `flash-3.4bpw` (`FITQ-3.4` AVX2 offload, `120.1 tok/s`, `>= 96 GB` RAM) | Use **`FITQ`** (`AVX2 int8` CPU lane `||` PCIe) when cold experts stream from RAM; use **`VTQ`** when `100%` of experts fit in VRAM. |
+| **`1× V100-32GB`** | **`qwen4-vtq-4.5bpw`** (`128K` KV) or **`qwen4-vtq-5.1bpw`** | `flash-3.4bpw` (`FITQ-3.4` AVX2 offload) | `100%` All-VRAM `VTQ` Direct-`HMMA.884` + co-resident `DFlash2-B16` (`--stages 0 --lang-guard auto`). |
+| **`2× V100-16GB`** *(Pure PCIe **or** NVLink2)* | **`qwen4-vtq-5.1bpw`** (`--stages 0,1 --parallel tp_ep`) | `FITQ-2.2bpw` / `VTQ-2.2bpw` (`48 GB`: `16+32G`) or `flash-3.4bpw` (`PP-2` offload) | **Even on pure PCIe without NVLink**, run `Qwen4-35B` with **`--stages 0,1 --parallel tp_ep` + `DFlash2-B16`** (much faster than `PP-2`!). |
+| **`4× V100-16GB`** *(64 GB NVLink2)* | **`qwen4-vtq-5.1bpw`** (`C=1`: `TP-EP-4`; `C=8+`: `--stages "0,1;2,3"`) | **`VTQ-3.4bpw`** or **`flash-3.4bpw`** (`55.0 GB` core, `0` miss, `TP-EP-4`) | Stay inside the **`100%` static VRAM cliff** (`3.4bpw` `0`-miss beats `3.7bpw` `98%`-VRAM by `+35%` on `64 GB`). |
+| **`6× V100-16GB`** *(96 GB NVLink2)* | **`qwen4-vtq-5.1bpw`**: `C=1` **`4+2`** (`1,002 tok/s`) · `C=2–16` **`2× 3-GPU` Dual-Replica** (`2,357 tok/s`) | **`VTQ-5.1bpw`** or **`flash-5.1bpw`** (`82.7 GB` core, `100%` All-VRAM) | For `C=2..16` serving, use `--stages "0,1;2,3" --parallel tp_ep` + `VX_DFLASH2_DEVICE=4,5` instead of one 6-GPU group. |
+
+- **Full Copy-Paste Templates (`1×..6×` PCIe/NVLink), Acceptance/Temperature Recipes, NUMA Core Rules & `volta-doctor` Safe-Unlock Checklist**: **[docs/OPTIMAL_SETUP_GUIDE.md](docs/OPTIMAL_SETUP_GUIDE.md)**
+
+---
+
 ## Quickstart
 
 ### 1. Build (Linux `x86_64`, CUDA 12.8 / 12.9, GCC 13–14)
@@ -120,6 +136,7 @@ cmake --build build-volta -j
 | Document | Contents |
 |---|---|
 | **[docs/SHOWCASE_QWEN4_1000TOK_V100.md](docs/SHOWCASE_QWEN4_1000TOK_V100.md)** | `1,002.26 tok/s` single-stream (`886.28` strict lossless) & `2,357 tok/s` `C=16` V100 showcase (`VTQ-5.1bpw` + `volta-doctor` disclosure + step-by-step reproduction) |
+| **[docs/OPTIMAL_SETUP_GUIDE.md](docs/OPTIMAL_SETUP_GUIDE.md)** | Real-world V100 optimal combination guide (`1×–6×` PCIe & NVLink matrices, `VTQ` vs `FITQ`, `TP-EP-2` vs `PP-2`, `C=1` vs `C=16` Multi-Replica, sampling recipes & system tuning) |
 | **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** | Pure stock `877.5 MHz` 9-topology & Strict-vs-Relax tables (Flash-Next & Qwen4), large-sample FITQ-128 KL with 95% CIs, separated `1,053 MHz` OC sweep, and reproduction commands |
 | **[benchmarks/prompts/README.md](benchmarks/prompts/README.md)** | Committed `.tok` / `.json` benchmark prompt suites, `SHA256SUMS.txt`, and `gen_long_ctx.py` |
 | **[docs/MODELS.md](docs/MODELS.md)** | Complete Flash-Next (`karwin7664` HF) & Qwen4-35B-A3B model/drafter catalog (`FITQ`, `NL3`, `NL4`, `T4..Q8_0`, `@embedded`, `mtp.vxd`, `DFlash2`, `DMTP`), 3-tier memory, and `vx fetch-mtp` |

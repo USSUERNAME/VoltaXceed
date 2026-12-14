@@ -335,6 +335,7 @@ vtq_expert_gate_up2_kernel(const exec::WindowHeader* hdr, const uint64_t* cell_p
       p += __shfl_xor_sync(0xFFFFFFFFu, p, 8);
       p += __shfl_xor_sync(0xFFFFFFFFu, p, 16);
       acc[m] += p;
+      __syncwarp();
     }
     __syncthreads();
   }
@@ -1282,6 +1283,7 @@ vtq_hc3_gulop_canon_kernel(const unsigned long long* __restrict__ grp_ptr, const
           v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);
           v += __shfl_xor_sync(0xFFFFFFFFu, v, 16);
           acc0 += v;
+          __syncwarp();
         }
         if (valid && lane == 0) (is_up ? up_out : gate_out)[static_cast<int64_t>(ec) * n_ff + j] = acc0;
       }
@@ -1347,6 +1349,7 @@ vtq_hc3_exp_down_canon_kernel(const unsigned long long* __restrict__ grp_ptr, co
         v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);
         v += __shfl_xor_sync(0xFFFFFFFFu, v, 16);
         acc0 += v;
+        __syncwarp();
       }
       if (valid && lane == 0) dbuf[static_cast<int64_t>(ent_dst[ec]) * n_embd + o] = acc0;
     }
