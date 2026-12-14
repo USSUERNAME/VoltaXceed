@@ -2307,25 +2307,33 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
     fail("vx bench: --out has {} entries but --set has {} entries", out_specs.size(), set_specs.size());
   int total_mismatches = 0;
   for (size_t set_idx = 0; set_idx < set_specs.size(); ++set_idx) {
+  const SchedStats st_base = sched->stats();
   Args a_set = a;
   std::vector<int> cur_parsed_ns = parsed_ns;
   bool cur_has_n = a.has("n") || a.has("concurrency");
   {
     std::string sp = set_specs[set_idx];
-    const size_t at_pos = sp.find('@');
+    std::error_code fs_ec;
+    const bool path_exists_as_is = !sp.empty() && std::filesystem::exists(utf8_path(sp), fs_ec);
+    const size_t at_pos = path_exists_as_is ? std::string::npos : sp.rfind('@');
     if (at_pos != std::string::npos) {
       const std::string n_part = sp.substr(at_pos + 1);
-      sp = sp.substr(0, at_pos);
-      cur_parsed_ns.clear();
-      for (const auto& ns_s : split_by(n_part, ',')) {
-        if (!ns_s.empty()) {
-          const int nv = parse_strict_int(ns_s, "--set@n");
-          if (nv < 1) fail("vx bench: --set@n values must be >= 1, got {}", nv);
-          cur_parsed_ns.push_back(nv);
+      const bool looks_like_n_list =
+          !n_part.empty() &&
+          std::all_of(n_part.begin(), n_part.end(), [](unsigned char c) { return (c >= '0' && c <= '9') || c == ','; });
+      if (looks_like_n_list) {
+        sp = sp.substr(0, at_pos);
+        cur_parsed_ns.clear();
+        for (const auto& ns_s : split_by(n_part, ',')) {
+          if (!ns_s.empty()) {
+            const int nv = parse_strict_int(ns_s, "--set@n");
+            if (nv < 1) fail("vx bench: --set@n values must be >= 1, got {}", nv);
+            cur_parsed_ns.push_back(nv);
+          }
         }
+        if (cur_parsed_ns.empty()) fail("vx bench: --set@n must specify at least one integer >= 1");
+        cur_has_n = true;
       }
-      if (cur_parsed_ns.empty()) fail("vx bench: --set@n must specify at least one integer >= 1");
-      cur_has_n = true;
     }
     if (!sp.empty()) a_set.opt["set"] = sp;
     if (set_specs.size() > 1) std::printf("\n=== [Set %zu/%zu] %s ===\n", set_idx + 1, set_specs.size(), sp.c_str());
@@ -2527,10 +2535,19 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
     report["turns"] = turns;
   }
   const SchedStats st = sched->stats();
-  report["scheduler"] = {{"windows", st.windows}, {"decode_rows", st.decode_rows}, {"prefill_tokens", st.prefill_tokens},
-                         {"reuse_hits", st.reuse_hits}, {"est_window_us", st.est_window_us}, {"est_prefill_us_per_token", st.est_prefill_us_per_token},
-                         {"lane_windows", {st.lane_windows[0], st.lane_windows[1]}},
-                         {"stagger_mode", {st.stagger_mode[0], st.stagger_mode[1], st.stagger_mode[2], st.stagger_mode[3]}}};
+  auto sub_u64 = [](uint64_t cur, uint64_t base) -> uint64_t { return cur >= base ? (cur - base) : 0ULL; };
+  report["scheduler"] = {{"windows", sub_u64(st.windows, st_base.windows)},
+                         {"decode_rows", sub_u64(st.decode_rows, st_base.decode_rows)},
+                         {"prefill_tokens", sub_u64(st.prefill_tokens, st_base.prefill_tokens)},
+                         {"reuse_hits", sub_u64(st.reuse_hits, st_base.reuse_hits)},
+                         {"est_window_us", st.est_window_us},
+                         {"est_prefill_us_per_token", st.est_prefill_us_per_token},
+                         {"lane_windows", {sub_u64(st.lane_windows[0], st_base.lane_windows[0]),
+                                           sub_u64(st.lane_windows[1], st_base.lane_windows[1])}},
+                         {"stagger_mode", {sub_u64(st.stagger_mode[0], st_base.stagger_mode[0]),
+                                           sub_u64(st.stagger_mode[1], st_base.stagger_mode[1]),
+                                           sub_u64(st.stagger_mode[2], st_base.stagger_mode[2]),
+                                           sub_u64(st.stagger_mode[3], st_base.stagger_mode[3])}}};
   report["invariance_mismatches"] = mismatches;
   total_mismatches += mismatches;
   if (!out_specs.empty()) {

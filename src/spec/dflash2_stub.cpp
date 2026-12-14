@@ -28,7 +28,7 @@ void enqueue_tap_final_mixed_plain(int, const float*, int, void*, int, cudaStrea
 
 void on_window_begin(Session*, int, const void*, int, int, const int32_t*, const int*, int32_t, float, bool, bool) {}
 void on_window_begin_multi(Session*, const void*, int) {}
-void on_multi_commit_and_kick(Session*, const void*, const MultiCommitReq*, int, bool, cudaStream_t) {}
+bool on_multi_commit_and_kick(Session*, const void*, const MultiCommitReq*, int, bool, cudaStream_t) { return false; }
 void on_window_disarm(Session*, bool, bool) {}
 void enqueue_l45_signal(Session*, cudaStream_t) {}
 

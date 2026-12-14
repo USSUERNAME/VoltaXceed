@@ -4255,6 +4255,7 @@
         side_d2h_guard.active = true;
       }
       if (dflash2_sess && dflash2_tap_buf) {
+        bool multi_handled = false;
         if (accepted.size() >= 2 && !dflash2::is_dmtp(dflash2_sess) && !dflash2::tap_dump_enabled()) {
           dflash2::MultiCommitReq mreqs[32]{};
           std::vector<dflash2::MultiCommitReq> mreqs_vec;
@@ -4276,10 +4277,13 @@
             mr.bonus_token = mr.has_bonus ? finals[it] : -1;
           }
           if (n_m > 0) {
-            dflash2::on_multi_commit_and_kick(dflash2_sess, dflash2_tap_buf, mp, n_m,
-                                              /*kick_predraft=*/more, st);
+            multi_handled = dflash2::on_multi_commit_and_kick(dflash2_sess, dflash2_tap_buf, mp, n_m,
+                                                              /*kick_predraft=*/more, st);
+          } else {
+            multi_handled = true;
           }
-        } else {
+        }
+        if (!multi_handled) {
           for (size_t it = 0; it < accepted.size(); ++it) {
             const auto& ai = accepted[it];
             if (ai.rows.empty()) continue;

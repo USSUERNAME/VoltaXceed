@@ -1247,7 +1247,7 @@ inline void launch_hc_q8s_impl(
   }
   if constexpr (H_DIM == 2048) {
     init_hc_q8s_mt_carveout(st);
-    if (R > 16 && R <= kQ8sMtMaxRows && vtq_hc_reduce_on(4) && vtq_hc_mt_on()) {
+    if (R > 16 && R <= kQ8sMtMaxRows && slot >= 0 && slot < kQ8sMtSlots && vtq_hc_reduce_on(4) && vtq_hc_mt_on()) {
       if (!pre_ss) {
         hc_ss4_hyp4s_kernel<H_DIM><<<dim3(C_BLKS, static_cast<unsigned>(R)), 256, 0, st>>>(
             hdr, 0, R, slot, hyper, norm, hyp4s);

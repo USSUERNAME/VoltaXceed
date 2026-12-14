@@ -901,6 +901,7 @@ struct Session {
     int32_t start_pos[kMaxBatchReqs] = {};
     int32_t ctx_lens[kMaxBatchReqs] = {};
     int32_t guard_on[kMaxBatchReqs] = {};
+    std::vector<int32_t> topi_buf;
     int32_t* out_topi = nullptr;
     int32_t out_toks[kMaxBatchReqs * 16] = {};
     float out_probs[kMaxBatchReqs * 16] = {};
@@ -4217,11 +4218,22 @@ void on_commit(Session* s, int req, const void* d_tap_buf,
   }
 }
 
-void on_multi_commit_and_kick(Session* s, const void* d_tap_buf,
+bool on_multi_commit_and_kick(Session* s, const void* d_tap_buf,
                               const MultiCommitReq* items, int n_items,
                               bool kick_predraft, cudaStream_t target_stream) {
-  if (!s || !d_tap_buf || !items || n_items <= 0 || !s->engine || s->is_dmtp) return;
+  if (!s || !d_tap_buf || !items || n_items <= 0 || n_items > kMaxBatchReqs ||
+      !s->engine || s->is_dmtp || !s->worker_on || !s->h_multi_ingest_taps) {
+    return false;
+  }
+  int raw_rows = 0;
+  for (int i = 0; i < n_items; ++i) {
+    if (items[i].count > 0) raw_rows += items[i].count;
+  }
+  if (raw_rows <= 0) return true;
+  if (raw_rows > Session::kMultiEarlyMaxRows) return false;
+
   std::lock_guard<std::mutex> lk(s->mu);
+  if (!s->worker_on || !s->h_multi_ingest_taps) return false;
   if (s->staged_commit.valid) s->flush_staged_commit_unlocked();
   s->pending_ho_valid = false;
   s->expected_seq = 0;
@@ -4294,16 +4306,9 @@ void on_multi_commit_and_kick(Session* s, const void* d_tap_buf,
     total_rows += it.count;
   }
 
-  if (total_rows <= 0 || total_rows > Session::kMultiEarlyMaxRows || !s->h_multi_ingest_taps) {
-    // Fallback to per-request on_commit if oversized
-    for (int i = 0; i < n_items; ++i) {
-      const auto& it = items[i];
-      if (it.count <= 0) continue;
-      std::vector<int> dpos(static_cast<size_t>(it.count));
-      for (int j = 0; j < it.count; ++j) dpos[static_cast<size_t>(j)] = it.base_pos + j;
-      on_commit(s, it.req, d_tap_buf, it.rows, dpos.data(), nullptr, it.count, /*is_prefill=*/false, target_stream);
-    }
-    return;
+  if (total_rows <= 0) return true;
+  if (total_rows > Session::kMultiEarlyMaxRows || !s->h_multi_ingest_taps) {
+    return false;
   }
 
   if (have_early_multi && early_multi_src) {
@@ -4480,6 +4485,7 @@ void on_multi_commit_and_kick(Session* s, const void* d_tap_buf,
   }
   s->total_ingest_ms += std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - ti0).count();
+  return true;
 }
 
 void on_bonus_token(Session* s, int req, int pos, int32_t token) {
@@ -5431,15 +5437,15 @@ bool propose_standalone_batch(Session* s, const std::vector<DraftReq>& reqs,
     if (all_e2_valid) {
       const int n0 = (n_miss + 1) / 2;
       const int n1 = n_miss - n0;
-      std::vector<int32_t> topi0, topi1;
+      std::vector<int32_t> topi0;
       if (need_topi) {
         topi0.resize(static_cast<size_t>(n0 * M_per * kTopK));
-        topi1.resize(static_cast<size_t>(n1 * M_per * kTopK));
+        s->multi_w2_plan.topi_buf.resize(static_cast<size_t>(n1 * M_per * kTopK));
       }
       s->multi_w2_plan.do_ingest = false;
       s->multi_w2_plan.n_batch = n1;
       s->multi_w2_plan.B = B;
-      s->multi_w2_plan.out_topi = need_topi ? topi1.data() : nullptr;
+      s->multi_w2_plan.out_topi = need_topi ? s->multi_w2_plan.topi_buf.data() : nullptr;
       s->multi_w2_plan.ok = false;
       for (int k = 0; k < n1; ++k) {
         const int b = miss_b[n0 + k];
@@ -5453,6 +5459,19 @@ bool propose_standalone_batch(Session* s, const std::vector<DraftReq>& reqs,
       cmd2.kind = 3;
       s->push_w2_cmd(cmd2);
       const uint64_t w2_tgt = s->w2_submitted_seq;
+      struct W2WaitGuard {
+        Session* sess = nullptr;
+        uint64_t tgt = 0;
+        void wait() noexcept {
+          if (!sess) return;
+          while (!sess->w2_dead.load(std::memory_order_acquire) &&
+                 sess->w2_done_seq.load(std::memory_order_acquire) < tgt) {
+            cpu_pause();
+          }
+          sess = nullptr;
+        }
+        ~W2WaitGuard() { wait(); }
+      } w2_wait_guard{s, w2_tgt};
       ++s->total_dual_shard_batches;
 
       int32_t sl0[kMaxBatchReqs], an0[kMaxBatchReqs], sp0[kMaxBatchReqs], cl0[kMaxBatchReqs], gd0[kMaxBatchReqs];
@@ -5468,10 +5487,7 @@ bool propose_standalone_batch(Session* s, const std::vector<DraftReq>& reqs,
         ok0 = s->engine->draft_batch_standalone(n0, sl0, an0, sp0, cl0, B, tk0, pr0, gd0,
                                                 need_topi ? topi0.data() : nullptr, atk0, apr0);
       }
-      while (!s->w2_dead.load(std::memory_order_acquire) &&
-             s->w2_done_seq.load(std::memory_order_acquire) < w2_tgt) {
-        cpu_pause();
-      }
+      w2_wait_guard.wait();
       const bool ok1 = (!s->w2_dead.load(std::memory_order_acquire) && s->multi_w2_plan.ok);
       ran_ok = ok0 && ok1;
       if (ran_ok) {
@@ -5495,7 +5511,7 @@ bool propose_standalone_batch(Session* s, const std::vector<DraftReq>& reqs,
           std::memcpy(raw_alt_probs + b * 16, s->multi_w2_plan.out_alt_probs + k * 16, 16 * sizeof(float));
           if (need_topi) {
             std::memcpy(raw_topi.data() + static_cast<size_t>(b * M_per * kTopK),
-                        topi1.data() + static_cast<size_t>(k * M_per * kTopK),
+                        s->multi_w2_plan.topi_buf.data() + static_cast<size_t>(k * M_per * kTopK),
                         static_cast<size_t>(M_per * kTopK) * sizeof(int32_t));
           }
         }

@@ -2,6 +2,9 @@
 #include "gpu/arch_policy.cuh"
 #include "gpu/kv_page_pool.h"
 #include "arch_decode_hooks.cuh"
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <xmmintrin.h>
+#endif
 
 namespace vx::gpu {
 using namespace vx::kern;
@@ -3204,14 +3207,24 @@ struct Engine::Impl {
     a.epi = epi;
     a.flags = pb.flags;
     static const bool env_pf_hi = [] { const char* v = std::getenv("VX_PF_HI"); return v && *v && std::atoi(v) != 0; }();
-    const bool pf_hi_req = (cfg.sel.has_opt_in("pf_hi") || cfg.sel.has_opt_in("pf-hi")) &&
-                           !cfg.sel.has_disable("pf_hi") && !cfg.sel.has_disable("pf_gemm_hi");
-    const Entry* pe_hi = pf_hi_req ? reg.find("pf_gemm_hi", w.type, 2048, cfg.card, cfg.sel) : nullptr;
     static const bool env_pf_hi_d64 = [] { const char* v = std::getenv("VX_PF_HI_DENSE64"); return (!v || !*v) ? true : (std::atoi(v) != 0); }();
-    const bool auto_pf_hi_d64 = env_pf_hi_d64 && R >= 64 && w.nrows < 32768 &&
+    const bool pf_hi_dis = cfg.sel.has_disable("pf_hi") || cfg.sel.has_disable("pf-hi") || cfg.sel.has_disable("pf_gemm_hi");
+    const bool pf_hi_req = (cfg.sel.has_opt_in("pf_hi") || cfg.sel.has_opt_in("pf-hi")) && !pf_hi_dis;
+    const bool auto_pf_hi_d64 = !pf_hi_dis && env_pf_hi_d64 && R >= 64 && w.nrows < 32768 &&
                                 !cfg.sel.verify && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance;
-    const bool use_pf_hi = (pe_hi != nullptr) || auto_pf_hi_d64 ||
-                           (env_pf_hi && !cfg.sel.verify && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance);
+    const bool want_pf_hi = pf_hi_req || auto_pf_hi_d64 ||
+                            (!pf_hi_dis && env_pf_hi && !cfg.sel.verify && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance);
+    const Entry* pe_hi = nullptr;
+    if (want_pf_hi) {
+      if (pf_hi_req) {
+        pe_hi = reg.find("pf_gemm_hi", w.type, 2048, cfg.card, cfg.sel);
+      } else {
+        Selection sel_hi = cfg.sel;
+        sel_hi.opt_in.push_back("pf_hi");
+        pe_hi = reg.find("pf_gemm_hi", w.type, 2048, cfg.card, sel_hi);
+      }
+    }
+    const bool use_pf_hi = (pe_hi != nullptr);
     a.hilo = use_pf_hi ? 0 : 1;
     bool f32_tc_ok = false;
     if (w.type == T_F32) {
@@ -3238,6 +3251,9 @@ struct Engine::Impl {
       used[{"pf_gemm_hilo", impl_used, T_F32}][R] = gr;
     } else if (use_pf_hi && pe_hi) {
       used[{"pf_gemm_hi", pe_hi->impl, w.type}][R] = pe_hi->grade(2048);
+      if (pe_hi->grade(2048) == Precision::Lossy) {
+        record_lossy(pf_hi_req ? "pf-hi (opt-in)" : "pf-hi-dense64");
+      }
     } else if (const Entry* pe = reg.find("pf_gemm_hilo", w.type, 2048, cfg.card, cfg.sel)) {
       used[{"pf_gemm_hilo", pe->impl, w.type}][R] = pe->grade(2048);
     }
@@ -4586,7 +4602,11 @@ struct Engine::Impl {
     const size_t n_ids = ids.size();
     for (size_t k = 0; k < n_ids; ++k) {
       if (k + 8 < n_ids) {
+#if defined(__GNUC__) || defined(__clang__)
         __builtin_prefetch(ple_tab + static_cast<uint64_t>(ids[k + 8]) * ple_row_bytes, 0, 1);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+        _mm_prefetch(reinterpret_cast<const char*>(ple_tab + static_cast<uint64_t>(ids[k + 8]) * ple_row_bytes), _MM_HINT_T2);
+#endif
       }
       std::memcpy(dst[k], ple_tab + static_cast<uint64_t>(ids[k]) * ple_row_bytes, static_cast<size_t>(ple_row_bytes));
     }

@@ -2578,7 +2578,7 @@ __global__ void __launch_bounds__(288) tp_ll16_allreduce_3peer_inject_ss4_kernel
     if (__syncthreads_or(timed_out)) return;
     if (tid < 256) {
       const int i = c_blk * 256 + tid;
-      const float val = ybuf[static_cast<size_t>(r) * H_DIM + i];
+      const float val = __half2float(__float2half_rn(ybuf[static_cast<size_t>(r) * H_DIM + i]));
       float acc = 0.f;
 #pragma unroll
       for (int p = 0; p < WORLD; ++p) {
@@ -2794,7 +2794,7 @@ __global__ void __launch_bounds__(288) tp_ll16_allreduce_3peer_moe_inject_ss4_ke
     }
     if (__syncthreads_or(timed_out)) return;
     if (tid < 256) {
-      const float part = self_f[idx];
+      const float part = __half2float(__float2half_rn(self_f[idx]));
       float acc = 0.f;
 #pragma unroll
       for (int p = 0; p < WORLD; ++p) {
@@ -2933,8 +2933,10 @@ __global__ void __launch_bounds__(256, 3) tp_ll16_rsag_inject_ss4_kernel(
     }
     if (__syncthreads_or(timed_out)) return;
 
-    const float acc0 = self_f[static_cast<size_t>(r) * SLICE + tid] + sh_p[0][tid] + sh_p[1][tid] + sh_p[2][tid];
-    const float acc1 = self_f[static_cast<size_t>(r) * SLICE + 256 + tid] + sh_p[0][256 + tid] + sh_p[1][256 + tid] + sh_p[2][256 + tid];
+    const float acc0 = __half2float(__float2half_rn(
+        self_f[static_cast<size_t>(r) * SLICE + tid] + sh_p[0][tid] + sh_p[1][tid] + sh_p[2][tid]));
+    const float acc1 = __half2float(__float2half_rn(
+        self_f[static_cast<size_t>(r) * SLICE + 256 + tid] + sh_p[0][256 + tid] + sh_p[1][256 + tid] + sh_p[2][256 + tid]));
     __syncthreads();
     sh_p[0][tid]       = acc0;
     sh_p[0][256 + tid] = acc1;
@@ -3167,8 +3169,10 @@ __global__ void __launch_bounds__(256, 3) tp_ll16_rsag_moe_inject_ss4_kernel(
     }
     if (__syncthreads_or(timed_out)) return;
 
-    float acc0 = self_f[static_cast<size_t>(r) * SLICE + tid] + sh_p[0][tid] + sh_p[1][tid] + sh_p[2][tid];
-    float acc1 = self_f[static_cast<size_t>(r) * SLICE + 256 + tid] + sh_p[0][256 + tid] + sh_p[1][256 + tid] + sh_p[2][256 + tid];
+    float acc0 = __half2float(__float2half_rn(
+        self_f[static_cast<size_t>(r) * SLICE + tid] + sh_p[0][tid] + sh_p[1][tid] + sh_p[2][tid]));
+    float acc1 = __half2float(__float2half_rn(
+        self_f[static_cast<size_t>(r) * SLICE + 256 + tid] + sh_p[0][256 + tid] + sh_p[1][256 + tid] + sh_p[2][256 + tid]));
     __syncthreads();
     sh_p[0][tid]       = acc0;
     sh_p[0][256 + tid] = acc1;
@@ -5069,22 +5073,41 @@ void tp_push_allreduce_hc_mix(Engine::Impl& e, const exec::WindowHeader* hdr, in
   e.ck();
 }
 
+enum class TpLl16FastMode { None, Eager4, ThreePeer, Rsag };
+
+inline TpLl16FastMode select_tp_ll16_fast_mode(const Engine::Impl& e, const Stage* s, int R, bool is_moe) {
+  if (!tp_vtq_eager() || !tp_ll16_4peer_mesh_ready(s) || e.D.H != 2048 || e.D.HC != 4)
+    return TpLl16FastMode::None;
+  if (is_moe && e.D.n_used != 8)
+    return TpLl16FastMode::None;
+  const bool allow_fp16_ar = (e.cfg.sel.mode == Mode::Default &&
+                              !e.cfg.sel.require_batch_invariance && !e.cfg.sel.verify);
+  if (tp_ll16_3peer_on()) {
+    if (R >= 64 && allow_fp16_ar && tp_ll16_rsag_on())
+      return TpLl16FastMode::Rsag;
+    // 3-peer uses exact FP32 packets for R <= 60 (8*R <= 480) and symmetric FP16 packets for R > 60.
+    if (R <= 60 || allow_fp16_ar)
+      return TpLl16FastMode::ThreePeer;
+  }
+  return TpLl16FastMode::Eager4;
+}
+
 void tp_push_allreduce_inject(Engine::Impl& e, const exec::WindowHeader* hdr, int sync_id, int R,
                               const float* ybuf, const float* inj, float* hyper, cudaStream_t st) {
   Stage* s = stage_of(e);
   if (!s || !s->tp_ep) fail("s7: tp_push_allreduce_inject on non-tp_ep engine");
   if (R <= 0 || R > s->rows_cap) fail("s7: tp_push_allreduce_inject R={} exceeds rows_cap={}", R, s->rows_cap);
   if (tp_ll16_enabled(s, R)) {
-    if (tp_vtq_eager() && tp_ll16_4peer_mesh_ready(s) && e.D.H == 2048 && e.D.HC == 4 && tp_ll16_3peer_on()) {
-      const bool rsag_ok = R >= 64 && tp_ll16_rsag_on() && e.cfg.sel.mode == Mode::Default &&
-                           !e.cfg.sel.require_batch_invariance && !e.cfg.sel.verify;
-      if (rsag_ok) {
-        tp_ll16_rsag_inject_ss4_kernel<2048, 80, false><<<tp_ll16_rsag_grid(R), 256, 0, st>>>(
-            hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, nullptr, nullptr, 0);
-      } else {
-        tp_ll16_allreduce_3peer_inject_ss4_kernel<2048, 48, false><<<std::min(8 * R, 480), 288, 0, st>>>(
-            hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, nullptr, nullptr, 0);
-      }
+    const TpLl16FastMode fm = select_tp_ll16_fast_mode(e, s, R, /*is_moe=*/false);
+    if (fm == TpLl16FastMode::Rsag) {
+      tp_ll16_rsag_inject_ss4_kernel<2048, 80, false><<<tp_ll16_rsag_grid(R), 256, 0, st>>>(
+          hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, nullptr, nullptr, 0);
+      e.ck();
+      return;
+    }
+    if (fm == TpLl16FastMode::ThreePeer) {
+      tp_ll16_allreduce_3peer_inject_ss4_kernel<2048, 48, false><<<std::min(8 * R, 480), 288, 0, st>>>(
+          hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, nullptr, nullptr, 0);
       e.ck();
       return;
     }
@@ -5132,16 +5155,16 @@ void tp_push_allreduce_moe_inject(Engine::Impl& e, const exec::WindowHeader* hdr
   if (!s || !s->tp_ep) fail("s7: tp_push_allreduce_moe_inject on non-tp_ep engine");
   if (R <= 0 || R > s->rows_cap) fail("s7: tp_push_allreduce_moe_inject R={} exceeds rows_cap={}", R, s->rows_cap);
   if (tp_ll16_enabled(s, R)) {
-    if (tp_vtq_eager() && tp_ll16_4peer_mesh_ready(s) && e.D.H == 2048 && e.D.HC == 4 && e.D.n_used == 8 && tp_ll16_3peer_on()) {
-      const bool rsag_ok = R >= 64 && tp_ll16_rsag_on() && e.cfg.sel.mode == Mode::Default &&
-                           !e.cfg.sel.require_batch_invariance && !e.cfg.sel.verify;
-      if (rsag_ok) {
-        tp_ll16_rsag_moe_inject_ss4_kernel<2048, 80, false><<<tp_ll16_rsag_grid(R), 256, 0, st>>>(
-            hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, s->stamps_dev, hyper, nullptr, nullptr, 0);
-      } else {
-        tp_ll16_allreduce_3peer_moe_inject_ss4_kernel<2048, 48, false><<<std::min(8 * R, 480), 288, 0, st>>>(
-            hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, s->stamps_dev, hyper, nullptr, nullptr, 0);
-      }
+    const TpLl16FastMode fm = select_tp_ll16_fast_mode(e, s, R, /*is_moe=*/true);
+    if (fm == TpLl16FastMode::Rsag) {
+      tp_ll16_rsag_moe_inject_ss4_kernel<2048, 80, false><<<tp_ll16_rsag_grid(R), 256, 0, st>>>(
+          hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, s->stamps_dev, hyper, nullptr, nullptr, 0);
+      e.ck();
+      return;
+    }
+    if (fm == TpLl16FastMode::ThreePeer) {
+      tp_ll16_allreduce_3peer_moe_inject_ss4_kernel<2048, 48, false><<<std::min(8 * R, 480), 288, 0, st>>>(
+          hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, s->stamps_dev, hyper, nullptr, nullptr, 0);
       e.ck();
       return;
     }
@@ -5212,21 +5235,21 @@ bool tp_push_allreduce_inject_hcnorm(Engine::Impl& e, const exec::WindowHeader* 
           if (w2) {
             s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::Ll16Base2);
             tp_ll16_allreduce_inject_ss4_kernel<2048, 2><<<g8_256, 256, 0, st>>>(hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
-          } else if (tp_vtq_eager() && tp_ll16_4peer_mesh_ready(s) && tp_ll16_3peer_on()) {
-            s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::Ll16ThreePeer);
-            const bool rsag_ok = R >= 64 && tp_ll16_rsag_on() && e.cfg.sel.mode == Mode::Default &&
-                                 !e.cfg.sel.require_batch_invariance && !e.cfg.sel.verify;
-            if (rsag_ok) {
-              tp_ll16_rsag_inject_ss4_kernel<2048, 80, true><<<tp_ll16_rsag_grid(R), 256, 0, st>>>(hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
-            } else {
-              tp_ll16_allreduce_3peer_inject_ss4_kernel<2048, 48, true><<<g8_288, 288, 0, st>>>(hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
-            }
-          } else if (tp_vtq_eager() && tp_ll16_4peer_mesh_ready(s)) {
-            s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::Ll16Eager4);
-            tp_ll16_allreduce_inject_ss4_kernel<2048, 4, true><<<g8_256, 256, 0, st>>>(hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
           } else {
-            s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::Ll16Base4);
-            tp_ll16_allreduce_inject_ss4_kernel<2048, 4><<<g8_256, 256, 0, st>>>(hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
+            const TpLl16FastMode fm = select_tp_ll16_fast_mode(e, s, R, /*is_moe=*/false);
+            if (fm == TpLl16FastMode::Rsag) {
+              s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::Ll16ThreePeer);
+              tp_ll16_rsag_inject_ss4_kernel<2048, 80, true><<<tp_ll16_rsag_grid(R), 256, 0, st>>>(hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
+            } else if (fm == TpLl16FastMode::ThreePeer) {
+              s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::Ll16ThreePeer);
+              tp_ll16_allreduce_3peer_inject_ss4_kernel<2048, 48, true><<<g8_288, 288, 0, st>>>(hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
+            } else if (fm == TpLl16FastMode::Eager4) {
+              s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::Ll16Eager4);
+              tp_ll16_allreduce_inject_ss4_kernel<2048, 4, true><<<g8_256, 256, 0, st>>>(hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
+            } else {
+              s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::Ll16Base4);
+              tp_ll16_allreduce_inject_ss4_kernel<2048, 4><<<g8_256, 256, 0, st>>>(hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
+            }
           }
         } else {
           if (w2) {
@@ -5310,21 +5333,21 @@ bool tp_push_allreduce_moe_inject_hcnorm(Engine::Impl& e, const exec::WindowHead
           if (w2) {
             s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::Ll16Base2);
             tp_ll16_allreduce_moe_inject_ss4_kernel<2048, 2><<<g8_256, 256, 0, st>>>(hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, e.D.n_used, s->stamps_dev, hyper, next_nw, xn, ss_slot);
-          } else if (tp_vtq_eager() && tp_ll16_4peer_mesh_ready(s) && e.D.n_used == 8 && tp_ll16_3peer_on()) {
-            s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::Ll16ThreePeer);
-            const bool rsag_ok = R >= 64 && tp_ll16_rsag_on() && e.cfg.sel.mode == Mode::Default &&
-                                 !e.cfg.sel.require_batch_invariance && !e.cfg.sel.verify;
-            if (rsag_ok) {
-              tp_ll16_rsag_moe_inject_ss4_kernel<2048, 80, true><<<tp_ll16_rsag_grid(R), 256, 0, st>>>(hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
-            } else {
-              tp_ll16_allreduce_3peer_moe_inject_ss4_kernel<2048, 48, true><<<g8_288, 288, 0, st>>>(hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
-            }
-          } else if (tp_vtq_eager() && tp_ll16_4peer_mesh_ready(s) && e.D.n_used == 8) {
-            s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::Ll16Eager4);
-            tp_ll16_allreduce_moe_inject_ss4_kernel<2048, 4, true><<<g8_256, 256, 0, st>>>(hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, e.D.n_used, s->stamps_dev, hyper, next_nw, xn, ss_slot);
           } else {
-            s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::Ll16Base4);
-            tp_ll16_allreduce_moe_inject_ss4_kernel<2048, 4><<<g8_256, 256, 0, st>>>(hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, e.D.n_used, s->stamps_dev, hyper, next_nw, xn, ss_slot);
+            const TpLl16FastMode fm = select_tp_ll16_fast_mode(e, s, R, /*is_moe=*/true);
+            if (fm == TpLl16FastMode::Rsag) {
+              s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::Ll16ThreePeer);
+              tp_ll16_rsag_moe_inject_ss4_kernel<2048, 80, true><<<tp_ll16_rsag_grid(R), 256, 0, st>>>(hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
+            } else if (fm == TpLl16FastMode::ThreePeer) {
+              s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::Ll16ThreePeer);
+              tp_ll16_allreduce_3peer_moe_inject_ss4_kernel<2048, 48, true><<<g8_288, 288, 0, st>>>(hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
+            } else if (fm == TpLl16FastMode::Eager4) {
+              s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::Ll16Eager4);
+              tp_ll16_allreduce_moe_inject_ss4_kernel<2048, 4, true><<<g8_256, 256, 0, st>>>(hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, e.D.n_used, s->stamps_dev, hyper, next_nw, xn, ss_slot);
+            } else {
+              s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::Ll16Base4);
+              tp_ll16_allreduce_moe_inject_ss4_kernel<2048, 4><<<g8_256, 256, 0, st>>>(hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, e.D.n_used, s->stamps_dev, hyper, next_nw, xn, ss_slot);
+            }
           }
         } else {
           if (w2) {

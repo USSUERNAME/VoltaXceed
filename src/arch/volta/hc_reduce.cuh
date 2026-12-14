@@ -650,7 +650,8 @@ inline void vtq_hc_reduce_mt_launch(
     const float* hyp, float* t320, int ldt, float* inj, float* mixed,
     bool ffn, bool clear, bool inject, cudaStream_t st, bool allow_hi_only = false) {
   init_hc_q8s_mt_carveout(st);
-  const int slot_mt = (slot >= 0 && slot < kQ8sMtSlots) ? slot : (slot & 1);
+  if (slot < 0 || slot >= kQ8sMtSlots) return;
+  const int slot_mt = slot;
   const unsigned act_tiles_host = static_cast<unsigned>((R + 15) >> 4);
   const unsigned nblocks = static_cast<unsigned>(128 + (inject ? 16 : 0));
   if (allow_hi_only && vtq_hc_mt_hi_on()) {
