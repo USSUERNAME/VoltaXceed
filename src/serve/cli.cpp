@@ -2319,7 +2319,9 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
     dst.est_prefill_us_per_token = cur.est_prefill_us_per_token;
     dst.lane_windows[0] += sub(cur.lane_windows[0], base.lane_windows[0]);
     dst.lane_windows[1] += sub(cur.lane_windows[1], base.lane_windows[1]);
-    for (int sm = 0; sm < 4; ++sm) dst.stagger_mode[sm] += sub(cur.stagger_mode[sm], base.stagger_mode[sm]);
+    for (int sm = 0; sm < 4; ++sm) {
+      if (cur.stagger_mode[sm] >= 0) dst.stagger_mode[sm] = cur.stagger_mode[sm];
+    }
   };
   Args a_set = a;
   std::vector<int> cur_parsed_ns = parsed_ns;

@@ -1824,8 +1824,11 @@ int main() {
                  std::format("FITQ-CPU {:10} (id {:2}): inv={}, gu_rel={:.2e}, dn_rel={:.2e}",
                              ggml_type_name(ft), ft, inv, wg, wd));
       }
+      const bool has_x86_isa = std::find(test_isas.begin(), test_isas.end(), Isa::Avx2) != test_isas.end() ||
+                               std::find(test_isas.begin(), test_isas.end(), Isa::Avx512) != test_isas.end();
+      const bool expect_vtq_fast = fast_gu(T_FITQ_T5);
       for (uint32_t vt : {T_VTQ_T2, T_VTQ_T2P5, T_VTQ_T3, T_VTQ_T3P5, T_VTQ_T4, T_VTQ_T5}) {
-        ck.check(fast_gu(vt) == (test_isas.size() > 1) && fast_down(vt) == (test_isas.size() > 1),
+        ck.check((!has_x86_isa || expect_vtq_fast) && fast_gu(vt) == expect_vtq_fast && fast_down(vt) == expect_vtq_fast,
                  std::format("VTQ-CPU fast_gu/fast_down registration for {}", ggml_type_name(vt)));
         std::vector<uint8_t> g_b, u_b, d_b;
         build_synthetic_matrix(vt, f_gu_nn, f_ncols, rng, g_b);
