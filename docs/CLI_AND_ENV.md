@@ -91,7 +91,7 @@ Run `./build-volta/vx env [--json -]` to inspect this exact 63-variable public r
 | **`VX_PP_LANES`** | `1` *(auto-probed)* | Async 2-lane `PP` concurrent serving (`0` = disable; OFF in `reproducible`/`exact`). |
 | **`VX_L1_PW`** | `auto` | Multi-GPU L1 Pipeline Wavefront overlap (`0` = serialized stages, `1` = overlapped wavefront). |
 | **`VX_TP_LL16`** | `1` | Verified-NVLink LL16 low-latency AllReduce for `TP+EP` decode windows (`0` falls back to the legacy AllReduce path). |
-| **`VX_VTQ_LL16_EAGER`** / **`VX_VTQ_LL16_3PEER`** | `1` / `1` | Enables eager peer-read and dedicated 3-peer-warp (`288`-thread) NVLink2 `LL16` `SS4` AllReduce on verified 4-GPU full-mesh `TP+EP` cliques (`H = 2048`, `1 <= R <= 16`; cleanly falls back on `1`/`2`/`3` GPUs, PCIe, or `R > 16`; `0` disables). |
+| **`VX_VTQ_LL16_EAGER`** / **`VX_VTQ_LL16_3PEER`** | `1` / `1` | Enables eager peer-read (`256`-thread) and dedicated 3-peer-warp (`288`-thread, requires `VX_VTQ_LL16_EAGER=1`) NVLink2 `LL16` `SS4` AllReduce on verified 4-GPU full-mesh `TP+EP` cliques (`H = 2048`, `1 <= R <= 16`; `VX_VTQ_LL16_3PEER=0` selects `256`-thread eager `LL16`, `VX_VTQ_LL16_EAGER=0` selects baseline `LL16`, and `1`/`2`/`3` GPUs, PCIe, or `R > 16` fall back automatically). |
 | **`VX_TP_HOST_FP16`** | `0` | Pure-PCIe Host-L3 AllReduce wire precision (`0` = lossless FP32 default; `2` = FP16 D2H/FP32 H2D; `1` = Full FP16 wire). |
 | **`VX_DENSE_Q8S`** | `1` (`sm_70`) | Enables Volta `sm_70` global dense `Q8S` lane-repacked GEMV weights (`0` keeps raw `Q8_0` layout). |
 | **`VX_FITQ_SP`** | `1` (`sm_70`) | Enables Volta `sm_70` `FITQ-SP` split-plane zero-SMEM MoE routed-expert kernels (`0` falls back to canonical SMEM kernels). |

@@ -1635,6 +1635,9 @@ struct SpecEngine::Impl {
     e.after_capture_upload = [](gpu::Engine::Impl& eng) {
       if (eng.cfg.spec_stage && eng.cfg.spec_stage->state) eng.cfg.spec_stage->state->upload_graphs();
     };
+    e.recapture_spec_graphs = [](gpu::Engine::Impl& eng) {
+      if (eng.cfg.spec_stage && eng.cfg.spec_stage->state) eng.cfg.spec_stage->state->recapture_attached_graphs();
+    };
     if (mtp && E->cfg.sel.mode == Mode::Default && !E->cfg.sel.require_batch_invariance) {
       static const int mtp_win_tok = [] {
         const char* s = std::getenv("VX_PF_MTP_WINDOW");
@@ -1642,8 +1645,10 @@ struct SpecEngine::Impl {
       }();
       mp.window_blocks = mtp_win_tok > 0 ? (mtp_win_tok / D.ix_ratio) : 0;
     }
-    capture();  // attached mode captures MTP (+ short Tree variants when VX_S7_OPT=1); main Tree uses Engine's Step table
-    if (!vx_s7_opt_on()) E->after_capture();  // when VX_S7_OPT=1, finish_load() calls after_capture() after capture_graphs()
+    if (!gpu::s7track::tp_ep_awaiting_peer_links(e)) {
+      capture();  // attached mode captures MTP (+ short Tree variants when VX_S7_OPT=1); main Tree uses Engine's Step table
+      if (!vx_s7_opt_on()) E->after_capture();  // when VX_S7_OPT=1, finish_load() calls after_capture() after capture_graphs()
+    }
     e.ledger_extra("s2 preallocated stage (already outside free VRAM)", bytes);
   }
 

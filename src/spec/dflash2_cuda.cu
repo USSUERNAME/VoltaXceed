@@ -2639,8 +2639,14 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
   if (const char* sf = std::getenv("VX_DFLASH2_SUFFIX"); sf && *sf) s->use_suffix = (std::atoi(sf) != 0);
   bool solo_explicit = false;
   if (const char* sl = std::getenv("VX_DFLASH2_SOLO_LOOKAHEAD"); sl && *sl) {
-    s->solo_lookahead = (std::atoi(sl) != 0);
-    solo_explicit = true;
+    std::string sl_s(sl);
+    for (char& ch : sl_s) {
+      if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    }
+    if (sl_s != "auto") {
+      s->solo_lookahead = (std::atoi(sl) != 0);
+      solo_explicit = true;
+    }
   }
   s->solo_min_p = parse_env_f("VX_DFLASH2_SOLO_MIN_P", s->solo_min_p, 0.0f, 1.0f);
   s->r16_fa_reach = parse_env_f("VX_DFLASH2_R16_FA_REACH", s->r16_fa_reach, 0.0f, 1.0f);

@@ -31,6 +31,7 @@ void tp_push_gather_logits(Engine::Impl& e, const exec::WindowHeader* hdr, int s
                            float* dst_logits, int use_s2, cudaStream_t st);
 bool tp_mtp_top1_supported(const Engine::Impl& e);
 bool tp_main_argmax_supported(const Engine::Impl& e);
+bool tp_ep_awaiting_peer_links(const Engine::Impl& e);
 void tp_push_mtp_top1(Engine::Impl& e, const exec::WindowHeader* hdr, int sync_id, int R,
                       const float* logits_local, int head_off, int head_nrows, const int32_t* vocab_ids,
                       int32_t* out_tok, float* out_p, cudaStream_t st);
@@ -277,6 +278,7 @@ struct Engine::Impl {
   void (*before_stage)(Impl&) = nullptr;      // optional pre-staging hook before fill_inputs increments epoch
   void (*before_sync)(Impl&) = nullptr;       // S7+S2: finish deferred host work before stream sync in end_run
   void (*after_capture_upload)(Impl&) = nullptr;
+  void (*recapture_spec_graphs)(Impl&) = nullptr;
   exec::RequestSlot* d_slots = nullptr;
   uint32_t epoch = 0;
   bool s7_wavefront = false;
@@ -1919,13 +1921,16 @@ struct Engine::Impl {
     // with Config::drop_file_cache the file's page cache is dropped too (whole RAM cap, run alone).
     // Shards holding ranges advised WILLNEED (such as auto RAM-resident PLE) keep those ranges mapped.
     for (const auto& sh : mf.shards()) sh.map.drop_cache(cfg.drop_file_cache);
-    capture_graphs();
+    const bool defer_tpep_graphs = s7track::tp_ep_awaiting_peer_links(*this);
+    if (!defer_tpep_graphs) capture_graphs();
     if (cfg.sel.mode != Mode::Exact && hc3_active) {
       const Entry* hc3e = reg.find("hc3_expert", kAnyFormat, 1, cfg.card, cfg.sel);
       if (hc3e && hc3e->grade(1) == Precision::Lossy) record_lossy("hc3-int8");
     }
-    if (cfg.spec_stage && s7_opt_env()) after_capture();
-    else if (!cfg.spec_stage && !cfg.loss_workspace_bytes && !cfg.loss_mtp_bytes) after_capture();
+    if (!defer_tpep_graphs) {
+      if (cfg.spec_stage && s7_opt_env()) after_capture();
+      else if (!cfg.spec_stage && !cfg.loss_workspace_bytes && !cfg.loss_mtp_bytes) after_capture();
+    }
     load_ready = true;
   }
 
@@ -4432,6 +4437,19 @@ struct Engine::Impl {
         }
       }
     }
+  }
+
+  void capture_linked_tpep_graphs() {
+    VX_CK(cudaSetDevice(cfg.device));
+    for (auto& [r, g] : graphs) if (g) (void)cudaGraphExecDestroy(g);
+    for (auto& [r, g] : tgraphs) if (g) (void)cudaGraphExecDestroy(g);
+    for (auto g : kept_graphs) if (g) (void)cudaGraphDestroy(g);
+    graphs.clear();
+    tgraphs.clear();
+    kept_graphs.clear();
+    if (recapture_spec_graphs) recapture_spec_graphs(*this);
+    capture_graphs();
+    if (cfg.spec_stage || (!cfg.loss_workspace_bytes && !cfg.loss_mtp_bytes)) after_capture();
   }
 
   static bool prewarm_graphs_on() {

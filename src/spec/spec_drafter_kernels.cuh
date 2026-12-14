@@ -1992,6 +1992,18 @@
                    kOptGraphMinFreeBytes >> 20);
     }
   }
+  void recapture_attached_graphs() {
+    for (auto& [r, g] : g_main) if (g) { (void)cudaGraphExecDestroy(g); g = nullptr; }
+    for (auto& [r, g] : g_mtp) if (g) { (void)cudaGraphExecDestroy(g); g = nullptr; }
+    for (auto& [r, g] : g_mtp_prefix) if (g) { (void)cudaGraphExecDestroy(g); g = nullptr; }
+    for (auto& [r, g] : g_mtp_nohead) if (g) { (void)cudaGraphExecDestroy(g); g = nullptr; }
+    g_main.clear();
+    g_mtp.clear();
+    g_mtp_prefix.clear();
+    g_mtp_nohead.clear();
+    floor_main_use.clear();
+    capture();
+  }
   void upload_graphs() {
     if (!gpu::Engine::Impl::prewarm_graphs_on() || !st) return;
     for (const auto& [k, ge] : g_main)

@@ -2393,7 +2393,14 @@ __global__ void __launch_bounds__(256) tp_ll16_allreduce_moe_inject_ss4_kernel(
 }
 
 
+inline int& tp_ll16_3peer_test_override_ref() {
+  static int ov = -1;
+  return ov;
+}
+
 inline bool tp_ll16_3peer_on() {
+  const int ov = tp_ll16_3peer_test_override_ref();
+  if (ov >= 0) return ov != 0;
   static const bool on = [] {
     const char* v = std::getenv("VX_VTQ_LL16_3PEER");
     return (!v || !*v) ? true : (std::atoi(v) != 0);
@@ -4155,6 +4162,7 @@ struct Stage {
   size_t pp_slot_floats = 0;
   int pp_grid = 16;
   bool tpep_published = false;
+  uint32_t captured_ss4_mask = 0u;
   int n_layers = 0;
   int H = 0;
   float* tpep_data = nullptr;          // [2][n_layers][rows_cap * H], VRAM
@@ -4207,6 +4215,11 @@ bool tp_ep_active(const Engine::Impl& e) {
   return s && s->tp_ep;
 }
 
+bool tp_ep_awaiting_peer_links(const Engine::Impl& e) {
+  Stage* s = stage_of(e);
+  return s && s->tp_ep && s->n > 1 && !s->tpep_published;
+}
+
 void tp_ep_plan_cells(Engine::Impl& e, const exec::WindowHeader* hdr, int layer, const int32_t* chosen,
                       uint64_t* cell_ptr, cudaStream_t st) {
   const uint32_t eb = static_cast<uint32_t>(e.L[static_cast<size_t>(layer)].blob);
@@ -4252,7 +4265,14 @@ inline bool tp_ll8_hcnorm_on() {
   return env != 0;
 }
 
+inline int& tp_vtq_eager_test_override_ref() {
+  static int ov = -1;
+  return ov;
+}
+
 inline bool tp_vtq_eager() {
+  const int ov = tp_vtq_eager_test_override_ref();
+  if (ov >= 0) return ov != 0;
   static const bool on = [] {
     const char* v = std::getenv("VX_VTQ_LL16_EAGER");
     return (!v || !*v) ? true : (std::atoi(v) != 0);
@@ -4260,8 +4280,18 @@ inline bool tp_vtq_eager() {
   return on;
 }
 
+enum class TpSs4CaptureBit : uint32_t {
+  Ll16Base2     = 1u << 0,
+  Ll16Base4     = 1u << 1,
+  Ll16Eager4    = 1u << 2,
+  Ll16ThreePeer = 1u << 3,
+  Ll8           = 1u << 4,
+  PcieHost      = 1u << 5,
+};
+
 inline bool tp_ll16_4peer_mesh_ready(const Stage* s) {
-  if (!s || !s->nvlink_clique || s->host_link || s->h_tpep.host != 0u || s->h_tpep.world != 4) return false;
+  if (!s || !s->tpep_published || !s->nvlink_clique || s->host_link || s->h_tpep.host != 0u || s->h_tpep.world != 4)
+    return false;
   for (int p = 0; p < 4; ++p) {
     if (!s->h_tpep.peer_ll8[p] || (reinterpret_cast<uintptr_t>(s->h_tpep.peer_ll8[p]) & 15u) != 0u) return false;
   }
@@ -4457,20 +4487,34 @@ bool tp_push_allreduce_inject_hcnorm(Engine::Impl& e, const exec::WindowHeader* 
       const bool w2 = (s->h_tpep.world == 2);
       if (tp_ll16_enabled(s, R)) {
         if (e.D.H == 2048) {
-          if (w2) tp_ll16_allreduce_inject_ss4_kernel<2048, 2><<<8 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
-          else if (tp_ll16_4peer_mesh_ready(s) && tp_ll16_3peer_on())
+          if (w2) {
+            s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::Ll16Base2);
+            tp_ll16_allreduce_inject_ss4_kernel<2048, 2><<<8 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
+          } else if (tp_vtq_eager() && tp_ll16_4peer_mesh_ready(s) && tp_ll16_3peer_on()) {
+            s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::Ll16ThreePeer);
             tp_ll16_allreduce_3peer_inject_ss4_kernel<2048, 48><<<8 * R, 288, 0, st>>>(hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
-          else if (tp_ll16_4peer_mesh_ready(s) && tp_vtq_eager())
+          } else if (tp_vtq_eager() && tp_ll16_4peer_mesh_ready(s)) {
+            s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::Ll16Eager4);
             tp_ll16_allreduce_inject_ss4_kernel<2048, 4, true><<<8 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
-          else tp_ll16_allreduce_inject_ss4_kernel<2048, 4><<<8 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
+          } else {
+            s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::Ll16Base4);
+            tp_ll16_allreduce_inject_ss4_kernel<2048, 4><<<8 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
+          }
         } else {
-          if (w2) tp_ll16_allreduce_inject_ss4_kernel<2560, 2><<<10 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
-          else tp_ll16_allreduce_inject_ss4_kernel<2560, 4><<<10 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
+          if (w2) {
+            s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::Ll16Base2);
+            tp_ll16_allreduce_inject_ss4_kernel<2560, 2><<<10 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
+          } else {
+            s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::Ll16Base4);
+            tp_ll16_allreduce_inject_ss4_kernel<2560, 4><<<10 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
+          }
         }
       } else if (e.D.H == 2048) {
+        s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::Ll8);
         if (w2) tp_ll8_allreduce_inject_ss4_kernel<2048, 2><<<8 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
         else tp_ll8_allreduce_inject_ss4_kernel<2048, 4><<<8 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
       } else {
+        s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::Ll8);
         if (w2) tp_ll8_allreduce_inject_ss4_kernel<2560, 2><<<10 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
         else tp_ll8_allreduce_inject_ss4_kernel<2560, 4><<<10 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, ybuf, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
       }
@@ -4483,6 +4527,7 @@ bool tp_push_allreduce_inject_hcnorm(Engine::Impl& e, const exec::WindowHeader* 
     }();
     if (vx::kern::dense::p15::ss4_on() && s->h_tpep.host != 0u && s->tp_ar_vram && next_nw && xn &&
         (e.D.H == 2560 || e.D.H == 2048) && e.D.HC == 4 && R >= 1 && R <= 16 && R <= s->rows_cap) {
+      s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::PcieHost);
       const int ss_slot = vx::kern::dense::tc2_slot(st);
       const int c_blks = e.D.H / 256;
       if ((s->h_tpep.host & 4u) != 0u && R >= pcie_msm_min_r) {
@@ -4533,20 +4578,34 @@ bool tp_push_allreduce_moe_inject_hcnorm(Engine::Impl& e, const exec::WindowHead
       const bool w2 = (s->h_tpep.world == 2);
       if (tp_ll16_enabled(s, R)) {
         if (e.D.H == 2048) {
-          if (w2) tp_ll16_allreduce_moe_inject_ss4_kernel<2048, 2><<<8 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, e.D.n_used, s->stamps_dev, hyper, next_nw, xn, ss_slot);
-          else if (tp_ll16_4peer_mesh_ready(s) && e.D.n_used == 8 && tp_ll16_3peer_on())
+          if (w2) {
+            s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::Ll16Base2);
+            tp_ll16_allreduce_moe_inject_ss4_kernel<2048, 2><<<8 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, e.D.n_used, s->stamps_dev, hyper, next_nw, xn, ss_slot);
+          } else if (tp_vtq_eager() && tp_ll16_4peer_mesh_ready(s) && e.D.n_used == 8 && tp_ll16_3peer_on()) {
+            s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::Ll16ThreePeer);
             tp_ll16_allreduce_3peer_moe_inject_ss4_kernel<2048, 48><<<8 * R, 288, 0, st>>>(hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, s->stamps_dev, hyper, next_nw, xn, ss_slot);
-          else if (tp_ll16_4peer_mesh_ready(s) && e.D.n_used == 8 && tp_vtq_eager())
+          } else if (tp_vtq_eager() && tp_ll16_4peer_mesh_ready(s) && e.D.n_used == 8) {
+            s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::Ll16Eager4);
             tp_ll16_allreduce_moe_inject_ss4_kernel<2048, 4, true><<<8 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, e.D.n_used, s->stamps_dev, hyper, next_nw, xn, ss_slot);
-          else tp_ll16_allreduce_moe_inject_ss4_kernel<2048, 4><<<8 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, e.D.n_used, s->stamps_dev, hyper, next_nw, xn, ss_slot);
+          } else {
+            s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::Ll16Base4);
+            tp_ll16_allreduce_moe_inject_ss4_kernel<2048, 4><<<8 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, e.D.n_used, s->stamps_dev, hyper, next_nw, xn, ss_slot);
+          }
         } else {
-          if (w2) tp_ll16_allreduce_moe_inject_ss4_kernel<2560, 2><<<10 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, e.D.n_used, s->stamps_dev, hyper, next_nw, xn, ss_slot);
-          else tp_ll16_allreduce_moe_inject_ss4_kernel<2560, 4><<<10 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, e.D.n_used, s->stamps_dev, hyper, next_nw, xn, ss_slot);
+          if (w2) {
+            s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::Ll16Base2);
+            tp_ll16_allreduce_moe_inject_ss4_kernel<2560, 2><<<10 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, e.D.n_used, s->stamps_dev, hyper, next_nw, xn, ss_slot);
+          } else {
+            s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::Ll16Base4);
+            tp_ll16_allreduce_moe_inject_ss4_kernel<2560, 4><<<10 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, e.D.n_used, s->stamps_dev, hyper, next_nw, xn, ss_slot);
+          }
         }
       } else if (e.D.H == 2048) {
+        s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::Ll8);
         if (w2) tp_ll8_allreduce_moe_inject_ss4_kernel<2048, 2><<<8 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, e.D.n_used, s->stamps_dev, hyper, next_nw, xn, ss_slot);
         else tp_ll8_allreduce_moe_inject_ss4_kernel<2048, 4><<<8 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, e.D.n_used, s->stamps_dev, hyper, next_nw, xn, ss_slot);
       } else {
+        s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::Ll8);
         if (w2) tp_ll8_allreduce_moe_inject_ss4_kernel<2560, 2><<<10 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, e.D.n_used, s->stamps_dev, hyper, next_nw, xn, ss_slot);
         else tp_ll8_allreduce_moe_inject_ss4_kernel<2560, 4><<<10 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, cell_ptr, dbuf, wts, sg, shared, sh_sharded, inj, e.D.n_used, s->stamps_dev, hyper, next_nw, xn, ss_slot);
       }
@@ -4559,6 +4618,7 @@ bool tp_push_allreduce_moe_inject_hcnorm(Engine::Impl& e, const exec::WindowHead
     }();
     if (vx::kern::dense::p15::ss4_on() && s->h_tpep.host != 0u && s->tp_ar_vram && next_nw && xn &&
         (e.D.H == 2560 || e.D.H == 2048) && e.D.HC == 4 && R >= 1 && R <= 16 && R <= s->rows_cap) {
+      s->captured_ss4_mask |= static_cast<uint32_t>(TpSs4CaptureBit::PcieHost);
       const int ss_slot = vx::kern::dense::tc2_slot(st);
       const unsigned bpr = static_cast<unsigned>(((e.D.H >> 2) + 63) / 64);
       if ((s->h_tpep.host & 4u) != 0u && sh_sharded != 0 && R >= pcie_msm_min_r) {
@@ -5511,8 +5571,10 @@ void link_tp_ep_stages(const std::vector<gpu::Engine*>& stages, bool host_mailbo
       for (int b = 0; b < world; ++b) {
         if (a == b) continue;
         const int db = stages[static_cast<size_t>(b)]->device();
-        int can_access = 0;
-        if (da == db || cudaDeviceCanAccessPeer(&can_access, da, db) != cudaSuccess || can_access == 0) {
+        int can_access = 0, native_atomic = 0;
+        if (da == db || cudaDeviceCanAccessPeer(&can_access, da, db) != cudaSuccess || can_access == 0 ||
+            cudaDeviceGetP2PAttribute(&native_atomic, cudaDevP2PAttrNativeAtomicSupported, da, db) != cudaSuccess ||
+            native_atomic == 0) {
           (void)cudaGetLastError();
           full_p2p_mesh = false;
           break;
@@ -5563,6 +5625,10 @@ void link_tp_ep_stages(const std::vector<gpu::Engine*>& stages, bool host_mailbo
         st[0]->tp_push_hflag, st[0]->tp_red_hflag, stages[0]->device());
   }
   for (auto& edge : new_edges) edge->publish();
+  for (int k = 0; k < world; ++k) {
+    st[static_cast<size_t>(k)]->captured_ss4_mask = 0u;
+    stages[static_cast<size_t>(k)]->impl().capture_linked_tpep_graphs();
+  }
 }
 
 void link_tp_ep_stages(const std::vector<std::unique_ptr<gpu::Engine>>& stages, bool host_mailbox) {
