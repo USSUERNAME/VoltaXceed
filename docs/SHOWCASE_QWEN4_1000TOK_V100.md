@@ -52,7 +52,7 @@ We disclose every hardware, clock, power, cooling, and acceptance parameter tran
   - Official `sparkDash` (English) & `sparkDash-KO` (Korean 1:1 difficulty) single-stream suites (`--max-tokens 256`, `--ctx 4096`, `--reps 4` = `1` warmup excluded + **Best-of-3** & Median reported), with Free JSON (`json_c1.json`) and Schema-Guided JSON (`json_guided_c1.json`) separated.
   - **Acceptance Modes Clearly Separated**:
     1. **Default Mode (`T = 0.0`)**: Default quality-gated relaxed speculative acceptance (`relax_r = 0.30` on code/structured/JSON, `relax_r_prose = 0.10` on prose).
-    2. **100% Strict Lossless (`T = 0.0` & `T = 0.7`, `--no-relax`)**: Mathematically lossless greedy/rejection-sampling parity with the non-speculative target distribution (`invariance_mismatches = 0`).
+    2. **100% Strict Lossless (`T = 0.0` & `T = 0.7`, `--no-relax`)**: Mathematically lossless greedy parity (`T = 0.0`, 1:1 token-sequence match against non-speculative `--draft 0` target decoding) and lossless rejection-sampling target-distribution preservation (`T = 0.7`).
 
 ---
 
@@ -133,7 +133,10 @@ numactl --physcpubind=40,41,42,43,44,45 --preferred=5 \
   --n 1 --slots 1 --rows 16 --ctx 4096 \
   --reps 4 --max-tokens 256 --no-think --no-reuse \
   --out ./c1_1000tok_result.json
-# Add `--no-relax` for 100% Strict Lossless mode, or `--temperature 0.7 --no-relax` for lossless sampling.
+# Add `--no-relax` for 100% Strict Lossless greedy mode (`886.28 tok/s`), or `--temperature 0.7 --no-relax` for lossless rejection sampling (`763.28 tok/s`).
+# To verify 1:1 greedy token parity between DFlash2 (`--no-relax`) and non-speculative target decoding (`VX_DFLASH2_MODEL="" --draft 0 --no-relax`):
+#   run once with `--no-relax --reps 1 --out ./c1_dflash2_lossless.json` and once with `VX_DFLASH2_MODEL="" ... --draft 0 --no-relax --reps 1 --out ./c1_target_ref.json`,
+#   then compare `runs[0].requests[0].sample_text` (exact 1:1 string/token match).
 
 # 2. Pure Prefill on VTQ-5.1bpw (4K: 10,148.6 tok/s · 16K: 8,699.7 tok/s · 32K: 8,537.0 tok/s, separated from TTFT)
 CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=2,3,4,5 \

@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -83,6 +84,58 @@ inline double parse_strict_double(std::string_view raw, std::string_view label) 
   }
   if (end_pos != s.size() || !std::isfinite(v)) fail("{}: expected finite number, got '{}'", label, raw);
   return v;
+}
+
+// Parses '|'-separated `--track-opt NAME:key=value;...[|NAME2:...]` segments into `out`.
+// Repeated segments for the same track name are concatenated with ';'.
+inline void parse_track_opts(std::string_view raw, std::map<std::string, std::string>& out) {
+  const std::string_view trimmed = trim_ascii(raw);
+  if (trimmed.empty()) return;
+  size_t pos = 0;
+  while (pos <= trimmed.size()) {
+    const size_t bar = trimmed.find('|', pos);
+    const std::string_view seg =
+        trim_ascii((bar == std::string_view::npos) ? trimmed.substr(pos) : trimmed.substr(pos, bar - pos));
+    if (seg.empty()) fail("--track-opt {}: empty track segment", raw);
+    const size_t colon = seg.find(':');
+    if (colon == std::string_view::npos || colon == 0) {
+      fail("--track-opt {}: expected NAME:key=value;...", seg);
+    }
+    const std::string name(trim_ascii(seg.substr(0, colon)));
+    if (name.empty()) fail("--track-opt {}: expected NAME:key=value;...", seg);
+    const std::string body(trim_ascii(seg.substr(colon + 1)));
+    auto it = out.find(name);
+    if (it == out.end() || it->second.empty()) {
+      out[name] = body;
+    } else if (!body.empty()) {
+      it->second += ";";
+      it->second += body;
+    }
+    if (bar == std::string_view::npos) break;
+    pos = bar + 1;
+  }
+}
+
+inline bool track_opts_s3_repro(const std::map<std::string, std::string>& track_opts) {
+  const auto it = track_opts.find("s3");
+  if (it == track_opts.end() || it->second.empty()) return false;
+  const std::string_view body = it->second;
+  size_t pos = 0;
+  while (pos <= body.size()) {
+    const size_t sep = body.find_first_of(";,", pos);
+    const std::string_view kv =
+        trim_ascii((sep == std::string_view::npos) ? body.substr(pos) : body.substr(pos, sep - pos));
+    if (!kv.empty()) {
+      const size_t eq = kv.find('=');
+      if (eq != std::string_view::npos && trim_ascii(kv.substr(0, eq)) == "repro") {
+        const auto nb = norm_bool01(trim_ascii(kv.substr(eq + 1)));
+        if (nb.has_value() && *nb == "1") return true;
+      }
+    }
+    if (sep == std::string_view::npos) break;
+    pos = sep + 1;
+  }
+  return false;
 }
 
 }  // namespace vx::cli

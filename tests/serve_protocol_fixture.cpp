@@ -838,6 +838,20 @@ void test_parse_util_and_env_registry() {
 
     const auto s_topt = vx::serve::build_serve_selection({{"track-opt", "s2:foo=1|s3:bar=0,repro=1"}});
     check(s_topt.require_batch_invariance, "--track-opt s3:...repro=1 enables require_batch_invariance");
+
+    // Multi-segment --track-opt parsing + relax default suppression when s3:repro=1 is in a non-first segment
+    std::map<std::string, std::string> topts;
+    vx::cli::parse_track_opts("s5:ple_ahead=0|s3:cpus=0-3;repro=1", topts);
+    check(topts["s5"] == "ple_ahead=0" && topts["s3"] == "cpus=0-3;repro=1",
+          "parse_track_opts splits '|'-separated track options");
+    check(vx::cli::track_opts_s3_repro(topts), "track_opts_s3_repro detects repro=1 in multi-segment track-opt");
+
+    float rr = -1.0f, rp = -9.0f;
+    const std::map<std::string, std::string> multi_topt_opts = {{"track-opt", "s5:ple_ahead=0|s3:repro=1"}};
+    const auto s_multi = vx::serve::build_serve_selection(multi_topt_opts);
+    check(s_multi.require_batch_invariance, "multi-segment s5:...|s3:repro=1 sets require_batch_invariance");
+    vx::serve::resolve_serve_relax_defaults(multi_topt_opts, s_multi, rr, rp);
+    check(rr == 0.0f && rp < 0.0f, "multi-segment s5:...|s3:repro=1 disables default relax_r and relax_prose");
   }
 }
 

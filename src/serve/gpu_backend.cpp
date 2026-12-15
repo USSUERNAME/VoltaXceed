@@ -458,10 +458,7 @@ class GpuBackend final : public Backend {
         c.sel, c.prefill_allowed && std::find(c.tracks_off.begin(), c.tracks_off.end(), "s4") == c.tracks_off.end());
     if (eff_opts.count("track-opt")) {
       const std::string t = get(eff_opts, "track-opt", "");
-      const size_t q = t.find(':');
-      if (q == std::string::npos) fail("--track-opt NAME:key=value;...");
-      std::string name = t.substr(0, q), body = t.substr(q + 1);
-      c.track_opts[name] = body;
+      if (!cli::trim_ascii(t).empty()) cli::parse_track_opts(t, c.track_opts);
     }
     double card_h2d_gbs = 0.0;
     double card_d2h_gbs = 0.0;

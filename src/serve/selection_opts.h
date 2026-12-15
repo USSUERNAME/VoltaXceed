@@ -1,26 +1,24 @@
 #pragma once
-// Shared kernel Selection builder for `vx serve` and `vx bench` (`cli.cpp` & `gpu_backend.cpp`).
-// Ensures `--reproducible`, `--check-invariance`, `--check`, and `--track-opt s3:...repro=1` consistently
-// enable `require_batch_invariance` across both CLI planning/validation and GPU backend initialization.
+// Shared kernel Selection and relaxed-acceptance default builder for `vx serve` and `vx bench`
+// (`cli.cpp` & `gpu_backend.cpp`). Ensures `--reproducible`, `--check-invariance`, `--check`,
+// and multi-segment `--track-opt "...|s3:...repro=1"` consistently enable `require_batch_invariance`
+// and disable default relaxed acceptance across CLI planning/validation and GPU backend initialization.
+#include <cstdlib>
 #include <map>
 #include <string>
 #include <string_view>
 
 #include "core/error.h"
+#include "core/parse_util.h"
 #include "kern/registry.h"
 
 namespace vx::serve {
 
 inline bool track_opt_requests_s3_repro(std::string_view topt) {
-  size_t pos = 0;
-  while (pos < topt.size()) {
-    const size_t bar = topt.find('|', pos);
-    const std::string_view part = (bar == std::string_view::npos) ? topt.substr(pos) : topt.substr(pos, bar - pos);
-    if (part.rfind("s3:", 0) == 0 && part.find("repro=1") != std::string_view::npos) return true;
-    if (bar == std::string_view::npos) break;
-    pos = bar + 1;
-  }
-  return false;
+  if (cli::trim_ascii(topt).empty()) return false;
+  std::map<std::string, std::string> parsed;
+  cli::parse_track_opts(topt, parsed);
+  return cli::track_opts_s3_repro(parsed);
 }
 
 inline kern::Selection build_serve_selection(const std::map<std::string, std::string>& opts) {
@@ -41,6 +39,11 @@ inline kern::Selection build_serve_selection(const std::map<std::string, std::st
   const bool has_disable = opts.find("disable") != opts.end();
   kern::validate_selection_csv(get_opt("opt-in", ""), has_opt_in, get_opt("disable", ""), has_disable);
 
+  std::map<std::string, std::string> track_opts;
+  if (const auto it_to = opts.find("track-opt"); it_to != opts.end() && !cli::trim_ascii(it_to->second).empty()) {
+    cli::parse_track_opts(it_to->second, track_opts);
+  }
+
   kern::Selection s;
   s.mode = mode_str == "exact" ? kern::Mode::Exact
          : mode_str == "reproducible" ? kern::Mode::Reproducible
@@ -48,7 +51,7 @@ inline kern::Selection build_serve_selection(const std::map<std::string, std::st
   s.verify = flag_on("verify");
   s.require_batch_invariance =
       flag_on("reproducible") || flag_on("check-invariance") || flag_on("check") ||
-      track_opt_requests_s3_repro(get_opt("track-opt", ""));
+      cli::track_opts_s3_repro(track_opts);
 
   if (has_opt_in) s.opt_in = kern::split_selection_csv(get_opt("opt-in", ""), "--opt-in");
   if (has_disable) {
@@ -71,6 +74,62 @@ inline kern::Selection build_serve_selection(const std::map<std::string, std::st
   }
   kern::validate_selection_options(s);
   return s;
+}
+
+inline void resolve_serve_relax_defaults(const std::map<std::string, std::string>& opts,
+                                         const kern::Selection& sel,
+                                         float& out_relax_r,
+                                         float& out_relax_prose) {
+  auto has_key = [&](const char* k) -> bool { return opts.find(k) != opts.end(); };
+  auto get_opt = [&](const char* k, const char* def_v) -> std::string {
+    auto it = opts.find(k);
+    return it == opts.end() ? std::string(def_v) : it->second;
+  };
+
+  const std::string mode = get_opt("mode", "default");
+  const bool exact_or_repro = (sel.mode != kern::Mode::Default) || sel.require_batch_invariance;
+  const bool dis_relax = sel.has_disable("relax");
+  const bool opt_in_relax = sel.has_opt_in("relax") && !dis_relax;
+  const bool no_relax_flag = get_opt("no-relax", "0") != "0";
+  const char* env_dr = std::getenv("VX_DEFAULT_RELAX");
+  const bool env_dr_off = env_dr && *env_dr && std::strtod(env_dr, nullptr) <= 0.0;
+
+  const double explicit_relax_val =
+      has_key("relax") ? cli::parse_strict_double(get_opt("relax", "0"), "--relax") : 0.0;
+  const double explicit_relax_prose_val =
+      has_key("relax-prose") ? cli::parse_strict_double(get_opt("relax-prose", "-1"), "--relax-prose") : -1.0;
+  const bool explicit_relax = has_key("relax") && explicit_relax_val > 0.0;
+  const bool explicit_relax_prose = has_key("relax-prose") && explicit_relax_prose_val > 0.0;
+
+  if (no_relax_flag && (explicit_relax || explicit_relax_prose || opt_in_relax)) {
+    fail("--no-relax cannot be combined with --relax / --relax-prose / --opt-in relax");
+  }
+  if (explicit_relax || explicit_relax_prose || opt_in_relax) {
+    if (exact_or_repro) {
+      fail("relaxed acceptance (--relax / --opt-in relax) is lossy and cannot be used in {} mode",
+           mode != "default" ? mode : "reproducible");
+    }
+  }
+  if (dis_relax && (explicit_relax || explicit_relax_prose)) {
+    fail("--disable relax cannot be combined with --relax / --relax-prose");
+  }
+
+  const bool dflt_on = !exact_or_repro && !dis_relax && !no_relax_flag && !env_dr_off;
+  const double rr = has_key("relax") ? explicit_relax_val : (dflt_on ? 0.30 : 0.0);
+  if (rr < 0.0 || rr > 1.0) fail("--relax {}: expected a value in [0, 1]", rr);
+  if (has_key("relax") && !opt_in_relax && rr > 0.0 && static_cast<float>(rr) < 0.30f) {
+    fail("--relax below 0.30 requires --opt-in relax");
+  }
+  out_relax_r = static_cast<float>(rr);
+
+  const double rp = has_key("relax-prose") ? explicit_relax_prose_val : ((rr > 0.0 && !env_dr_off) ? 0.10 : -1.0);
+  if (has_key("relax-prose") && (rp < -1.0 || rp > 1.0)) {
+    fail("--relax-prose {}: expected a value in [-1, 1]", rp);
+  }
+  if (has_key("relax-prose") && !opt_in_relax && rp > 0.0 && static_cast<float>(rp) < 0.10f) {
+    fail("--relax-prose below 0.10 requires --opt-in relax");
+  }
+  out_relax_prose = static_cast<float>(rp);
 }
 
 }  // namespace vx::serve

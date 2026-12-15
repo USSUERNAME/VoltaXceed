@@ -14,6 +14,7 @@
 #include "core/error.h"
 #include "core/ggml_types.h"
 #include "core/kv_mode.h"
+#include "core/parse_util.h"
 #include "kern/registry.h"
 #include "plan/hw_profile.h"
 #include "plan/ledger.h"
@@ -1029,8 +1030,8 @@ void configure_startup_budget(PlanIn& in, const gguf::ModelFiles& mf, const mode
     if (options.count("opt-in")) cfg.sel.opt_in = kern::split_selection_csv(get("opt-in", ""), "--opt-in");
     const std::string dis = get("disable", "");
     if (options.count("disable") && dis != "none") cfg.sel.disable = kern::split_selection_csv(dis, "--disable");
-    if (const auto it = options.find("track-opt"); it != options.end() && it->second.starts_with("s3:"))
-      cfg.track_opts["s3"] = it->second.substr(3);
+    if (const auto it = options.find("track-opt"); it != options.end() && !cli::trim_ascii(it->second).empty())
+      cli::parse_track_opts(it->second, cfg.track_opts);
     if (options.count("track-off")) cfg.tracks_off = split_str(get("track-off", ""), ',');
   }
   kern::validate_selection_options(cfg.sel);

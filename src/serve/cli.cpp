@@ -1109,7 +1109,7 @@ SchedConfig sched_config(const Args& a, const Backend& b, const ModelCtx* m = nu
     }
     c.prefill_chunk_min = c.prefill_chunk_max;
   }
-  c.reproducible = (a.get("reproducible", "0") != "0") || b.info().mode == "reproducible";
+  c.reproducible = parse_selection(a).require_batch_invariance || b.info().mode == "reproducible";
   // The loaded profile advertises only a validated cap. Fixed arms preserve the original comparison.
   const std::string pf_path = a.get("debug-prefill-path", "auto");
   if (pf_path == "auto") c.prefill_path = PrefillPath::Auto;
@@ -1165,43 +1165,7 @@ bool has_cli_disable(const Args& a, std::string_view feat, const char* = nullptr
 }
 
 void resolve_cli_relax_defaults(const Args& a, float& out_relax_r, float& out_relax_prose) {
-  const std::string mode = a.get("mode", "default");
-  const std::string topt = a.get("track-opt", "");
-  const bool s3_repro = topt.rfind("s3:", 0) == 0 && topt.find("repro=1") != std::string::npos;
-  const bool exact_or_repro =
-      mode != "default" || (a.get("reproducible", "0") != "0") || a.has("check") || a.has("check-invariance") || s3_repro;
-  const bool opt_in_relax = has_cli_opt_in(a, "relax");
-  const bool dis_relax = has_cli_disable(a, "relax");
-  const bool no_relax_flag = a.get("no-relax", "0") != "0";
-  const char* env_dr = std::getenv("VX_DEFAULT_RELAX");
-  const bool env_dr_off = env_dr && *env_dr && std::strtod(env_dr, nullptr) <= 0.0;
-  const bool explicit_relax = a.has("relax") && a.getd("relax", 0.0) > 0.0;
-  const bool explicit_relax_prose = a.has("relax-prose") && a.getd("relax-prose", -1.0) > 0.0;
-  if (no_relax_flag && (explicit_relax || explicit_relax_prose || opt_in_relax)) {
-    fail("--no-relax cannot be combined with --relax / --relax-prose / --opt-in relax");
-  }
-  if (explicit_relax || explicit_relax_prose || opt_in_relax) {
-    if (exact_or_repro) {
-      fail("relaxed acceptance (--relax / --opt-in relax) is lossy and cannot be used in {} mode",
-           mode != "default" ? mode : "reproducible");
-    }
-  }
-  if (dis_relax && (explicit_relax || explicit_relax_prose)) {
-    fail("--disable relax cannot be combined with --relax / --relax-prose");
-  }
-  const bool dflt_on = !exact_or_repro && !dis_relax && !no_relax_flag && !env_dr_off;
-  const double rr = a.getd("relax", dflt_on ? 0.30 : 0.0);
-  if (rr < 0.0 || rr > 1.0) fail("--relax {}: expected a value in [0, 1]", rr);
-  if (a.has("relax") && !opt_in_relax && rr > 0.0 && static_cast<float>(rr) < 0.30f) {
-    fail("--relax below 0.30 requires --opt-in relax");
-  }
-  out_relax_r = static_cast<float>(rr);
-  const double rp = a.has("relax-prose") ? a.getd("relax-prose", 0.10) : ((rr > 0.0 && !env_dr_off) ? 0.10 : -1.0);
-  if (a.has("relax-prose") && (rp < -1.0 || rp > 1.0)) fail("--relax-prose {}: expected a value in [-1, 1]", rp);
-  if (a.has("relax-prose") && !opt_in_relax && rp > 0.0 && static_cast<float>(rp) < 0.10f) {
-    fail("--relax-prose below 0.10 requires --opt-in relax");
-  }
-  out_relax_prose = static_cast<float>(rp);
+  resolve_serve_relax_defaults(a.opt, parse_selection(a), out_relax_r, out_relax_prose);
 }
 
 ApiConfig api_config(const Args& a, const ModelCtx* m = nullptr) {
@@ -2280,6 +2244,37 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
   std::vector<std::string> out_specs = a.has("out") ? split_by(a.get("out"), ';') : std::vector<std::string>{};
   if (!out_specs.empty() && out_specs.size() != set_specs.size())
     fail("vx bench: --out has {} entries but --set has {} entries", out_specs.size(), set_specs.size());
+  if (!out_specs.empty()) {
+    auto norm_p = [](const std::string& raw) -> std::string {
+      if (raw.empty()) return {};
+      std::error_code ec;
+      const fs::path wp = fs::weakly_canonical(utf8_path(raw), ec);
+      return path_to_utf8(ec ? utf8_path(raw).lexically_normal() : wp);
+    };
+    std::set<std::string> seen_outs;
+    std::set<std::string> seen_sets;
+    for (const auto& sp_raw : set_specs) {
+      std::string sp = sp_raw;
+      std::error_code ec;
+      if (!sp.empty() && !fs::exists(utf8_path(sp), ec)) {
+        const size_t at_pos = sp.rfind('@');
+        if (at_pos != std::string::npos) {
+          const std::string n_part = sp.substr(at_pos + 1);
+          if (!n_part.empty() &&
+              std::all_of(n_part.begin(), n_part.end(), [](unsigned char c) { return (c >= '0' && c <= '9') || c == ','; })) {
+            sp = sp.substr(0, at_pos);
+          }
+        }
+      }
+      if (!sp.empty()) seen_sets.insert(norm_p(sp));
+    }
+    for (const auto& op_raw : out_specs) {
+      if (op_raw.empty()) fail("vx bench: empty --out path segment");
+      const std::string np = norm_p(op_raw);
+      if (!seen_outs.insert(np).second) fail("vx bench: duplicate --out path '{}'", op_raw);
+      if (seen_sets.count(np)) fail("vx bench: --out path '{}' collides with --set input file", op_raw);
+    }
+  }
   int total_mismatches = 0;
   for (size_t set_idx = 0; set_idx < set_specs.size(); ++set_idx) {
   SchedStats st_base = sched->stats();
@@ -2440,7 +2435,8 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
           if (!same) ++mismatches;
         }
         json rq = {{"item", items[pick[k]].id}, {"kind", items[pick[k]].kind}, {"prompt", u.prompt}, {"completion", u.completion},
-                   {"ttft_ms", u.ttft_ms}, {"decode_tok_s", tps}, {"finish", finish_name(r.fin[k])}, {"same_as_alone", same}};
+                   {"ttft_ms", u.ttft_ms}, {"decode_tok_s", tps}, {"finish", finish_name(r.fin[k])},
+                   {"same_as_alone", inv ? json(same) : json(nullptr)}};
         if (m.tok && rep == n_reps - 1 && k < 2) rq["sample_text"] = m.tok->decode(r.toks[k]);
         reqs.push_back(std::move(rq));
       }
@@ -2536,7 +2532,9 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
                          {"lane_windows", {st_acc.lane_windows[0], st_acc.lane_windows[1]}},
                          {"stagger_mode", {st_acc.stagger_mode[0], st_acc.stagger_mode[1],
                                            st_acc.stagger_mode[2], st_acc.stagger_mode[3]}}};
-  report["invariance_mismatches"] = mismatches;
+  const bool did_inv_check = inv || (n_turns >= 2);
+  report["invariance_checked"] = did_inv_check;
+  report["invariance_mismatches"] = did_inv_check ? json(mismatches) : json(nullptr);
   total_mismatches += mismatches;
   if (!out_specs.empty()) {
     const std::string& out_p = out_specs[set_idx];
