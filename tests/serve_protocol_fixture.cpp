@@ -1,5 +1,6 @@
 #include "core/env_registry.h"
 #include "core/parse_util.h"
+#include "multi/split_plan.h"
 #include "serve/backend.h"
 #include "serve/chat_template.h"
 #include "serve/cli.h"
@@ -934,18 +935,18 @@ void test_parse_util_and_env_registry() {
         std::ofstream fb(set_b);
         fb << R"([{"id":"p2","kind":"code","p":"world"}])";
       }
-      const std::string two_sets = set_a.string() + ";" + set_b.string();
+      const std::string two_sets = vx::platform::path_to_utf8(set_a) + ";" + vx::platform::path_to_utf8(set_b);
       const fs::path prev_cwd = fs::current_path(ec);
       if (!ec) {
         fs::current_path(tmp_dir, ec);
         if (!ec) {
-          const std::string distinct_out = "./alias_ok_a.json;" + (tmp_dir / "alias_ok_b.json").string();
+          const std::string distinct_out = "./alias_ok_a.json;" + vx::platform::path_to_utf8(tmp_dir / "alias_ok_b.json");
           const int ok_rc = run_bench_args(
               {"vx", "bench", "--backend", "mock", "--set", two_sets, "--n", "1", "--max-tokens", "2", "--out", distinct_out});
-          const std::string dup_out = "./alias_dup.json;" + (tmp_dir / "alias_dup.json").string();
+          const std::string dup_out = "./alias_dup.json;" + vx::platform::path_to_utf8(tmp_dir / "alias_dup.json");
           const int dup_rc = run_bench_args(
               {"vx", "bench", "--backend", "mock", "--set", two_sets, "--n", "1", "--max-tokens", "2", "--out", dup_out});
-          const std::string collide_set_out = "./set_a.json;" + (tmp_dir / "alias_ok_c.json").string();
+          const std::string collide_set_out = "./set_a.json;" + vx::platform::path_to_utf8(tmp_dir / "alias_ok_c.json");
           const int collide_rc = run_bench_args({"vx", "bench", "--backend", "mock", "--set", two_sets, "--n", "1",
                                                  "--max-tokens", "2", "--out", collide_set_out});
           fs::current_path(prev_cwd, ec);
@@ -957,7 +958,7 @@ void test_parse_util_and_env_registry() {
     }
 
     check(run_bench_args({"vx", "bench", "--backend", "mock", "--n", "1", "--reps", "1", "--max-tokens", "6", "--out",
-                          rep_no_inv.string()}) == 0,
+                          vx::platform::path_to_utf8(rep_no_inv)}) == 0,
           "vx bench --backend mock without --check-invariance succeeds");
     {
       std::ifstream f(rep_no_inv);
@@ -970,7 +971,7 @@ void test_parse_util_and_env_registry() {
     }
 
     check(run_bench_args({"vx", "bench", "--backend", "mock", "--n", "1,2", "--reps", "1", "--max-tokens", "6",
-                          "--check-invariance", "--out", rep_with_inv.string()}) == 0,
+                          "--check-invariance", "--out", vx::platform::path_to_utf8(rep_with_inv)}) == 0,
           "vx bench --backend mock --check-invariance succeeds");
     {
       std::ifstream f(rep_with_inv);
@@ -980,7 +981,7 @@ void test_parse_util_and_env_registry() {
     }
 
     check(run_bench_args({"vx", "bench", "--backend", "mock", "--each-item", "--reps", "1", "--max-tokens", "5",
-                          "--out", rep_each.string()}) == 0,
+                          "--out", vx::platform::path_to_utf8(rep_each)}) == 0,
           "vx bench --backend mock --each-item succeeds");
     {
       std::ifstream f(rep_each);
@@ -992,6 +993,45 @@ void test_parse_util_and_env_registry() {
             "--each-item bench report emits sample_token_ids on final rep");
     }
     fs::remove_all(tmp_dir, ec);
+  }
+
+  // Verify `plan_tp_ep` ignores S3-only `s3:vram_gb` caps (`expert_vram_caps_gb`) while still honoring
+  // explicit `--expert-vram-gb` / `--stage-expert-vram-gb` (`tp_ep_expert_vram_caps_gb`).
+  {
+    vx::multi::PlanIn pin;
+    vx::multi::CardIn c0;
+    c0.device = 0;
+    c0.vram = 16'000'000'000ull;
+    c0.nvlink = true;
+    c0.p2p_bw_gbs = 90.0;
+    vx::multi::CardIn c1 = c0;
+    c1.device = 1;
+    pin.cards = {c0, c1};
+    vx::multi::LayerIn l0;
+    l0.dense = 200'000'000ull;
+    l0.dense_sharded = 160'000'000ull;
+    l0.experts = 6'000'000'000ull;  // 3 GB per rank on TP-EP-2 (> 1 GB S3 cap)
+    l0.blob = 20'000'000ull;
+    pin.layers = {l0};
+    pin.head_bytes = 200'000'000ull;
+    pin.k_heads = 4;
+    pin.v_heads = 4;
+    pin.q_heads = 8;
+    pin.kv_heads = 2;
+    pin.hc_count = 4;
+    pin.vocab = 65536;
+    pin.expert_vram_caps_gb = {1.0, 1.0};        // S3-only cap (`VX_S3=vram_gb=1`)
+    pin.tp_ep_expert_vram_caps_gb = {-1.0, -1.0}; // No `--expert-vram-gb` / `--stage-expert-vram-gb`
+    const auto tp_s3_only = vx::multi::plan_tp_ep(pin, {0, 1});
+    check(tp_s3_only.fits && tp_s3_only.stages.size() == 2 &&
+              tp_s3_only.stages[0].expert_vram == tp_s3_only.stages[0].expert_total,
+          "plan_tp_ep ignores S3-only vram_gb cap when S3 is inactive on TP+EP");
+
+    pin.tp_ep_expert_vram_caps_gb = {1.0, 1.0};  // Explicit `--expert-vram-gb 1`
+    const auto tp_explicit = vx::multi::plan_tp_ep(pin, {0, 1});
+    check(tp_explicit.fits && tp_explicit.stages.size() == 2 &&
+              tp_explicit.stages[0].expert_vram == 1'000'000'000ull,
+          "plan_tp_ep honors explicit --expert-vram-gb / --stage-expert-vram-gb cap");
   }
 }
 

@@ -82,6 +82,7 @@ struct PlanIn {
   uint64_t indexer_ring_per_qsa_layer = 0, ple_history_bytes = 0;
   uint64_t per_card_workspace = 0;  // explicit caller reservation, separate from the original fixed assumption
   std::vector<double> expert_vram_caps_gb;  // one per input card; <0 = original automatic budget
+  std::vector<double> tp_ep_expert_vram_caps_gb;  // TP+EP per-card expert VRAM caps (excludes S3-only s3:vram_gb)
   std::vector<double> expert_ram_caps_gb;   // same input-card indices; explicit caps are not a total-process RAM bound
   std::optional<StartupBudgetIn> startup_budget;
   uint64_t state_per_gdn_layer = 0;   // GDN recurrent state + conv history of one layer for all slots

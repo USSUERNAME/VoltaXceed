@@ -188,9 +188,6 @@ std::string slice_layers(const std::string& text, int lb, int le) {
   return out;
 }
 
-std::map<std::string, std::string> parse_opts(const std::string& src) {
-  return cli::parse_semicolon_kv_map(src);
-}
 std::string join_opts(const std::map<std::string, std::string>& m) {
   std::string s;
   for (const auto& [k, v] : m) s += (s.empty() ? "" : ";") + k + "=" + v;

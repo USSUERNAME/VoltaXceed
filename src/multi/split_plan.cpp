@@ -1124,6 +1124,7 @@ void configure_startup_budget(PlanIn& in, const gguf::ModelFiles& mf, const mode
   budget.runtime_options_supported = tier != "1" || ram_gb >= 0 || !stage_ram.empty();
   in.expert_ram_caps_gb = stage_ram.empty() ? std::vector<double>(in.cards.size(), ram_gb) : stage_ram;
   in.expert_vram_caps_gb.assign(in.cards.size(), vram_gb);
+  in.tp_ep_expert_vram_caps_gb.assign(in.cards.size(), cfg.expert_vram_gb);
   const bool s4_enabled = cfg.prefill_allowed && std::find(cfg.tracks_off.begin(), cfg.tracks_off.end(), "s4") == cfg.tracks_off.end();
   in.per_card_workspace = s4_enabled && cfg.prefill_workspace_bytes >= 0 ? static_cast<uint64_t>(cfg.prefill_workspace_bytes) : 0;
   if (s3.count("reserve_gb")) {
@@ -1357,8 +1358,10 @@ PlanOut plan_tp_ep_range(const PlanIn& in, const std::vector<int>& order, int la
       return out;
     }
     uint64_t avail_exp = cd.vram - held;
-    if (static_cast<size_t>(c_idx) < in.expert_vram_caps_gb.size()) {
-      const double cap = in.expert_vram_caps_gb[static_cast<size_t>(c_idx)];
+    const auto& eff_vram_caps =
+        !in.tp_ep_expert_vram_caps_gb.empty() ? in.tp_ep_expert_vram_caps_gb : in.expert_vram_caps_gb;
+    if (static_cast<size_t>(c_idx) < eff_vram_caps.size()) {
+      const double cap = eff_vram_caps[static_cast<size_t>(c_idx)];
       if (std::isfinite(cap) && cap >= 0.0) {
         const double scaled = cap * 1e9;
         const uint64_t cap_b = (!std::isfinite(scaled) || scaled >= static_cast<double>(std::numeric_limits<uint64_t>::max()))
@@ -1822,11 +1825,14 @@ PlanOut select_optimal_auto_plan(const PlanIn& in, const std::vector<int>& pool,
     PlanIn sub_in = in;
     sub_in.cards.clear();
     sub_in.expert_vram_caps_gb.clear();
+    sub_in.tp_ep_expert_vram_caps_gb.clear();
     sub_in.expert_ram_caps_gb.clear();
     for (int ci : pool) {
       sub_in.cards.push_back(in.cards[static_cast<size_t>(ci)]);
       if (static_cast<size_t>(ci) < in.expert_vram_caps_gb.size())
         sub_in.expert_vram_caps_gb.push_back(in.expert_vram_caps_gb[static_cast<size_t>(ci)]);
+      if (static_cast<size_t>(ci) < in.tp_ep_expert_vram_caps_gb.size())
+        sub_in.tp_ep_expert_vram_caps_gb.push_back(in.tp_ep_expert_vram_caps_gb[static_cast<size_t>(ci)]);
       if (static_cast<size_t>(ci) < in.expert_ram_caps_gb.size())
         sub_in.expert_ram_caps_gb.push_back(in.expert_ram_caps_gb[static_cast<size_t>(ci)]);
     }
@@ -2653,12 +2659,13 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
     in.parallel_mode = req_pm;
     configure_startup_budget(in, mf, mb, o, &pc.base);
     const auto vram_caps = split_str(get("stage-expert-vram-gb", ""), '/');
-    for (size_t k = 0; !in.startup_budget->expert_vram_track_override && k < vram_caps.size() && k < in.cards.size(); ++k)
+    for (size_t k = 0; k < vram_caps.size() && k < in.cards.size(); ++k)
       if (!vram_caps[k].empty()) {
         const double cap = parse_double_strict(vram_caps[k], "--stage-expert-vram-gb");
         if (cap > 1e6)
           fail("s7: invalid per-stage expert VRAM cap");
-        in.expert_vram_caps_gb[k] = cap;
+        if (k < in.tp_ep_expert_vram_caps_gb.size()) in.tp_ep_expert_vram_caps_gb[k] = cap;
+        if (!in.startup_budget->expert_vram_track_override) in.expert_vram_caps_gb[k] = cap;
       }
     if (spec_cfg) measure_spec_ranges(in, mf, mb, pc.base, *spec_cfg);
     const bool is_auto_stages =
