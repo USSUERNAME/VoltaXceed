@@ -48,6 +48,7 @@
 #include "serve/backend.h"
 #include "serve/cli.h"
 #include "serve/engine_hooks.h"
+#include "serve/selection_opts.h"
 #include "serve/sha256.h"
 #include "multi/multi_engine.h"
 #include "multi/split_plan.h"
@@ -400,58 +401,11 @@ class GpuBackend final : public Backend {
     if (c.load_threads < 1) fail("--load-threads {}: expected >= 1", c.load_threads);
     parse_cpu_list(get(eff_opts, "load-cpus", ""), "--load-cpus", c.load_cpus);
     const std::string mode = get(eff_opts, "mode", "default");
-    if (mode != "default" && mode != "exact" && mode != "reproducible") {
-      fail("--mode {}: expected default, exact, or reproducible", mode);
-    }
-    c.sel.mode = mode == "exact" ? kern::Mode::Exact : mode == "reproducible" ? kern::Mode::Reproducible : kern::Mode::Default;
-    c.sel.verify = get(eff_opts, "verify", "0") != "0";
-    kern::validate_selection_csv(get(eff_opts, "opt-in", ""), eff_opts.count("opt-in") > 0,
-                                 get(eff_opts, "disable", ""), eff_opts.count("disable") > 0);
-    if (eff_opts.count("disable")) {
-      c.sel.disable = kern::split_selection_csv(eff_opts.at("disable"), "--disable");
-    } else {
-      c.sel.disable = {c.sel.mode == kern::Mode::Default ? "none" : "*/dense2"};
-    }
-    if (c.sel.mode != kern::Mode::Default && !c.sel.has_disable("*/dense2", false)) {
-      if (c.sel.disable.size() == 1 && c.sel.disable[0] == "none") c.sel.disable[0] = "*/dense2";
-      else c.sel.disable.push_back("*/dense2");
-    }
-    if (eff_opts.count("opt-in")) {
-      c.sel.opt_in = kern::split_selection_csv(eff_opts.at("opt-in"), "--opt-in");
-    }
+    c.sel = build_serve_selection(eff_opts);
     {
-      const bool repro_flag = get(eff_opts, "reproducible", "0") != "0";
-      if (repro_flag) c.sel.require_batch_invariance = true;
+      float dummy_rr = 0.0f, dummy_rp = -1.0f;
+      resolve_serve_relax_defaults(eff_opts, c.sel, dummy_rr, dummy_rp);
       const bool exact_or_repro = c.sel.mode != kern::Mode::Default || c.sel.require_batch_invariance;
-      const bool no_relax_flag = get(eff_opts, "no-relax", "0") != "0";
-      const double explicit_relax_val = eff_opts.count("relax") ? parse_strict_double(eff_opts.at("relax"), "--relax") : 0.0;
-      const double explicit_relax_prose_val =
-          eff_opts.count("relax-prose") ? parse_strict_double(eff_opts.at("relax-prose"), "--relax-prose") : -1.0;
-      const bool explicit_relax = eff_opts.count("relax") > 0 && explicit_relax_val > 0.0;
-      const bool explicit_relax_prose = eff_opts.count("relax-prose") > 0 && explicit_relax_prose_val > 0.0;
-      const bool dis_relax = c.sel.has_disable("relax");
-      const bool opt_in_relax = c.sel.has_opt_in("relax") && !dis_relax;
-      if (no_relax_flag && (explicit_relax || explicit_relax_prose || opt_in_relax)) {
-        fail("--no-relax cannot be combined with --relax / --relax-prose / --opt-in relax");
-      }
-      if (no_relax_flag && !c.sel.has_disable("relax", false)) {
-        if (c.sel.disable.size() == 1 && c.sel.disable[0] == "none") c.sel.disable[0] = "relax";
-        else c.sel.disable.push_back("relax");
-      }
-      if (explicit_relax || explicit_relax_prose || opt_in_relax) {
-        if (exact_or_repro) {
-          fail("relaxed acceptance (--relax / --opt-in relax) is lossy and cannot be used in {} mode",
-               mode != "default" ? mode : "reproducible");
-        }
-      }
-      if (!opt_in_relax) {
-        if (explicit_relax && static_cast<float>(explicit_relax_val) < 0.30f) {
-          fail("--relax below 0.30 requires --opt-in relax");
-        }
-        if (explicit_relax_prose && static_cast<float>(explicit_relax_prose_val) < 0.10f) {
-          fail("--relax-prose below 0.10 requires --opt-in relax");
-        }
-      }
       const bool dis_gdn_fp16 = c.sel.has_disable("gdn-fp16");
       const bool opt_in_gdn_fp16 = c.sel.has_opt_in("gdn-fp16") && !dis_gdn_fp16;
       if (opt_in_gdn_fp16 && exact_or_repro) {
@@ -475,16 +429,13 @@ class GpuBackend final : public Backend {
       if (!has_kv_opt && dis_fp16) c.kv_mode = KvMode::F32;
     }
     const std::string track_off = get(eff_opts, "track-off", "none");
-    if (track_off != "none" && !track_off.empty()) c.tracks_off = split(track_off, ',');
+    c.tracks_off = cli::parse_track_off_csv(track_off);
     kern::validate_selection_options(c.sel);
     kern::validate_lossy_env_gates(
         c.sel, c.prefill_allowed && std::find(c.tracks_off.begin(), c.tracks_off.end(), "s4") == c.tracks_off.end());
     if (eff_opts.count("track-opt")) {
       const std::string t = get(eff_opts, "track-opt", "");
-      const size_t q = t.find(':');
-      if (q == std::string::npos) fail("--track-opt NAME:key=value;...");
-      std::string name = t.substr(0, q), body = t.substr(q + 1);
-      c.track_opts[name] = body;
+      if (!cli::trim_ascii(t).empty()) cli::parse_track_opts(t, c.track_opts);
     }
     double card_h2d_gbs = 0.0;
     double card_d2h_gbs = 0.0;
@@ -498,11 +449,12 @@ class GpuBackend final : public Backend {
     uint64_t min_stage_tier_vram = 0;
     size_t n_planned_stages = 1;
     bool planned_tp_ep = false;
-    const auto default_engine_max_rows = [](bool multi_stages, uint64_t vram_b, int req_slots, bool allow_128 = false) -> int {
+    const auto default_engine_max_rows = [&](bool multi_stages, uint64_t vram_b, int req_slots, bool allow_128 = false) -> int {
       const int cap = allow_128 ? gpu::kMaxWindowRows : std::min(gpu::kMaxWindowRows, 64);
       const auto d2m = platform::env_utf8("VX_DFLASH2_MODEL");
       if (d2m && !d2m->empty() && req_slots >= 2 && (multi_stages || vram_b >= 45'000'000'000ULL)) {
-        return std::min(cap, std::max(32, req_slots * 8));
+        const int per_slot = (allow_128 && (n_planned_stages >= 4 || vram_b >= 23'000'000'000ULL)) ? 16 : 8;
+        return std::min({cap, 256, std::max(32, req_slots * per_slot)});
       }
       if (allow_128 && req_slots >= 8 && multi_stages) {
         return std::min(cap, std::max(64, req_slots * 8));

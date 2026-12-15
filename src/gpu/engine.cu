@@ -1648,20 +1648,40 @@ void kcheck_volta_p15(int& fails) {
     VX_CK(cudaMalloc(&d_t320, M_hc * 4));
     VX_CK(cudaMalloc(&d_inj, 16));
     VX_CK(cudaMalloc(&d_mix, H_hc * 4));
+    int cur_dev_hc = 0;
+    VX_CK(cudaGetDevice(&cur_dev_hc));
+    cudaStream_t st_hc_a = nullptr, st_hc_b = nullptr;
+    VX_CK(cudaStreamCreateWithFlags(&st_hc_a, cudaStreamNonBlocking));
+    VX_CK(cudaStreamCreateWithFlags(&st_hc_b, cudaStreamNonBlocking));
+    (void)dense::tc2_slot(st_hc_a);
+    const int slot_hc_b = dense::tc2_slot(st_hc_b);
     for (int inj_t : {static_cast<int>(T_F32), static_cast<int>(T_Q8_0)}) {
       const uint8_t* d_iw = (inj_t == T_Q8_0) ? d_iw_q8 : d_iw_f32;
       const int64_t irb = (inj_t == T_Q8_0) ? dn_rb : static_cast<int64_t>(K_hc) * 4;
-      for (int pre : {0, 1}) {
-        VX_CK(cudaMemset(d_t320, 0, M_hc * 4));
-        VX_CK(cudaMemset(d_inj, 0, 16));
-        VX_CK(cudaMemset(d_mix, 0, H_hc * 4));
+      for (int pre : {0, 1, 2}) {
+        cudaStream_t run_st = (pre == 2) ? st_hc_b : nullptr;
+        const bool use_ffn = (pre == 2);
+        VX_CK(cudaMemsetAsync(d_t320, 0, M_hc * 4, run_st));
+        VX_CK(cudaMemsetAsync(d_inj, 0, 16, run_st));
+        VX_CK(cudaMemsetAsync(d_mix, 0, H_hc * 4, run_st));
         if (pre == 1) {
           const int slot_hc = dense::tc2_slot(nullptr);
           if (H_hc == 2048) dense::p15::hc_ss4_hyp4s_kernel<2048><<<dim3(8, 1), 256>>>(nullptr, 0, 1, slot_hc, d_hyp, d_nw, d_hyp4s);
           else dense::p15::hc_ss4_hyp4s_kernel<2560><<<dim3(10, 1), 256>>>(nullptr, 0, 1, slot_hc, d_hyp, d_nw, d_hyp4s);
+        } else if (pre == 2) {
+          if (H_hc == 2048) dense::p15::hc_ss4_hyp4s_kernel<2048><<<dim3(8, 1), 256, 0, run_st>>>(nullptr, 0, 1, slot_hc_b, d_hyp, d_nw, d_hyp4s);
+          else dense::p15::hc_ss4_hyp4s_kernel<2560><<<dim3(10, 1), 256, 0, run_st>>>(nullptr, 0, 1, slot_hc_b, d_hyp, d_nw, d_hyp4s);
+          float* dst_ffn = dense::p15::hc_q8s_ffn_ss4_ptr(slot_hc_b);
+          const float* src_ss0 = dense::p15::hc_q8s_ss4_ptr(slot_hc_b);
+          if (!(slot_hc_b >= 1 && dst_ffn != nullptr && src_ss0 != nullptr))
+            fail("hc_q8s_ffn_ss4_ptr/hc_q8s_ss4_ptr must resolve non-null on multi-stream slot >= 1");
+          VX_CK(cudaMemcpyAsync(dst_ffn, src_ss0, static_cast<size_t>(4 * (H_hc / 256)) * sizeof(float),
+                                cudaMemcpyDeviceToDevice, run_st));
         }
         dense::p15::launch_hc_q8s(nullptr, 1, d_dn, d_up, d_iw, inj_t, irb, true,
-                                  d_nw, eps_hc, d_hyp, K_hc, d_hyp4s, d_t320, M_hc, d_inj, d_mix, pre != 0, nullptr, H_hc, true);
+                                  d_nw, eps_hc, d_hyp, K_hc, d_hyp4s, d_t320, M_hc, d_inj, d_mix,
+                                  pre != 0, run_st, H_hc, true, use_ffn);
+        if (run_st) VX_CK(cudaStreamSynchronize(run_st));
         VX_CK(cudaGetLastError());
         std::vector<float> got_t(M_hc), got_i(4), got_m(H_hc);
         VX_CK(cudaMemcpy(got_t.data(), d_t320, M_hc * 4, cudaMemcpyDeviceToHost));
@@ -1677,6 +1697,10 @@ void kcheck_volta_p15(int& fails) {
                          H_hc, inj_t == T_Q8_0 ? "Q8_0" : "F32", pre, em_t, em_i, em_m));
       }
     }
+    dense::tc2_release_slot(cur_dev_hc, st_hc_b);
+    dense::tc2_release_slot(cur_dev_hc, st_hc_a);
+    (void)cudaStreamDestroy(st_hc_b);
+    (void)cudaStreamDestroy(st_hc_a);
     cudaFree(d_dn), cudaFree(d_up), cudaFree(d_iw_f32), cudaFree(d_iw_q8), cudaFree(d_hyp), cudaFree(d_nw);
     cudaFree(d_hyp4s), cudaFree(d_t320), cudaFree(d_inj), cudaFree(d_mix);
   }

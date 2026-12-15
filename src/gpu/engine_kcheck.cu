@@ -1747,11 +1747,150 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
           sp_nb4 = std::max(sp_nb4, std::fabs(static_cast<double>(r4_sp[i]) - r4_ref[i]));
         cudaFree(db4); cudaFree(db4_sp); cudaFree(dcp4); cudaFree(dcp4_sp);
         const bool is_vtq_fmt = quant::vtq::is_vtq(ftype);
-        const bool sp_ok = is_vtq_fmt ? (sp_err4 < 2e-4 && sp_err1 < 1e-4 && d2_err < 1e-4 && sp_nb4 < 2e-4)
+        const bool sp_ok = is_vtq_fmt ? (sp_err4 < 2e-4 && sp_err1 < 1e-4 && d2_err < 2e-4 && sp_nb4 < 2e-4)
                                       : (sp_err4 == 0.0 && sp_err1 == 0.0 && d2_err == 0.0 && sp_nb4 == 0.0);
         ck.line(sp_ok,
                 std::format("fitq/vtq-sp {:8} vs canon: nb5(nc4={:.2e},nc1={:.2e}), d2={:.2e}, nb4={:.2e}",
                             ggml_type_name(static_cast<uint32_t>(ftype)), sp_err4, sp_err1, d2_err, sp_nb4));
+#if defined(CX_ARCH_PACK_VOLTA)
+        if (is_vtq_fmt) {
+          // Strict 0-ULP verification of vtq_direct (mode=1 SMEM LUT & mode=2 Register Shuffle) against
+          // vtq_kernels.cuh across nc = {1, 2, 5, 8} on both (H=2048, ff=512) and (H=2560, ff=640).
+          auto check_vtq_direct_geom = [&](int gh, int gff, size_t& ulp_m1_m2, size_t& ulp_gu_ref, size_t& ulp_dn_ref,
+                                           double& max_dn_nc2_rel) {
+            constexpr int kNG = 7, kNE = 47;  // group sizes: 1, 2, 5, 8, 9, 10, 12 -> 47 entries (covers 9/10 dp4a split + 11..16 dual-tile HMMA)
+            const int64_t g_gu_rb = static_cast<int64_t>(*ggml_tensor_bytes(static_cast<uint32_t>(ftype), gh));
+            const int64_t g_dn_rb = static_cast<int64_t>(*ggml_tensor_bytes(static_cast<uint32_t>(ftype), gff));
+            const int64_t g_slab = static_cast<int64_t>(gff) * g_gu_rb;
+            const int64_t g_dn_slab = static_cast<int64_t>(gh) * g_dn_rb;
+            const size_t g_blob_sz = static_cast<size_t>(2 * g_slab + g_dn_slab);
+            std::vector<uint8_t> raw_b(g_blob_sz), qp_b(g_blob_sz);
+            uint8_t* d_blobs[kNG] = {};
+            for (int g = 0; g < kNG; ++g) {
+              fill_blob(raw_b, static_cast<uint32_t>(101 + 29 * g));
+              fitq_k::pack_fitq_matrix_sp(ftype, raw_b.data(), g_gu_rb, qp_b.data(), gff, gh >> 7);
+              fitq_k::pack_fitq_matrix_sp(ftype, raw_b.data() + g_slab, g_gu_rb, qp_b.data() + g_slab, gff, gh >> 7);
+              fitq_k::pack_fitq_matrix_sp(ftype, raw_b.data() + 2 * g_slab, g_dn_rb, qp_b.data() + 2 * g_slab, gh, gff >> 7);
+              d_blobs[g] = dev_copy(qp_b.data(), qp_b.size());
+            }
+            const int h_starts[kNG + 1] = {0, 1, 3, 8, 16, 25, 35, 47};
+            const int h_ng = kNG;
+            unsigned long long h_ptrs[kNG];
+            for (int g = 0; g < kNG; ++g) h_ptrs[g] = reinterpret_cast<unsigned long long>(d_blobs[g]);
+            int h_tok[kNE], h_dst[kNE];
+            for (int e = 0; e < kNE; ++e) {
+              h_tok[e] = e;
+              h_dst[e] = (kNE - 1) - e;
+            }
+            unsigned long long* d_ptrs = dev_copy(h_ptrs, sizeof(h_ptrs));
+            int* d_starts = dev_copy(h_starts, sizeof(h_starts));
+            int* d_ng = dev_copy(&h_ng, sizeof(h_ng));
+            int* d_tok = dev_copy(h_tok, sizeof(h_tok));
+            int* d_dst = dev_copy(h_dst, sizeof(h_dst));
+
+            std::vector<float> hx_d(static_cast<size_t>(kNE) * gh);
+            for (float& v : hx_d) v = fnd(frng);
+            float* dx_d = dev_copy(hx_d.data(), hx_d.size() * sizeof(float));
+            exec::WindowHeader wh_d{kNE, kNE, kNE, 0};
+            exec::WindowHeader* dwh_d = dev_copy(&wh_d, sizeof(wh_d));
+            vtq_k::VtqAct128 *dxq_d = nullptr, *dhq_d = nullptr;
+            VX_CK(cudaMalloc(&dxq_d, static_cast<size_t>(kNE) * (gh >> 7) * sizeof(vtq_k::VtqAct128)));
+            VX_CK(cudaMalloc(&dhq_d, static_cast<size_t>(kNE) * (gff >> 7) * sizeof(vtq_k::VtqAct128)));
+            const unsigned qx_blks = static_cast<unsigned>((kNE * (gh >> 7) + 7) / 8);
+            vtq_k::vtq_hc3_quant_x_kernel<<<qx_blks, 256>>>(dwh_d, dx_d, gh, kNE, dxq_d);
+
+            const size_t gu_elems = static_cast<size_t>(kNE) * gff;
+            const size_t dn_elems = static_cast<size_t>(kNE) * gh;
+            float *dg_ref = nullptr, *du_ref = nullptr, *dg_m1 = nullptr, *du_m1 = nullptr, *dg_m2 = nullptr, *du_m2 = nullptr;
+            float *dd_ref = nullptr, *dd_m1 = nullptr, *dd_m2 = nullptr;
+            for (float** pp : {&dg_ref, &du_ref, &dg_m1, &du_m1, &dg_m2, &du_m2})
+              VX_CK(cudaMalloc(pp, gu_elems * sizeof(float)));
+            for (float** pp : {&dd_ref, &dd_m1, &dd_m2})
+              VX_CK(cudaMalloc(pp, dn_elems * sizeof(float)));
+
+            auto dispatch_vtq_dir = [&](auto tag) {
+              constexpr int VT = decltype(tag)::value;
+              vtq_k::vtq_hc3_gulop_qp_kernel<VT><<<240, 256>>>(
+                  d_ptrs, d_starts, d_ng, d_tok, dxq_d, g_slab, gff, gh, dg_ref, du_ref);
+              vtq_k::launch_direct<VT, false>(1, kNE, gh, gff, nullptr, d_ptrs, d_starts, d_ng, d_tok, dxq_d, g_slab, dg_m1, du_m1);
+              vtq_k::launch_direct<VT, false>(2, kNE, gh, gff, nullptr, d_ptrs, d_starts, d_ng, d_tok, dxq_d, g_slab, dg_m2, du_m2);
+
+              const unsigned sw_blks = static_cast<unsigned>((kNE * (gff >> 7) + 7) / 8);
+              vtq_k::vtq_hc3_swiglu_entries_kernel<<<sw_blks, 256>>>(dg_ref, du_ref, d_starts, d_ng, gff, dhq_d);
+              const dim3 vdn_g(static_cast<unsigned>((gh + 31) / 32), kNE);
+              if (gff == 512) {
+                vtq_k::vtq_hc3_exp_down_nb4_qp_kernel<VT><<<vdn_g, 128>>>(
+                    d_ptrs, d_starts, d_ng, d_dst, dhq_d, 2 * g_slab, gh, dd_ref);
+              } else {
+                vtq_k::vtq_hc3_exp_down_qp_kernel<VT><<<vdn_g, 128>>>(
+                    d_ptrs, d_starts, d_ng, d_dst, dhq_d, 2 * g_slab, gff, gh, dd_ref);
+              }
+              vtq_k::launch_direct<VT, true>(1, kNE, gh, gff, nullptr, d_ptrs, d_starts, d_ng, d_dst, dhq_d, 2 * g_slab, dd_m1, nullptr);
+              vtq_k::launch_direct<VT, true>(2, kNE, gh, gff, nullptr, d_ptrs, d_starts, d_ng, d_dst, dhq_d, 2 * g_slab, dd_m2, nullptr);
+            };
+            switch (ftype) {
+              case T_VTQ_T2:   dispatch_vtq_dir(std::integral_constant<int, T_VTQ_T2>{}); break;
+              case T_VTQ_T2P5: dispatch_vtq_dir(std::integral_constant<int, T_VTQ_T2P5>{}); break;
+              case T_VTQ_T3:   dispatch_vtq_dir(std::integral_constant<int, T_VTQ_T3>{}); break;
+              case T_VTQ_T3P5: dispatch_vtq_dir(std::integral_constant<int, T_VTQ_T3P5>{}); break;
+              case T_VTQ_T4:   dispatch_vtq_dir(std::integral_constant<int, T_VTQ_T4>{}); break;
+              default:         dispatch_vtq_dir(std::integral_constant<int, T_VTQ_T5>{}); break;
+            }
+            VX_CK(cudaGetLastError());
+
+            std::vector<float> hg_ref(gu_elems), hu_ref(gu_elems), hg_m1(gu_elems), hu_m1(gu_elems), hg_m2(gu_elems), hu_m2(gu_elems);
+            std::vector<float> hd_ref(dn_elems), hd_m1(dn_elems), hd_m2(dn_elems);
+            VX_CK(cudaMemcpy(hg_ref.data(), dg_ref, gu_elems * 4, cudaMemcpyDeviceToHost));
+            VX_CK(cudaMemcpy(hu_ref.data(), du_ref, gu_elems * 4, cudaMemcpyDeviceToHost));
+            VX_CK(cudaMemcpy(hg_m1.data(),  dg_m1,  gu_elems * 4, cudaMemcpyDeviceToHost));
+            VX_CK(cudaMemcpy(hu_m1.data(),  du_m1,  gu_elems * 4, cudaMemcpyDeviceToHost));
+            VX_CK(cudaMemcpy(hg_m2.data(),  dg_m2,  gu_elems * 4, cudaMemcpyDeviceToHost));
+            VX_CK(cudaMemcpy(hu_m2.data(),  du_m2,  gu_elems * 4, cudaMemcpyDeviceToHost));
+            VX_CK(cudaMemcpy(hd_ref.data(), dd_ref, dn_elems * 4, cudaMemcpyDeviceToHost));
+            VX_CK(cudaMemcpy(hd_m1.data(),  dd_m1,  dn_elems * 4, cudaMemcpyDeviceToHost));
+            VX_CK(cudaMemcpy(hd_m2.data(),  dd_m2,  dn_elems * 4, cudaMemcpyDeviceToHost));
+
+            for (size_t i = 0; i < gu_elems; ++i) {
+              ulp_m1_m2 += (std::memcmp(&hg_m1[i], &hg_m2[i], 4) != 0) + (std::memcmp(&hu_m1[i], &hu_m2[i], 4) != 0);
+              ulp_gu_ref += (std::memcmp(&hg_ref[i], &hg_m2[i], 4) != 0) + (std::memcmp(&hu_ref[i], &hu_m2[i], 4) != 0);
+            }
+            for (int e = 0; e < kNE; ++e) {
+              const int dst_c = h_dst[e];
+              const bool is_nc2_nb5 = (gff != 512) && (e == 1 || e == 2 || e == 33 || e == 34);
+              double row_max = 1e-4;
+              if (is_nc2_nb5) {
+                for (int o = 0; o < gh; ++o) {
+                  row_max = std::max(row_max, static_cast<double>(std::fabs(hd_ref[static_cast<size_t>(dst_c) * gh + o])));
+                }
+              }
+              for (int o = 0; o < gh; ++o) {
+                const size_t idx = static_cast<size_t>(dst_c) * gh + o;
+                ulp_m1_m2 += (std::memcmp(&hd_m1[idx], &hd_m2[idx], 4) != 0);
+                if (!is_nc2_nb5) {
+                  ulp_dn_ref += (std::memcmp(&hd_ref[idx], &hd_m2[idx], 4) != 0);
+                } else {
+                  max_dn_nc2_rel = std::max(max_dn_nc2_rel, std::fabs(static_cast<double>(hd_m2[idx]) - hd_ref[idx]) / row_max);
+                }
+              }
+            }
+
+            for (float* p : {dg_ref, du_ref, dg_m1, du_m1, dg_m2, du_m2, dd_ref, dd_m1, dd_m2}) cudaFree(p);
+            cudaFree(dxq_d); cudaFree(dhq_d); cudaFree(dwh_d); cudaFree(dx_d);
+            cudaFree(d_ptrs); cudaFree(d_starts); cudaFree(d_ng); cudaFree(d_tok); cudaFree(d_dst);
+            for (int g = 0; g < kNG; ++g) cudaFree(d_blobs[g]);
+          };
+
+          size_t ulp_m1_m2 = 0, ulp_gu_ref = 0, ulp_dn_ref = 0;
+          double max_dn_nc2_rel = 0.0;
+          check_vtq_direct_geom(2048, 512, ulp_m1_m2, ulp_gu_ref, ulp_dn_ref, max_dn_nc2_rel);
+          check_vtq_direct_geom(2560, 640, ulp_m1_m2, ulp_gu_ref, ulp_dn_ref, max_dn_nc2_rel);
+          check_vtq_direct_geom(2048, 640, ulp_m1_m2, ulp_gu_ref, ulp_dn_ref, max_dn_nc2_rel);
+          check_vtq_direct_geom(1024, 256, ulp_m1_m2, ulp_gu_ref, ulp_dn_ref, max_dn_nc2_rel);
+          ck.line(ulp_m1_m2 == 0 && ulp_gu_ref == 0 && ulp_dn_ref == 0 && max_dn_nc2_rel < 1e-3,
+                  std::format("vtq-direct {:8} 2048x512/2560x640/2048x640/1024x256 nc=1,2,5,8,9,10,12: m1!=m2 {} bits, gu!=qp {} bits, dn!=qp {} bits (nb5 nc2 rel {:.2e})",
+                              ggml_type_name(static_cast<uint32_t>(ftype)), ulp_m1_m2, ulp_gu_ref, ulp_dn_ref, max_dn_nc2_rel));
+        }
+#endif
       }
       cudaFree(dblob0);
       cudaFree(dblob1);

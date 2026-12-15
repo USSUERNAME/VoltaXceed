@@ -61,6 +61,7 @@ extern char** environ;
 #include "serve/notice.h"
 #include "serve/openai.h"
 #include "serve/sched.h"
+#include "serve/selection_opts.h"
 #include "serve/sha256.h"
 #include "serve/tokenizer.h"
 #include "spec/prose.h"
@@ -249,45 +250,13 @@ Args parse(int argc, char** argv, int from) {
 }
 
 kern::Selection parse_selection(const Args& a) {
-  const std::string mode_str = a.get("mode", "default");
-  if (mode_str != "default" && mode_str != "exact" && mode_str != "reproducible") {
-    fail("--mode {}: expected default, exact, or reproducible", mode_str);
-  }
-  kern::validate_selection_csv(a.get("opt-in", ""), a.has("opt-in"), a.get("disable", ""), a.has("disable"));
-  kern::Selection s;
-  s.mode = mode_str == "exact" ? kern::Mode::Exact
-         : mode_str == "reproducible" ? kern::Mode::Reproducible
-         : kern::Mode::Default;
-  s.verify = a.has("verify") && a.get("verify", "0") != "0";
-  s.require_batch_invariance = a.has("reproducible") && a.get("reproducible", "0") != "0";
-  if (a.has("opt-in")) s.opt_in = kern::split_selection_csv(a.get("opt-in"), "--opt-in");
-  if (a.has("disable")) {
-    s.disable = kern::split_selection_csv(a.get("disable"), "--disable");
-  } else {
-    s.disable = {s.mode == kern::Mode::Default ? "none" : "*/dense2"};
-  }
-  if (s.mode != kern::Mode::Default && !s.has_disable("*/dense2", false)) {
-    if (s.disable.size() == 1 && s.disable[0] == "none") s.disable[0] = "*/dense2";
-    else s.disable.push_back("*/dense2");
-  }
-  if (a.has("no-relax") && a.get("no-relax", "0") != "0" && !s.has_disable("relax", false)) {
-    if (s.disable.size() == 1 && s.disable[0] == "none") s.disable[0] = "relax";
-    else s.disable.push_back("relax");
-  }
-  kern::validate_selection_options(s);
-  return s;
+  return build_serve_selection(a.opt);
 }
 
 bool cli_prefill_allowed(const Args& a) {
   if (a.get("no-prefill", "0") != "0") return false;
-  const std::string track_off = a.get("track-off", "none");
-  if (track_off != "none" && !track_off.empty()) {
-    std::stringstream ss(track_off);
-    std::string t;
-    while (std::getline(ss, t, ','))
-      if (t == "s4") return false;
-  }
-  return true;
+  const auto off = cli::parse_track_off_csv(a.get("track-off", "none"));
+  return std::find(off.begin(), off.end(), "s4") == off.end();
 }
 
 KvMode resolve_cli_kv_mode(const Args& a, std::string_view mode_str) {
@@ -1134,7 +1103,7 @@ SchedConfig sched_config(const Args& a, const Backend& b, const ModelCtx* m = nu
     }
     c.prefill_chunk_min = c.prefill_chunk_max;
   }
-  c.reproducible = (a.get("reproducible", "0") != "0") || b.info().mode == "reproducible";
+  c.reproducible = parse_selection(a).require_batch_invariance || b.info().mode == "reproducible";
   // The loaded profile advertises only a validated cap. Fixed arms preserve the original comparison.
   const std::string pf_path = a.get("debug-prefill-path", "auto");
   if (pf_path == "auto") c.prefill_path = PrefillPath::Auto;
@@ -1190,43 +1159,7 @@ bool has_cli_disable(const Args& a, std::string_view feat, const char* = nullptr
 }
 
 void resolve_cli_relax_defaults(const Args& a, float& out_relax_r, float& out_relax_prose) {
-  const std::string mode = a.get("mode", "default");
-  const std::string topt = a.get("track-opt", "");
-  const bool s3_repro = topt.rfind("s3:", 0) == 0 && topt.find("repro=1") != std::string::npos;
-  const bool exact_or_repro =
-      mode != "default" || (a.get("reproducible", "0") != "0") || a.has("check") || a.has("check-invariance") || s3_repro;
-  const bool opt_in_relax = has_cli_opt_in(a, "relax");
-  const bool dis_relax = has_cli_disable(a, "relax");
-  const bool no_relax_flag = a.get("no-relax", "0") != "0";
-  const char* env_dr = std::getenv("VX_DEFAULT_RELAX");
-  const bool env_dr_off = env_dr && *env_dr && std::strtod(env_dr, nullptr) <= 0.0;
-  const bool explicit_relax = a.has("relax") && a.getd("relax", 0.0) > 0.0;
-  const bool explicit_relax_prose = a.has("relax-prose") && a.getd("relax-prose", -1.0) > 0.0;
-  if (no_relax_flag && (explicit_relax || explicit_relax_prose || opt_in_relax)) {
-    fail("--no-relax cannot be combined with --relax / --relax-prose / --opt-in relax");
-  }
-  if (explicit_relax || explicit_relax_prose || opt_in_relax) {
-    if (exact_or_repro) {
-      fail("relaxed acceptance (--relax / --opt-in relax) is lossy and cannot be used in {} mode",
-           mode != "default" ? mode : "reproducible");
-    }
-  }
-  if (dis_relax && (explicit_relax || explicit_relax_prose)) {
-    fail("--disable relax cannot be combined with --relax / --relax-prose");
-  }
-  const bool dflt_on = !exact_or_repro && !dis_relax && !no_relax_flag && !env_dr_off;
-  const double rr = a.getd("relax", dflt_on ? 0.30 : 0.0);
-  if (rr < 0.0 || rr > 1.0) fail("--relax {}: expected a value in [0, 1]", rr);
-  if (a.has("relax") && !opt_in_relax && rr > 0.0 && static_cast<float>(rr) < 0.30f) {
-    fail("--relax below 0.30 requires --opt-in relax");
-  }
-  out_relax_r = static_cast<float>(rr);
-  const double rp = a.has("relax-prose") ? a.getd("relax-prose", 0.10) : ((rr > 0.0 && !env_dr_off) ? 0.10 : -1.0);
-  if (a.has("relax-prose") && (rp < -1.0 || rp > 1.0)) fail("--relax-prose {}: expected a value in [-1, 1]", rp);
-  if (a.has("relax-prose") && !opt_in_relax && rp > 0.0 && static_cast<float>(rp) < 0.10f) {
-    fail("--relax-prose below 0.10 requires --opt-in relax");
-  }
-  out_relax_prose = static_cast<float>(rp);
+  resolve_serve_relax_defaults(a.opt, parse_selection(a), out_relax_r, out_relax_prose);
 }
 
 ApiConfig api_config(const Args& a, const ModelCtx* m = nullptr) {
@@ -2252,6 +2185,9 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
     const int tr = a.geti("turns", 2);
     if (tr < 0) fail("vx bench: --turns must be >= 0, got {}", tr);
   }
+  if (a.has("each-item") && a.has("check-invariance")) {
+    fail("vx bench: --check-invariance cannot be combined with --each-item");
+  }
   ModelCtx m;
   const bool want_gpu = a.get("backend", gpu && gpu->make_backend ? "gpu" : "mock") == "gpu";
   load_model(a, m, want_gpu);
@@ -2290,14 +2226,111 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
   }
   auto sched = std::make_unique<Scheduler>(*backends[0], sched_config(a, *backends[0], &m));
   for (size_t r = 1; r < backends.size(); ++r) sched->add_replica(*backends[r]);
-  const auto items = load_set(a, m);
+  auto split_by = [](const std::string& s, char d) {
+    std::vector<std::string> r;
+    size_t p = 0;
+    while (p <= s.size()) {
+      const size_t q = s.find(d, p);
+      if (q == std::string::npos) { r.push_back(s.substr(p)); break; }
+      r.push_back(s.substr(p, q - p));
+      p = q + 1;
+    }
+    return r;
+  };
+  std::vector<std::string> set_specs = a.has("set") ? split_by(a.get("set"), ';') : std::vector<std::string>{""};
+  std::vector<std::string> out_specs = a.has("out") ? split_by(a.get("out"), ';') : std::vector<std::string>{};
+  if (!out_specs.empty() && out_specs.size() != set_specs.size())
+    fail("vx bench: --out has {} entries but --set has {} entries", out_specs.size(), set_specs.size());
+  if (!out_specs.empty()) {
+    auto norm_p = [](const std::string& raw) -> std::string {
+      if (raw.empty()) return {};
+      std::error_code ec;
+      fs::path ap = fs::absolute(utf8_path(raw), ec);
+      if (ec) ap = utf8_path(raw);
+      ec.clear();
+      const fs::path wp = fs::weakly_canonical(ap, ec);
+      return path_to_utf8(ec ? ap.lexically_normal() : wp);
+    };
+    std::set<std::string> seen_outs;
+    std::set<std::string> seen_sets;
+    for (const auto& sp_raw : set_specs) {
+      std::string sp = sp_raw;
+      std::error_code ec;
+      if (!sp.empty() && !fs::exists(utf8_path(sp), ec)) {
+        const size_t at_pos = sp.rfind('@');
+        if (at_pos != std::string::npos) {
+          const std::string n_part = sp.substr(at_pos + 1);
+          if (!n_part.empty() &&
+              std::all_of(n_part.begin(), n_part.end(), [](unsigned char c) { return (c >= '0' && c <= '9') || c == ','; })) {
+            sp = sp.substr(0, at_pos);
+          }
+        }
+      }
+      if (!sp.empty()) seen_sets.insert(norm_p(sp));
+    }
+    for (const auto& op_raw : out_specs) {
+      if (op_raw.empty()) fail("vx bench: empty --out path segment");
+      const std::string np = norm_p(op_raw);
+      if (!seen_outs.insert(np).second) fail("vx bench: duplicate --out path '{}'", op_raw);
+      if (seen_sets.count(np)) fail("vx bench: --out path '{}' collides with --set input file", op_raw);
+    }
+  }
+  int total_mismatches = 0;
+  for (size_t set_idx = 0; set_idx < set_specs.size(); ++set_idx) {
+  SchedStats st_base = sched->stats();
+  SchedStats st_acc{};
+  auto accum_sched_delta = [](SchedStats& dst, const SchedStats& cur, const SchedStats& base) {
+    auto sub = [](uint64_t c, uint64_t b) -> uint64_t { return c >= b ? (c - b) : 0ULL; };
+    dst.windows += sub(cur.windows, base.windows);
+    dst.decode_rows += sub(cur.decode_rows, base.decode_rows);
+    dst.prefill_tokens += sub(cur.prefill_tokens, base.prefill_tokens);
+    dst.reuse_hits += sub(cur.reuse_hits, base.reuse_hits);
+    dst.est_window_us = cur.est_window_us;
+    dst.est_prefill_us_per_token = cur.est_prefill_us_per_token;
+    dst.lane_windows[0] += sub(cur.lane_windows[0], base.lane_windows[0]);
+    dst.lane_windows[1] += sub(cur.lane_windows[1], base.lane_windows[1]);
+    for (int sm = 0; sm < 4; ++sm) {
+      if (cur.stagger_mode[sm] >= 0) dst.stagger_mode[sm] = cur.stagger_mode[sm];
+    }
+  };
+  Args a_set = a;
+  std::vector<int> cur_parsed_ns = parsed_ns;
+  bool cur_has_n = a.has("n") || a.has("concurrency");
+  {
+    std::string sp = set_specs[set_idx];
+    std::error_code fs_ec;
+    const bool path_exists_as_is = !sp.empty() && std::filesystem::exists(utf8_path(sp), fs_ec);
+    const size_t at_pos = path_exists_as_is ? std::string::npos : sp.rfind('@');
+    if (at_pos != std::string::npos) {
+      const std::string n_part = sp.substr(at_pos + 1);
+      const bool looks_like_n_list =
+          !n_part.empty() &&
+          std::all_of(n_part.begin(), n_part.end(), [](unsigned char c) { return (c >= '0' && c <= '9') || c == ','; });
+      if (looks_like_n_list) {
+        sp = sp.substr(0, at_pos);
+        cur_parsed_ns.clear();
+        for (const auto& ns_s : split_by(n_part, ',')) {
+          if (!ns_s.empty()) {
+            const int nv = parse_strict_int(ns_s, "--set@n");
+            if (nv < 1) fail("vx bench: --set@n values must be >= 1, got {}", nv);
+            cur_parsed_ns.push_back(nv);
+          }
+        }
+        if (cur_parsed_ns.empty()) fail("vx bench: --set@n must specify at least one integer >= 1");
+        cur_has_n = true;
+      }
+    }
+    a_set.opt["set"] = sp;
+    if (set_specs.size() > 1) std::printf("\n=== [Set %zu/%zu] %s ===\n", set_idx + 1, set_specs.size(), sp.c_str());
+  }
+  const auto items = load_set(a_set, m);
   std::vector<int> ns;
-  for (int n_val : parsed_ns) {
-    if (!a.has("n") && !a.has("concurrency") && backends[0]->info().max_slots > 0 && n_val > backends[0]->info().max_slots) continue;
+  for (int n_val : cur_parsed_ns) {
+    if (!cur_has_n && backends[0]->info().max_slots > 0 && n_val > backends[0]->info().max_slots) continue;
     ns.push_back(n_val);
   }
   if (ns.empty()) ns.push_back(std::max(1, backends[0]->info().max_slots));
-  json report = {{"backend", backends[0]->info().name}, {"mode", backends[0]->info().mode}, {"max_tokens", a.geti("max-tokens", 128)},
+  json report = {{"backend", backends[0]->info().name}, {"mode", backends[0]->info().mode}, {"set", a_set.get("set", "")}, {"max_tokens", a.geti("max-tokens", 128)},
                  {"temperature", a.getd("temperature", 0.0)}, {"relax_r", rep_relax_r}, {"relax_r_prose", rep_relax_rp}, {"runs", json::array()}};
   // alone: every item by itself (the invariance reference)
   std::map<size_t, std::vector<int32_t>> alone;
@@ -2313,6 +2346,7 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
     }
   }
   int mismatches = 0;
+  uint64_t inv_comparisons = 0;
   if (a.has("each-item")) {
     report["items_summary"] = json::array();
     for (size_t it_i = 0; it_i < items.size(); ++it_i) {
@@ -2333,9 +2367,14 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
           meas_tok += u.completion > 1 ? static_cast<uint64_t>(u.completion - 1) : 0;
           meas_win += dw;
         }
-        report["runs"].push_back({{"item", items[it_i].id}, {"kind", items[it_i].kind}, {"temperature", eff_t},
-                                  {"n", 1}, {"rep", rep}, {"tokens", u.completion}, {"windows", dw},
-                                  {"wall_s", r.wall_ms / 1000.0}, {"steady_sum_tok_s", tps}, {"ttft_ms_mean", u.ttft_ms}});
+        json run_j = {{"item", items[it_i].id}, {"kind", items[it_i].kind}, {"temperature", eff_t},
+                      {"n", 1}, {"rep", rep}, {"tokens", u.completion}, {"windows", dw},
+                      {"wall_s", r.wall_ms / 1000.0}, {"steady_sum_tok_s", tps}, {"ttft_ms_mean", u.ttft_ms}};
+        if (rep == n_reps - 1) {
+          run_j["sample_token_ids"] = r.toks[0];
+          if (m.tok) run_j["sample_text"] = m.tok->decode(r.toks[0]);
+        }
+        report["runs"].push_back(std::move(run_j));
       }
       auto svals = rep_steady;
       std::sort(svals.begin(), svals.end());
@@ -2357,6 +2396,7 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
     if (a.get("replicas", "1") == "auto" && total_cards >= 2) {
       const int want_rep = resolve_replica_plan(a, m, gpu, n).n_rep;
       if (want_rep != static_cast<int>(backends.size())) {
+        accum_sched_delta(st_acc, sched->stats(), st_base);
         sched->stop();
         sched.reset();
         backends.clear();
@@ -2367,6 +2407,7 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
                     backends[0]->info().mode.c_str(), notes.c_str());
         sched = std::make_unique<Scheduler>(*backends[0], sched_config(a, *backends[0], &m));
         for (size_t r = 1; r < backends.size(); ++r) sched->add_replica(*backends[r]);
+        st_base = sched->stats();
       }
     }
     std::vector<double> rep_steady, rep_overlap, rep_ttft;
@@ -2396,11 +2437,18 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
         dec_rates.push_back(tps);
         bool same = true;
         if (inv) {
+          ++inv_comparisons;
           same = r.toks[k] == alone[k];
           if (!same) ++mismatches;
         }
-        reqs.push_back({{"item", items[pick[k]].id}, {"kind", items[pick[k]].kind}, {"prompt", u.prompt}, {"completion", u.completion},
-                        {"ttft_ms", u.ttft_ms}, {"decode_tok_s", tps}, {"finish", finish_name(r.fin[k])}, {"same_as_alone", same}});
+        json rq = {{"item", items[pick[k]].id}, {"kind", items[pick[k]].kind}, {"prompt", u.prompt}, {"completion", u.completion},
+                   {"ttft_ms", u.ttft_ms}, {"decode_tok_s", tps}, {"finish", finish_name(r.fin[k])},
+                   {"same_as_alone", inv ? json(same) : json(nullptr)}};
+        if (rep == n_reps - 1 && k < 2) {
+          rq["sample_token_ids"] = r.toks[k];
+          if (m.tok) rq["sample_text"] = m.tok->decode(r.toks[k]);
+        }
+        reqs.push_back(std::move(rq));
       }
       // All N short requests start decoding together only after the last prefill finishes at max_ttft (sched.cpp:626 pending_short_pf).
       const double overlap_dec_s = (max_total - max_ttft) / 1000.0;
@@ -2451,7 +2499,10 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
       pick.push_back((item_idx >= 0 ? static_cast<size_t>(item_idx) : static_cast<size_t>(i)) % items.size());
     const RunOut r = run_batch(*sched, items, pick, a, 0, a.geti("cancel-after", 8), false, prose_tab);
     int same = 0;
-    for (size_t k = 1; k < pick.size(); ++k) same += !inv || r.toks[k] == alone[k];
+    for (size_t k = 1; k < pick.size(); ++k) {
+      if (inv) ++inv_comparisons;
+      same += !inv || r.toks[k] == alone[k];
+    }
     if (inv) mismatches += (n - 1) - same;
     const SchedStats st = sched->stats();
     std::printf("cancel: request 0 stopped after %zu tokens (%s), others same as alone %d/%d, scheduler active %d, cancelled %llu\n",
@@ -2473,6 +2524,7 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
         const RunOut cold = run_batch(*sched, one, {0}, a, -1, -1, false, prose_tab);
         const RunOut warm = run_batch(*sched, one, {0}, a, -1, -1, true, prose_tab);
         const bool same = cold.toks[0] == warm.toks[0];
+        ++inv_comparisons;
         std::printf("turn %d of %s: prompt %zu tokens, TTFT without reuse %.0f ms, with reuse %.0f ms (%s, %d reused), tokens %s\n", turn, items[i].id.c_str(),
                     conv.prompt.size(), cold.usage[0].ttft_ms, warm.usage[0].ttft_ms, warm.usage[0].reuse_kind.c_str(), warm.usage[0].reused,
                     same ? "same" : "DIFFERENT");
@@ -2484,22 +2536,33 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
     }
     report["turns"] = turns;
   }
-  const SchedStats st = sched->stats();
-  report["scheduler"] = {{"windows", st.windows}, {"decode_rows", st.decode_rows}, {"prefill_tokens", st.prefill_tokens},
-                         {"reuse_hits", st.reuse_hits}, {"est_window_us", st.est_window_us}, {"est_prefill_us_per_token", st.est_prefill_us_per_token},
-                         {"lane_windows", {st.lane_windows[0], st.lane_windows[1]}},
-                         {"stagger_mode", {st.stagger_mode[0], st.stagger_mode[1], st.stagger_mode[2], st.stagger_mode[3]}}};
-  report["invariance_mismatches"] = mismatches;
-  if (a.has("out")) {
-    std::ofstream o(utf8_path(a.get("out")));
-    if (!o) fail("vx bench: cannot write --out '{}'", a.get("out"));
-    o << report.dump(1);
-    if (!o) fail("vx bench: write failed for --out '{}'", a.get("out"));
-    std::printf("wrote %s\n", a.get("out").c_str());
+  accum_sched_delta(st_acc, sched->stats(), st_base);
+  report["scheduler"] = {{"windows", st_acc.windows},
+                         {"decode_rows", st_acc.decode_rows},
+                         {"prefill_tokens", st_acc.prefill_tokens},
+                         {"reuse_hits", st_acc.reuse_hits},
+                         {"est_window_us", st_acc.est_window_us},
+                         {"est_prefill_us_per_token", st_acc.est_prefill_us_per_token},
+                         {"lane_windows", {st_acc.lane_windows[0], st_acc.lane_windows[1]}},
+                         {"stagger_mode", {st_acc.stagger_mode[0], st_acc.stagger_mode[1],
+                                           st_acc.stagger_mode[2], st_acc.stagger_mode[3]}}};
+  const bool did_inv_check = inv_comparisons > 0;
+  report["invariance_checked"] = did_inv_check;
+  report["invariance_comparisons"] = inv_comparisons;
+  report["invariance_mismatches"] = did_inv_check ? json(mismatches) : json(nullptr);
+  total_mismatches += mismatches;
+  if (!out_specs.empty()) {
+    const std::string& out_p = out_specs[set_idx];
+    std::ofstream o(utf8_path(out_p));
+    if (!o) fail("vx bench: cannot write --out '{}'", out_p);
+    o << report.dump(1, ' ', false, json::error_handler_t::replace);
+    if (!o) fail("vx bench: write failed for --out '{}'", out_p);
+    std::printf("wrote %s\n", out_p.c_str());
+  }
+  if (did_inv_check) std::printf("invariance: %d mismatch(es)\n", mismatches);
   }
   sched->stop();
-  if (inv || n_turns >= 2) std::printf("invariance: %d mismatch(es)\n", mismatches);
-  return mismatches ? 3 : 0;
+  return total_mismatches ? 3 : 0;
 }
 
 // ---- vx fetch-mtp -------------------------------------------------------------------------------------------------------

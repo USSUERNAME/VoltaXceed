@@ -35,6 +35,7 @@
 
 #include "core/error.h"
 #include "core/kv_mode.h"
+#include "core/parse_util.h"
 #include "gguf/gguf.h"
 #include "gpu/engine.h"
 #include "kern/registry.h"
@@ -469,13 +470,10 @@ Setup setup(const Opt& o, size_t longest, int gen, int n_prompts) {
   c.sel.disable = kern::split_selection_csv(get(o, "disable", c.sel.mode == kern::Mode::Default ? "none" : "*/dense2"), "--disable");
   // S3's stage off by default when S1 check runs; in pure --no-s1 Default-mode runs, enable all tracks ("none") by default
   const std::string dflt_track_off = (has(o, "no-s1") && c.sel.mode == kern::Mode::Default && !c.sel.verify) ? "none" : "s3";
-  if (get(o, "track-off", dflt_track_off) != "none") c.tracks_off = split(get(o, "track-off", dflt_track_off), ',');
+  c.tracks_off = cli::parse_track_off_csv(get(o, "track-off", dflt_track_off));
   // --track-opt NAME:k=v;k=v (as vx run): e.g. s3:cpus=2-7 keeps S3's CPU lane on the cores this run was given
-  if (has(o, "track-opt")) {
-    const std::string t = get(o, "track-opt");
-    const size_t q = t.find(':');
-    if (q == std::string::npos) fail("--track-opt NAME:key=value;...");
-    c.track_opts[t.substr(0, q)] = t.substr(q + 1);
+  if (has(o, "track-opt") && !cli::trim_ascii(get(o, "track-opt")).empty()) {
+    cli::parse_track_opts(get(o, "track-opt"), c.track_opts);
   }
   {
     probe::Result inv_pr;
@@ -585,7 +583,7 @@ Setup setup(const Opt& o, size_t longest, int gen, int n_prompts) {
   sc.prune_lambda_mb = parse_strict_double(get(o, "prune", "8"), "--prune");
   if (sc.prune_lambda_mb < 0.0 || sc.prune_lambda_mb > 1e9) fail("--prune {}: expected value in [0, 1e9]", sc.prune_lambda_mb);
   const bool fast_dflt = c.sel.mode == kern::Mode::Default && !c.sel.verify;
-  const bool s3_repro_opt = c.track_opts.count("s3") && c.track_opts.at("s3").find("repro=1") != std::string::npos;
+  const bool s3_repro_opt = cli::track_opts_s3_repro(c.track_opts, get(o, "track-off", dflt_track_off));
   const bool repro_flag = has(o, "reproducible") && get(o, "reproducible", "1") != "0";
   if (s3_repro_opt || repro_flag) c.sel.require_batch_invariance = true;
   const bool exact_or_repro = c.sel.mode != kern::Mode::Default || c.sel.require_batch_invariance;
@@ -2402,7 +2400,12 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
   parse_validated_sampler_opts(o, scfg, "0", "0", "rep", false);
   scfg.seed = parse_strict_u64(get(o, "seed", "1"), "--seed");
   if (get(o, "grammar") == "synthetic") scfg.grammar = std::make_shared<SyntheticGrammar>(mb.hp.effective_vocab());
-  const bool s3_repro_b = s.cfg.track_opts.count("s3") && s.cfg.track_opts.at("s3").find("repro=1") != std::string::npos;
+  std::string track_off_b;
+  for (size_t ti = 0; ti < s.cfg.tracks_off.size(); ++ti) {
+    if (ti) track_off_b += ",";
+    track_off_b += s.cfg.tracks_off[ti];
+  }
+  const bool s3_repro_b = cli::track_opts_s3_repro(s.cfg.track_opts, track_off_b);
   const bool exact_or_repro_b =
       s.cfg.sel.mode != kern::Mode::Default || s.cfg.sel.require_batch_invariance || s3_repro_b ||
       (has(o, "reproducible") && get(o, "reproducible", "1") != "0");

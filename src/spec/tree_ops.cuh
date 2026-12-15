@@ -646,6 +646,104 @@ __global__ void __launch_bounds__(64, 6) tree_gdn_step_w16_kernel(
   }
 }
 
+
+__global__ void __launch_bounds__(128, 4) tree_gdn_step_stage4_c32_kernel(
+    const TreeHdr* th, const TreeReq* treqs, const Row* rows, const RequestSlot* slots, const TreeRow* trows,
+    Pools p, int gl, const float* conv_out, const float* a_in, const float* b_in,
+    const float* A, const float* dt_bias, Dims d, float* o_out, Scratch sc) {
+  // 4-warp x 32-contiguous-column coalesced stage-4 GDN recurrence for multi-request windows (nreq >= 2).
+  // Eliminates 16 KB strided 4-sector uncoalesced state traffic while keeping 0-ULP bit-identity with S1 and commit_gdn_kernel.
+  __shared__ __align__(16) float sk4[4][128], sq4[4][128];
+  __shared__ float values[4][32], decays[4], betas[4], ain[4], bin[4];
+  __shared__ float red_kv[4][33], red_o[4][33];
+  __shared__ Row meta[4];
+  __shared__ TreeRow tmeta[4];
+  const int head = static_cast<int>(blockIdx.x), c0 = static_cast<int>(blockIdx.y) * 32, q = static_cast<int>(blockIdx.z);
+  if (q >= th->n_req) return;
+  const TreeReq tq = treqs[q];
+  const int tid = static_cast<int>(threadIdx.x), lc = tid & 31, rg = tid >> 5, col = c0 + lc;
+  float* S = p.gdn_state + ((static_cast<int64_t>(slots[tq.req].state) * p.n_gdn + gl) * d.v_heads + head) * d.kd * d.vd;
+  const int kh = head % d.k_heads;
+  float s[32];
+#pragma unroll
+  for (int k = 0; k < 32; ++k) s[k] = kern::sld(&S[(rg * 32 + k) * d.vd + col]);
+  int cur = -1;
+  for (int base = 0; base < tq.count; base += 4) {
+    const int num = min(4, tq.count - base);
+    __syncthreads();
+    if (tid < num) {
+      const int idx = tq.first + base + tid;
+      meta[tid] = rows[idx];
+      tmeta[tid] = trows[idx];
+      const float av0 = a_in[idx * d.v_heads + head];
+      const float bv0 = b_in[idx * d.v_heads + head];
+      ain[tid] = av0;
+      bin[tid] = bv0;
+      const float av = av0 + dt_bias[head];
+      const float sp = av > 20.f ? av : log1pf(expf(av));
+      decays[tid] = expf(A[head] * sp);
+      betas[tid] = kern::sigmoid_f(bv0);
+    }
+    if (rg < num) {
+      const float* c = conv_out + static_cast<int64_t>(tq.first + base + rg) * d.conv_dim;
+      values[rg][lc] = c[2 * d.k_heads * d.kd + head * d.vd + col];
+      reinterpret_cast<float4*>(sq4[rg])[lc] = reinterpret_cast<const float4*>(c + kh * 128)[lc];
+      reinterpret_cast<float4*>(sk4[rg])[lc] = reinterpret_cast<const float4*>(c + (kh + d.k_heads) * 128)[lc];
+    }
+    __syncthreads();
+#pragma unroll 1
+    for (int j = 0; j < num; ++j) {
+      const int i = base + j, r = tq.first + i;
+      const Row row = meta[j];
+      const float* sk = sk4[j];
+      const float* sq = sq4[j];
+      const float v = values[j][lc], beta = betas[j], decay = decays[j];
+      const bool cert = certain(row);
+      if (!cert && row.parent != cur) {
+        const int par = row.parent;
+        const bool from_committed = par < 0 || certain(rows[par]);
+        const float* src = from_committed ? S : sc.frontier + (static_cast<int64_t>(trows[par].save) * d.v_heads + head) * d.kd * d.vd;
+#pragma unroll
+        for (int k = 0; k < 32; ++k) s[k] = src[(rg * 32 + k) * d.vd + col];
+      }
+      float kv = 0.f;
+#pragma unroll
+      for (int k = 0; k < 32; ++k) s[k] = s[k] * decay;
+#pragma unroll
+      for (int k = 0; k < 32; ++k) kv = fmaf(s[k], sk[rg * 32 + k], kv);
+      red_kv[rg][lc] = kv;
+      __syncthreads();
+      const float kvc = red_kv[0][lc] + red_kv[1][lc] + red_kv[2][lc] + red_kv[3][lc];
+      const float delta = (v - kvc) * beta;
+      float o = 0.f;
+#pragma unroll
+      for (int k = 0; k < 32; ++k) {
+        s[k] = fmaf(sk[rg * 32 + k], delta, s[k]);
+        o = fmaf(s[k], sq[rg * 32 + k], o);
+      }
+      if (cert && i == tq.n_certain - 1) {
+#pragma unroll
+        for (int k = 0; k < 32; ++k) kern::sst(&S[(rg * 32 + k) * d.vd + col], s[k]);
+      }
+      const TreeRow tr = tmeta[j];
+      if (!cert && tr.save >= 0) {
+        float* dst = sc.frontier + (static_cast<int64_t>(tr.save) * d.v_heads + head) * d.kd * d.vd;
+#pragma unroll
+        for (int k = 0; k < 32; ++k) dst[(rg * 32 + k) * d.vd + col] = s[k];
+      }
+      if (!cert && blockIdx.y == 0 && tid == 0) {
+        sc.gab[sidx(gl, sc.n_slots, tr.slot) * 2 * d.v_heads + head] = ain[j];
+        sc.gab[sidx(gl, sc.n_slots, tr.slot) * 2 * d.v_heads + d.v_heads + head] = bin[j];
+      }
+      red_o[rg][lc] = o;
+      __syncthreads();
+      if (rg == 0) o_out[static_cast<int64_t>(r) * d.v_heads * d.vd + head * d.vd + col] =
+          red_o[0][lc] + red_o[1][lc] + red_o[2][lc] + red_o[3][lc];
+      cur = r;
+    }
+  }
+}
+
 inline void launch_tree_gdn_step(int nreq, const TreeHdr* th, const TreeReq* treqs, const Row* rows,
                                  const RequestSlot* slots, const TreeRow* trows, Pools p, int gl,
                                  const float* conv_out, const float* a_in, const float* b_in,
@@ -655,10 +753,20 @@ inline void launch_tree_gdn_step(int nreq, const TreeHdr* th, const TreeReq* tre
     const char* v = std::getenv("VX_VTQ_GDN_STAGE4");
     return (!v || !*v) ? true : (std::atoi(v) != 0);
   }();
-  if (stage4 && m == 1 && nreq == 1 && d.kd == 128 && d.vd == 128 && d.conv_dim % 4 == 0 &&
+  static const bool gdn_c32 = [] {
+    const char* v = std::getenv("VX_VTQ_GDN_C32");
+    return (!v || !*v) ? true : (std::atoi(v) != 0);
+  }();
+  if (stage4 && d.kd == 128 && d.vd == 128 && d.conv_dim % 4 == 0 &&
       (reinterpret_cast<uintptr_t>(conv_out) & 15u) == 0u) {
-    tree_gdn_step_stage4_kernel<<<dim3(d.v_heads, d.vd / 8, nreq), 32, 0, st>>>(
-        th, treqs, rows, slots, trows, p, gl, conv_out, a_in, b_in, A, dt_bias, d, o_out, sc);
+    if (nreq >= 2 && gdn_c32) {
+      const dim3 grid_c32(static_cast<unsigned>(d.v_heads), static_cast<unsigned>(d.vd / 32), static_cast<unsigned>(nreq));
+      tree_gdn_step_stage4_c32_kernel<<<grid_c32, 128, 0, st>>>(
+          th, treqs, rows, slots, trows, p, gl, conv_out, a_in, b_in, A, dt_bias, d, o_out, sc);
+    } else {
+      tree_gdn_step_stage4_kernel<<<dim3(d.v_heads, d.vd / 8, nreq), 32, 0, st>>>(
+          th, treqs, rows, slots, trows, p, gl, conv_out, a_in, b_in, A, dt_bias, d, o_out, sc);
+    }
   } else if (m == 1) {
     tree_gdn_step_w8_kernel<<<dim3(d.v_heads, d.vd / 8, nreq), 32, 0, st>>>(
         th, treqs, rows, slots, trows, p, gl, conv_out, a_in, b_in, A, dt_bias, d, o_out, sc);

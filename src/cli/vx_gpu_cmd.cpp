@@ -36,6 +36,7 @@
 #include <vector>
 
 #include "core/error.h"
+#include "core/parse_util.h"
 #include "gguf/gguf.h"
 #include "gpu/engine.h"
 #include "kern/registry.h"
@@ -623,37 +624,8 @@ int cmd_kcheck(const std::vector<std::string>& pos, const Opt& o) {
   return gpu::kernel_check(mf, mb, dev, rows, has(o, "timing")) == 0 ? 0 : 2;
 }
 
-bool s3_repro_requested(const gpu::Config& c) {
-  if (std::find(c.tracks_off.begin(), c.tracks_off.end(), "s3") != c.tracks_off.end()) return false;
-  const auto it = c.track_opts.find("s3");
-  const auto env_opt = platform::env_utf8("VX_S3");
-  const std::string env_s = env_opt ? *env_opt : std::string();
-  std::string src;
-  if (it != c.track_opts.end()) {
-    if (!it->second.empty() && it->second[0] == '+')
-      src = (!env_s.empty() ? env_s + ";" : std::string()) + it->second.substr(1);
-    else
-      src = it->second;
-  } else if (!env_s.empty()) {
-    src = env_s;
-  }
-  if (src.empty()) return false;
-  std::string repro_val, off_val;
-  size_t p = 0;
-  while (p <= src.size()) {
-    size_t q = src.find(';', p);
-    if (q == std::string::npos) q = src.size();
-    const std::string kv = src.substr(p, q - p);
-    if (!kv.empty()) {
-      const size_t eq = kv.find('=');
-      const std::string k = eq == std::string::npos ? kv : kv.substr(0, eq);
-      const std::string v = eq == std::string::npos ? "1" : kv.substr(eq + 1);
-      if (k == "repro") repro_val = v;
-      else if (k == "off") off_val = v;
-    }
-    p = q + 1;
-  }
-  return off_val != "1" && repro_val == "1";
+bool s3_repro_requested(const gpu::Config& c, std::string_view track_off_csv = "") {
+  return cli::track_opts_s3_repro(c.track_opts, track_off_csv);
 }
 
 // The engine configuration of the run options (vx run, vx stage-trial): slots / ctx_default = what the prompts need.
@@ -700,14 +672,13 @@ gpu::Config run_config(const Opt& o, size_t slots, size_t ctx_default) {
     if (c.sel.mode != kern::Mode::Default && dis != "none" && !c.sel.has_disable("*/dense2", false)) {
       c.sel.disable.emplace_back("*/dense2");
     }
-    if (has(o, "track-off")) c.tracks_off = split(get(o, "track-off"), ',');
-    if (has(o, "track-opt"))  // "s3:off=1;cpus=0-7|s2:..." - name, colon, the track's own option string
-      for (const auto& t : split(get(o, "track-opt"), '|')) {
-        const size_t colon = t.find(':');
-        if (colon == std::string::npos || colon == 0) fail("--track-opt {}: name:key=value;...", t);
-        c.track_opts[t.substr(0, colon)] = t.substr(colon + 1);
-      }
-    if (s3_repro_requested(c)) c.sel.require_batch_invariance = true;
+    if (has(o, "track-off")) c.tracks_off = cli::parse_track_off_csv(get(o, "track-off"));
+    if (has(o, "track-opt") && !cli::trim_ascii(get(o, "track-opt")).empty()) {
+      cli::parse_track_opts(get(o, "track-opt"), c.track_opts);
+    }
+    if (s3_repro_requested(c, get(o, "track-off", "")) || has(o, "check-invariance")) {
+      c.sel.require_batch_invariance = true;
+    }
     kern::validate_selection_options(c.sel);
     const bool ple_map_on = has(o, "ple-map") && get(o, "ple-map", "1") != "0";
     c.ple_direct = !ple_map_on;

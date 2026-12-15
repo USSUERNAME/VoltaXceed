@@ -26,6 +26,7 @@
 #endif
 
 #include "core/error.h"
+#include "core/parse_util.h"
 #include "kern/kcommon.cuh"
 #include "multi/peer_lifetime.h"
 #include "plan/ledger.h"
@@ -187,18 +188,6 @@ std::string slice_layers(const std::string& text, int lb, int le) {
   return out;
 }
 
-std::map<std::string, std::string> parse_opts(const std::string& src) {
-  std::map<std::string, std::string> m;
-  std::stringstream ss(src);
-  std::string kv;
-  while (std::getline(ss, kv, ';')) {
-    if (kv.empty()) continue;
-    const size_t q = kv.find('=');
-    if (q == std::string::npos) m[kv] = "1";
-    else m[kv.substr(0, q)] = kv.substr(q + 1);
-  }
-  return m;
-}
 std::string join_opts(const std::map<std::string, std::string>& m) {
   std::string s;
   for (const auto& [k, v] : m) s += (s.empty() ? "" : ";") + k + "=" + v;
@@ -286,10 +275,15 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
         if (cfg_.stages[k].spec_stage == cfg_.stages[j].spec_stage) fail("s7: stages {} and {} share S2 scratch", j, k);
     }
   }
-  const auto s3o = cfg_.base.track_opts.count("s3") ? parse_opts(cfg_.base.track_opts.at("s3")) : std::map<std::string, std::string>{};
+  const bool s3_track_off =
+      std::find(cfg_.base.tracks_off.begin(), cfg_.base.tracks_off.end(), "s3") != cfg_.base.tracks_off.end();
+  const auto s3o = (!all_tp_ep && !s3_track_off)
+                       ? cli::resolve_s3_opts_map(cfg_.base.track_opts)
+                       : std::map<std::string, std::string>{};
+  const bool s3_any_active = !all_tp_ep && !s3_track_off && !cli::s3_opts_is_off(s3o);
   // Reject invalid global per-layer top-k rows/stage partitions before any GPU probe or engine allocation.
   const auto topk_it = s3o.find("topk");
-  const auto stage_topk = (all_tp_ep || topk_it == s3o.end())
+  const auto stage_topk = (!s3_any_active || topk_it == s3o.end())
                               ? std::vector<std::string>{}
                               : remap_layer_topk(read_file(topk_it->second), mb.hp.n_layer, mb.hp.n_expert_used, layer_ranges);
   // the cards as the cached probe sees them (name, VRAM, PCIe link, HBM, clock: the registry's card key per stage)
@@ -308,7 +302,7 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
   tmp_dir_ = platform::path_to_utf8(tmp);
   const std::string pop_text = cfg_.base.popularity.empty() ? std::string() : read_file(cfg_.base.popularity);
   // Preserve the pre-load error for an unreadable q2_mask input, but keep its full-model contents and path.
-  if (s3o.count("q2_mask")) (void)read_file(s3o.at("q2_mask"));
+  if (s3_any_active && s3o.count("q2_mask")) (void)read_file(s3o.at("q2_mask"));
   // Prepare every stage input before constructing the first Engine. The future common-parent load boundary
   // needs all stage inputs together; this does not produce a parent or bypass S1/S3 placement admission.
   const auto ci_s7 = platform::cpu_info();
@@ -593,7 +587,7 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
       auto so = s3o;
       // q2_mask is model-global: S3 checks the full canonical SHA before taking its own stage slice.
       // Unlike popularity and topk, neither q2_mask nor q2_sha256 is rewritten per stage.
-      if (topk_it != s3o.end()) {
+      if (s3_any_active && topk_it != s3o.end()) {
         const auto tp = tmp / std::format("topk_stage{}.txt", k);
         const std::string p = platform::path_to_utf8(tp);
         std::ofstream f(tp);
@@ -658,7 +652,7 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
           !so.count("ws_lend") && sc.sel.mode == kern::Mode::Default && !sc.sel.require_batch_invariance) {
         so["ws_lend"] = "1";
       }
-      if (!so.empty() || cfg_.base.track_opts.count("s3")) sc.track_opts["s3"] = join_opts(so);
+      if (!s3_track_off && (!so.empty() || cfg_.base.track_opts.count("s3"))) sc.track_opts["s3"] = join_opts(so);
       if (groups_.size() > 1) sc.track_opts["s7"] = std::format("stage={};stages={}", gi, groups_.size());
     }
     stage_configs.push_back(std::move(sc));

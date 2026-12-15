@@ -14,6 +14,7 @@
 #include "core/error.h"
 #include "core/ggml_types.h"
 #include "core/kv_mode.h"
+#include "core/parse_util.h"
 #include "kern/registry.h"
 #include "plan/hw_profile.h"
 #include "plan/ledger.h"
@@ -1029,9 +1030,9 @@ void configure_startup_budget(PlanIn& in, const gguf::ModelFiles& mf, const mode
     if (options.count("opt-in")) cfg.sel.opt_in = kern::split_selection_csv(get("opt-in", ""), "--opt-in");
     const std::string dis = get("disable", "");
     if (options.count("disable") && dis != "none") cfg.sel.disable = kern::split_selection_csv(dis, "--disable");
-    if (const auto it = options.find("track-opt"); it != options.end() && it->second.starts_with("s3:"))
-      cfg.track_opts["s3"] = it->second.substr(3);
-    if (options.count("track-off")) cfg.tracks_off = split_str(get("track-off", ""), ',');
+    if (const auto it = options.find("track-opt"); it != options.end() && !cli::trim_ascii(it->second).empty())
+      cli::parse_track_opts(it->second, cfg.track_opts);
+    if (options.count("track-off")) cfg.tracks_off = cli::parse_track_off_csv(get("track-off", ""));
   }
   kern::validate_selection_options(cfg.sel);
   if (options.count("kv")) {
@@ -1043,13 +1044,11 @@ void configure_startup_budget(PlanIn& in, const gguf::ModelFiles& mf, const mode
     }
   }
   if (in.kv_mode.has_value() && !cfg.kv_mode.has_value()) cfg.kv_mode = in.kv_mode;
-  std::map<std::string, std::string> s3;
-  if (cfg.track_opts.count("s3"))
-    for (const auto& text : split_str(cfg.track_opts.at("s3"), ';')) {
-      if (text.empty()) continue;
-      const size_t equals = text.find('=');
-      s3[text.substr(0, equals)] = equals == std::string::npos ? "1" : text.substr(equals + 1);
-    }
+  const bool s3_in_tracks_off = std::find(cfg.tracks_off.begin(), cfg.tracks_off.end(), "s3") != cfg.tracks_off.end();
+  std::map<std::string, std::string> s3 =
+      s3_in_tracks_off ? std::map<std::string, std::string>{} : cli::resolve_s3_opts_map(cfg.track_opts);
+  const bool s3_off = cli::s3_opts_is_off(s3);
+  if (s3_off) s3.clear();
   const double vram_gb = s3.count("vram_gb") ? parse_double_strict(s3.at("vram_gb"), "s3:vram_gb") : cfg.expert_vram_gb;
   const double ram_gb = s3.count("ram_gb") ? parse_double_strict(s3.at("ram_gb"), "s3:ram_gb") : cfg.expert_ram_gb;
   auto valid_gb = [](double value) {
@@ -1119,13 +1118,13 @@ void configure_startup_budget(PlanIn& in, const gguf::ModelFiles& mf, const mode
   budget.ple_row_cache = cfg.ple_direct;
   budget.ple_ram = cfg.ple_direct ? std::min(budget.ledger.ple_table, static_cast<uint64_t>(cfg.ple_cache_gb * 1e9)) : 0;
   const std::string tier = s3.count("tier") ? s3.at("tier") : "auto";
-  const bool s3_off = s3.count("off") && s3.at("off") != "0" && s3.at("off") != "false";
-  const bool s3_enabled = !s3_off && std::find(cfg.tracks_off.begin(), cfg.tracks_off.end(), "s3") == cfg.tracks_off.end();
+  const bool s3_enabled = !s3_off && !s3_in_tracks_off;
   budget.expert_ssd_supported = s3_enabled && tier != "0";
   const auto stage_ram = explicit_stage_ram(options, in.cards.size());
   budget.runtime_options_supported = tier != "1" || ram_gb >= 0 || !stage_ram.empty();
   in.expert_ram_caps_gb = stage_ram.empty() ? std::vector<double>(in.cards.size(), ram_gb) : stage_ram;
   in.expert_vram_caps_gb.assign(in.cards.size(), vram_gb);
+  in.tp_ep_expert_vram_caps_gb.assign(in.cards.size(), cfg.expert_vram_gb);
   const bool s4_enabled = cfg.prefill_allowed && std::find(cfg.tracks_off.begin(), cfg.tracks_off.end(), "s4") == cfg.tracks_off.end();
   in.per_card_workspace = s4_enabled && cfg.prefill_workspace_bytes >= 0 ? static_cast<uint64_t>(cfg.prefill_workspace_bytes) : 0;
   if (s3.count("reserve_gb")) {
@@ -1135,6 +1134,21 @@ void configure_startup_budget(PlanIn& in, const gguf::ModelFiles& mf, const mode
   }
   // An unspecified S4 bound remains an original fixed-workspace assumption; actual stage admission does not use this estimate.
   in.startup_budget = std::move(budget);
+}
+
+void apply_stage_expert_vram_caps(PlanIn& in, const std::string& stage_vram_slash_list) {
+  const auto vram_caps = split_str(stage_vram_slash_list, '/');
+  const bool s3_track_override = in.startup_budget.has_value() && in.startup_budget->expert_vram_track_override;
+  for (size_t k = 0; k < vram_caps.size() && k < in.cards.size(); ++k) {
+    if (!vram_caps[k].empty()) {
+      const double cap = parse_double_strict(vram_caps[k], "--stage-expert-vram-gb");
+      if (cap > 1e6) fail("s7: invalid per-stage expert VRAM cap");
+      if (cap >= 0.0) {
+        if (k < in.tp_ep_expert_vram_caps_gb.size()) in.tp_ep_expert_vram_caps_gb[k] = cap;
+        if (!s3_track_override && k < in.expert_vram_caps_gb.size()) in.expert_vram_caps_gb[k] = cap;
+      }
+    }
+  }
 }
 
 PlanOut plan_split(const PlanIn& in, const std::vector<int>& order) {
@@ -1359,8 +1373,10 @@ PlanOut plan_tp_ep_range(const PlanIn& in, const std::vector<int>& order, int la
       return out;
     }
     uint64_t avail_exp = cd.vram - held;
-    if (static_cast<size_t>(c_idx) < in.expert_vram_caps_gb.size()) {
-      const double cap = in.expert_vram_caps_gb[static_cast<size_t>(c_idx)];
+    const auto& eff_vram_caps =
+        !in.tp_ep_expert_vram_caps_gb.empty() ? in.tp_ep_expert_vram_caps_gb : in.expert_vram_caps_gb;
+    if (static_cast<size_t>(c_idx) < eff_vram_caps.size()) {
+      const double cap = eff_vram_caps[static_cast<size_t>(c_idx)];
       if (std::isfinite(cap) && cap >= 0.0) {
         const double scaled = cap * 1e9;
         const uint64_t cap_b = (!std::isfinite(scaled) || scaled >= static_cast<double>(std::numeric_limits<uint64_t>::max()))
@@ -1824,11 +1840,14 @@ PlanOut select_optimal_auto_plan(const PlanIn& in, const std::vector<int>& pool,
     PlanIn sub_in = in;
     sub_in.cards.clear();
     sub_in.expert_vram_caps_gb.clear();
+    sub_in.tp_ep_expert_vram_caps_gb.clear();
     sub_in.expert_ram_caps_gb.clear();
     for (int ci : pool) {
       sub_in.cards.push_back(in.cards[static_cast<size_t>(ci)]);
       if (static_cast<size_t>(ci) < in.expert_vram_caps_gb.size())
         sub_in.expert_vram_caps_gb.push_back(in.expert_vram_caps_gb[static_cast<size_t>(ci)]);
+      if (static_cast<size_t>(ci) < in.tp_ep_expert_vram_caps_gb.size())
+        sub_in.tp_ep_expert_vram_caps_gb.push_back(in.tp_ep_expert_vram_caps_gb[static_cast<size_t>(ci)]);
       if (static_cast<size_t>(ci) < in.expert_ram_caps_gb.size())
         sub_in.expert_ram_caps_gb.push_back(in.expert_ram_caps_gb[static_cast<size_t>(ci)]);
     }
@@ -2654,14 +2673,7 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
     in.topo_pairs = mtopo.pairs;
     in.parallel_mode = req_pm;
     configure_startup_budget(in, mf, mb, o, &pc.base);
-    const auto vram_caps = split_str(get("stage-expert-vram-gb", ""), '/');
-    for (size_t k = 0; !in.startup_budget->expert_vram_track_override && k < vram_caps.size() && k < in.cards.size(); ++k)
-      if (!vram_caps[k].empty()) {
-        const double cap = parse_double_strict(vram_caps[k], "--stage-expert-vram-gb");
-        if (cap > 1e6)
-          fail("s7: invalid per-stage expert VRAM cap");
-        in.expert_vram_caps_gb[k] = cap;
-      }
+    apply_stage_expert_vram_caps(in, get("stage-expert-vram-gb", ""));
     if (spec_cfg) measure_spec_ranges(in, mf, mb, pc.base, *spec_cfg);
     const bool is_auto_stages =
         get("stages", "") == "auto" && cpus.empty() && lcpus.empty() && vram.empty() && stage_ram.empty();

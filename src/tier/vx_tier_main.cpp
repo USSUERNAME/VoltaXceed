@@ -36,6 +36,7 @@
 #include <vector>
 
 #include "core/error.h"
+#include "core/parse_util.h"
 #include "gguf/gguf.h"
 #include "gpu/engine.h"
 #include "kern/kcommon.cuh"
@@ -340,12 +341,10 @@ gpu::Config engine_config(const Opt& o, int max_ctx) {
   }
   kern::validate_selection_options(c.sel);
   c.allow_hdd = o.count("allow-hdd") && get(o, "allow-hdd", "1") != "0";
-  if (o.count("track-off")) c.tracks_off = split(get(o, "track-off"), ',');
-  if (o.count("track-opt"))
-    for (const auto& t : split(get(o, "track-opt"), '|')) {
-      const size_t colon = t.find(':');
-      if (colon != std::string::npos) c.track_opts[t.substr(0, colon)] = t.substr(colon + 1);
-    }
+  if (o.count("track-off")) c.tracks_off = cli::parse_track_off_csv(get(o, "track-off"));
+  if (o.count("track-opt") && !cli::trim_ascii(get(o, "track-opt")).empty()) {
+    cli::parse_track_opts(get(o, "track-opt"), c.track_opts);
+  }
   probe::Result pr;
   probe::Options po;
   po.measure_memory = false;

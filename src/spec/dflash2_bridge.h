@@ -62,10 +62,23 @@ TapConfig session_tap_config(const Session* s);
 
 // Layer-45 Early-Tap Streaming & 4+2 Dual-DFlash2 hooks:
 // Called on CPU right before launching a target decode verify CUDA Graph on `E->last_stage`.
+struct MultiCommitReq {
+  int req = -1;
+  const int* rows = nullptr;
+  int count = 0;
+  int base_pos = 0;
+  int32_t bonus_token = -1;
+  bool has_bonus = false;
+};
+
 void on_window_begin(Session* s, int req, const void* d_tap_buf, int base_pos,
                      int n_rows, const int32_t* row_tokens, const int* row_positions,
                      int32_t mtp_next_tok = -1, float mtp_next_p = 0.0f, bool is_relaxed = false,
                      bool is_chain = true);
+void on_window_begin_multi(Session* s, const void* d_tap_buf, int total_rows);
+bool on_multi_commit_and_kick(Session* s, const void* d_tap_buf,
+                              const MultiCommitReq* items, int n_items,
+                              bool kick_predraft, cudaStream_t target_stream);
 void on_window_disarm(Session* s, bool is_multi = true, bool skip_dmtp_multi = false);
 // CUDA-Graph safe 1-thread system-fence signal launched right after Layer 45 tap inside target CUDA Graph.
 void enqueue_l45_signal(Session* s, cudaStream_t st);
