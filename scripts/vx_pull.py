@@ -26,45 +26,129 @@ DEFAULT_BASE_URL = "https://huggingface.co"
 DEFAULT_REV = "main"
 
 PRESETS: Dict[str, Tuple[str, str]] = {
+    "qwen4-4.2bpw": (
+        "karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-4.2bpw",
+        "Qwen4-35B-A3B KO-tuned FITQ 4.2bpw (recommended 1x16G AVX2 offload / multi-V100)",
+    ),
     "qwen4-4.5bpw": (
-        "karwin7664/Qwen4-35B-A3B-KO-FITQ-4.5bpw",
-        "Qwen4-35B-A3B KO-tuned FITQ 4.5bpw (recommended 4x16G V100)",
+        "karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-4.5bpw",
+        "Qwen4-35B-A3B KO-tuned FITQ 4.5bpw (recommended 4x16G / 1x32G V100)",
     ),
     "qwen4-5.1bpw": (
-        "karwin7664/Qwen4-35B-A3B-KO-FITQ-5.1bpw",
+        "karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-5.1bpw",
         "Qwen4-35B-A3B KO-tuned FITQ 5.1bpw (high precision)",
     ),
     "qwen4-3.4bpw": (
-        "karwin7664/Qwen4-35B-A3B-KO-FITQ-3.4bpw",
-        "Qwen4-35B-A3B KO-tuned FITQ 3.4bpw (fast 1x24G / 4x16G)",
+        "karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-3.4bpw",
+        "Qwen4-35B-A3B KO-tuned FITQ 3.4bpw (fast 2x16G / 4x16G V100)",
     ),
     "qwen4-2.2bpw": (
-        "karwin7664/Qwen4-35B-A3B-KO-FITQ-2.2bpw",
+        "karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-2.2bpw",
         "Qwen4-35B-A3B KO-tuned FITQ 2.2bpw (fits single 16GB V100)",
     ),
+    "qwen4-vtq-5.1bpw": (
+        "karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw",
+        "Qwen4-35B-A3B KO-tuned VTQ 5.1bpw (Volta Tensor Quant high precision)",
+    ),
+    "qwen4-vtq-4.5bpw": (
+        "karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-4.5bpw",
+        "Qwen4-35B-A3B KO-tuned VTQ 4.5bpw (recommended 4x16G / 1x32G V100)",
+    ),
+    "qwen4-vtq-4.2bpw": (
+        "karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-4.2bpw",
+        "Qwen4-35B-A3B KO-tuned VTQ 4.2bpw (4-bit Volta Tensor Quant)",
+    ),
+    "qwen4-vtq-3.7bpw": (
+        "karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-3.7bpw",
+        "Qwen4-35B-A3B KO-tuned VTQ 3.7bpw (balanced quality/VRAM)",
+    ),
+    "qwen4-vtq-3.4bpw": (
+        "karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-3.4bpw",
+        "Qwen4-35B-A3B KO-tuned VTQ 3.4bpw (fast 2x16G / 4x16G V100)",
+    ),
+    "qwen4-vtq-2.8bpw": (
+        "karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-2.8bpw",
+        "Qwen4-35B-A3B KO-tuned VTQ 2.8bpw (compact multi-V100 / 32GB)",
+    ),
+    "qwen4-vtq-2.2bpw": (
+        "karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-2.2bpw",
+        "Qwen4-35B-A3B KO-tuned VTQ 2.2bpw (fits single 16GB V100)",
+    ),
     "qwen4-q8": (
-        "karwin7664/Qwen4-35B-A3B-KO-Q8_0",
+        "karwin7664/VX-Qwen4-35B-A3B-KO-Q8_0",
         "Qwen4-35B-A3B KO-tuned Q8_0 (reference precision)",
+    ),
+    "qwen4-dflash2-b16": (
+        "karwin7664/Qwen4-35B-A3B-KO-DFlash2-B16",
+        "Qwen4-35B-A3B distilled Block-16 DFlash2 drafter (790 MB, KO+EN, recommended)",
+    ),
+    "qwen4-dmtp-b16": (
+        "karwin7664/Qwen4-35B-A3B-KO-DMTP-B16",
+        "Qwen4-35B-A3B distilled Block-16 T1-conditioned DMTP drafter (807 MB, best T=0.7)",
     ),
     "qwen4-dmtp-v4": (
         "karwin7664/Qwen4-35B-A3B-KO-DMTP-v4",
-        "Qwen4-35B-A3B KO-tuned DMTP-v4 speculative drafter",
+        "Qwen4-35B-A3B KO-tuned Block-8 DMTP-v4 speculative drafter (770 MiB)",
     ),
     "flash-3.4bpw": (
-        "karwin7664/Qwen3.8-Flash-Next-FITQ-3.4bpw",
-        "Qwen3.8-Flash-Next FITQ 3.4bpw (recommended 4x16G V100)",
+        "karwin7664/VX-P6-Uncensored-FITQ-3.4bpw",
+        "Qwen3.8-Flash-Next FITQ 3.4bpw (recommended 4x16G / 64GB V100)",
+    ),
+    "flash-4.2bpw": (
+        "karwin7664/VX-P6-Uncensored-FITQ-4.2bpw",
+        "Qwen3.8-Flash-Next FITQ 4.2bpw (5x16G 80GB V100 Hybrid flagship)",
     ),
     "flash-4.5bpw": (
-        "karwin7664/Qwen3.8-Flash-Next-FITQ-4.5bpw",
-        "Qwen3.8-Flash-Next FITQ 4.5bpw (high precision)",
+        "karwin7664/VX-P6-Uncensored-FITQ-4.5bpw",
+        "Qwen3.8-Flash-Next FITQ 4.5bpw (high precision 80-96GB)",
+    ),
+    "flash-5.1bpw": (
+        "karwin7664/VX-P6-Uncensored-FITQ-5.1bpw",
+        "Qwen3.8-Flash-Next FITQ 5.1bpw (flagship precision 6x16G / 3x32G V100)",
+    ),
+    "flash-vtq-5.1bpw": (
+        "karwin7664/VX-P6-Uncensored-VTQ-5.1bpw",
+        "Qwen3.8-Flash-Next VTQ 5.1bpw (Volta Tensor Quant flagship, 6x16G / 3x32G V100)",
+    ),
+    "flash-vtq-4.5bpw": (
+        "karwin7664/VX-P6-Uncensored-VTQ-4.5bpw",
+        "Qwen3.8-Flash-Next VTQ 4.5bpw (high precision 80-96GB, 5-6x16G / 3x32G V100)",
+    ),
+    "flash-vtq-4.2bpw": (
+        "karwin7664/VX-P6-Uncensored-VTQ-4.2bpw",
+        "Qwen3.8-Flash-Next VTQ 4.2bpw (80GB Hybrid flagship, 5x16G / 3x32G V100)",
+    ),
+    "flash-vtq-3.7bpw": (
+        "karwin7664/VX-P6-Uncensored-VTQ-3.7bpw",
+        "Qwen3.8-Flash-Next VTQ 3.7bpw (balanced 64-80GB, 4-5x16G / 3x32G V100)",
+    ),
+    "flash-vtq-3.4bpw": (
+        "karwin7664/VX-P6-Uncensored-VTQ-3.4bpw",
+        "Qwen3.8-Flash-Next VTQ 3.4bpw (recommended 64GB flagship, 4x16G / 2x32G V100)",
+    ),
+    "flash-vtq-2.8bpw": (
+        "karwin7664/VX-P6-Uncensored-VTQ-2.8bpw",
+        "Qwen3.8-Flash-Next VTQ 2.8bpw (compact 64GB, 4x16G / 2x32G V100)",
+    ),
+    "flash-vtq-2.2bpw": (
+        "karwin7664/VX-P6-Uncensored-VTQ-2.2bpw",
+        "Qwen3.8-Flash-Next VTQ 2.2bpw (48GB all-VRAM 3x16G / 2x16G+RAM offload)",
     ),
     "flash-nl3": (
-        "karwin7664/Qwen3.8-Flash-Next-NL3-CNY256",
-        "Qwen3.8-Flash-Next NL3-CNY256 compact quant",
+        "karwin7664/VX-P6-Uncensored-NL3-CNY256",
+        "Qwen3.8-Flash-Next NL3-CNY256 compact non-linear quant",
+    ),
+    "flash-dflash2": (
+        "karwin7664/vx-p6-ko-dflash2-gen3",
+        "Qwen3.8-Flash-Next Block-16 KO+EN DFlash2 drafter (1.20 GB, recommended)",
+    ),
+    "flash-dmtp-b16": (
+        "karwin7664/vx-p6-ko-dmtp-b16",
+        "Qwen3.8-Flash-Next distilled Block-16 T1-conditioned DMTP drafter (1.23 GB)",
     ),
     "flash-dmtp": (
-        "karwin7664/Qwen3.8-Flash-Next-DMTP-v2",
-        "Qwen3.8-Flash-Next DMTP-v2 speculative drafter",
+        "karwin7664/vx-p6-ko-dmtp",
+        "Qwen3.8-Flash-Next Block-8 T1-conditioned DMTP drafter (1.23 GB)",
     ),
 }
 
@@ -575,7 +659,7 @@ def verify_local_dir(out_dir: Path) -> int:
 def print_presets() -> None:
     print("Curated VoltaXceed presets (use `vx pull <preset>` or `vx pull <owner/repo>`):")
     for key, (repo, desc) in PRESETS.items():
-        print(f"  {key:<16} -> {repo:<45}  {desc}")
+        print(f"  {key:<17} -> {repo:<45}  {desc}")
 
 
 def main(argv: Optional[List[str]] = None) -> int:

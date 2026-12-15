@@ -7,6 +7,7 @@
 #include "kern/kcommon.cuh"
 #include "quant/fitq.h"
 #include "quant/nvfp4.h"
+#include "quant/vtq.h"
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 #include <cuda_bf16.h>
 #endif
@@ -22,6 +23,7 @@ enum : int {
   T_GGML_NVFP4 = 40, T_Q1_0 = 41, T_Q2_0 = 42,
   T_NVFP4 = 54, T_NVFP3 = 55,
   T_FITQ_T2 = 58, T_FITQ_T2P5 = 59, T_FITQ_T3 = 60, T_FITQ_T3P5 = 61, T_FITQ_T4 = 62, T_FITQ_T5 = 63,
+  T_VTQ_T2 = 64, T_VTQ_T2P5 = 65, T_VTQ_T3 = 66, T_VTQ_T3P5 = 67, T_VTQ_T4 = 68, T_VTQ_T5 = 69,
   // Runtime-only 16B-aligned split-Q8_0 VRAM layout ([256B int8 qs][16B 8xfp16 d] per 256 cols = 272 B; never on disk).
   T_Q8S = 9001,
 };
@@ -66,6 +68,12 @@ template <> struct Fmt<T_FITQ_T3> { static constexpr int BE = 128, BB = 50; };
 template <> struct Fmt<T_FITQ_T3P5> { static constexpr int BE = 128, BB = 58; };
 template <> struct Fmt<T_FITQ_T4> { static constexpr int BE = 128, BB = 66; };
 template <> struct Fmt<T_FITQ_T5> { static constexpr int BE = 128, BB = 82; };
+template <> struct Fmt<T_VTQ_T2> { static constexpr int BE = 128, BB = 34; };
+template <> struct Fmt<T_VTQ_T2P5> { static constexpr int BE = 128, BB = 42; };
+template <> struct Fmt<T_VTQ_T3> { static constexpr int BE = 128, BB = 50; };
+template <> struct Fmt<T_VTQ_T3P5> { static constexpr int BE = 128, BB = 58; };
+template <> struct Fmt<T_VTQ_T4> { static constexpr int BE = 128, BB = 66; };
+template <> struct Fmt<T_VTQ_T5> { static constexpr int BE = 128, BB = 82; };
 
 __device__ __forceinline__ float fm(float a, float b) { return __fmul_rn(a, b); }
 __device__ __forceinline__ float neg_if(float v, uint32_t signs, int j) { return (signs >> j) & 1u ? -v : v; }
@@ -703,6 +711,27 @@ template <> __device__ __forceinline__ void deq32<T_FITQ_T3P5>(const uint8_t* b,
 template <> __device__ __forceinline__ void deq32<T_FITQ_T4>(const uint8_t* b, int g, float (&y)[32]) { deq32_fitq_rt(T_FITQ_T4, b, g, y); }
 template <> __device__ __forceinline__ void deq32<T_FITQ_T5>(const uint8_t* b, int g, float (&y)[32]) { deq32_fitq_rt(T_FITQ_T5, b, g, y); }
 
+[[maybe_unused]] static __device__ __noinline__ void deq32_vtq_rt(int vtype, const uint8_t* b, int g, float* y) {
+  float full[128];
+  switch (vtype) {
+    case T_VTQ_T2:   quant::vtq::dequant_block<T_VTQ_T2>(b, full); break;
+    case T_VTQ_T2P5: quant::vtq::dequant_block<T_VTQ_T2P5>(b, full); break;
+    case T_VTQ_T3:   quant::vtq::dequant_block<T_VTQ_T3>(b, full); break;
+    case T_VTQ_T3P5: quant::vtq::dequant_block<T_VTQ_T3P5>(b, full); break;
+    case T_VTQ_T4:   quant::vtq::dequant_block<T_VTQ_T4>(b, full); break;
+    default:         quant::vtq::dequant_block<T_VTQ_T5>(b, full); break;
+  }
+  const int off = 32 * (g & 3);
+#pragma unroll 1
+  for (int k = 0; k < 32; ++k) y[k] = full[off + k];
+}
+template <> __device__ __forceinline__ void deq32<T_VTQ_T2>(const uint8_t* b, int g, float (&y)[32])   { deq32_vtq_rt(T_VTQ_T2, b, g, y); }
+template <> __device__ __forceinline__ void deq32<T_VTQ_T2P5>(const uint8_t* b, int g, float (&y)[32]) { deq32_vtq_rt(T_VTQ_T2P5, b, g, y); }
+template <> __device__ __forceinline__ void deq32<T_VTQ_T3>(const uint8_t* b, int g, float (&y)[32])   { deq32_vtq_rt(T_VTQ_T3, b, g, y); }
+template <> __device__ __forceinline__ void deq32<T_VTQ_T3P5>(const uint8_t* b, int g, float (&y)[32]) { deq32_vtq_rt(T_VTQ_T3P5, b, g, y); }
+template <> __device__ __forceinline__ void deq32<T_VTQ_T4>(const uint8_t* b, int g, float (&y)[32])   { deq32_vtq_rt(T_VTQ_T4, b, g, y); }
+template <> __device__ __forceinline__ void deq32<T_VTQ_T5>(const uint8_t* b, int g, float (&y)[32])   { deq32_vtq_rt(T_VTQ_T5, b, g, y); }
+
 inline __host__ __device__ bool deq32_rt_supported(int type) {
   return type == T_Q8S || (type >= 0 && vx::ggml_deq32_supported(static_cast<uint32_t>(type)));
 }
@@ -725,6 +754,8 @@ __device__ __forceinline__ void deq32_rt(int type, const uint8_t* row, int g, fl
     VX_DEQ_CASE(T_MXFP4) VX_DEQ_CASE(T_GGML_NVFP4) VX_DEQ_CASE(T_NVFP4) VX_DEQ_CASE(T_NVFP3)
     VX_DEQ_CASE(T_FITQ_T2) VX_DEQ_CASE(T_FITQ_T2P5) VX_DEQ_CASE(T_FITQ_T3)
     VX_DEQ_CASE(T_FITQ_T3P5) VX_DEQ_CASE(T_FITQ_T4) VX_DEQ_CASE(T_FITQ_T5)
+    VX_DEQ_CASE(T_VTQ_T2) VX_DEQ_CASE(T_VTQ_T2P5) VX_DEQ_CASE(T_VTQ_T3)
+    VX_DEQ_CASE(T_VTQ_T3P5) VX_DEQ_CASE(T_VTQ_T4) VX_DEQ_CASE(T_VTQ_T5)
     default:
       for (int j = 0; j < 32; ++j) y[j] = __int_as_float(0x7fc00000);  // unsupported: NaN, caught by the checks
   }

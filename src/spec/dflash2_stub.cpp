@@ -3,6 +3,7 @@
 #include <algorithm>
 
 #include "spec/dflash2_bridge.h"
+#include "spec/dflash2_pin.h"
 
 namespace vx::spec::dflash2 {
 
@@ -26,6 +27,8 @@ void enqueue_tap_final_mixed(const exec::WindowHeader*, int, const float*, int, 
 void enqueue_tap_final_mixed_plain(int, const float*, int, void*, int, cudaStream_t) {}
 
 void on_window_begin(Session*, int, const void*, int, int, const int32_t*, const int*, int32_t, float, bool, bool) {}
+void on_window_begin_multi(Session*, const void*, int) {}
+bool on_multi_commit_and_kick(Session*, const void*, const MultiCommitReq*, int, bool, cudaStream_t) { return false; }
 void on_window_disarm(Session*, bool, bool) {}
 void enqueue_l45_signal(Session*, cudaStream_t) {}
 
@@ -37,13 +40,15 @@ void invalidate_req(Session*, int) {}
 void on_commit(Session*, int, const void*, const int*, const int*, const int32_t*, int, bool, cudaStream_t) {}
 void on_bonus_token(Session*, int, int, int32_t) {}
 
-bool propose_chain(Session*, const DraftReq&, std::vector<int32_t>&, std::vector<float>&, double*) { return false; }
+bool propose_chain(Session*, const DraftReq&, std::vector<int32_t>&, std::vector<float>&, double*,
+                   std::vector<DmtpFreeSlotBranch>*, int, int) { return false; }
 int standalone_max_batch_slots(const Session*) { return 0; }
 bool propose_standalone_batch(Session*, const std::vector<DraftReq>&,
                               std::vector<std::vector<int32_t>>&,
                               std::vector<std::vector<float>>&,
                               std::vector<uint8_t>&, double*,
-                              std::vector<std::vector<int32_t>>*) { return false; }
+                              std::vector<std::vector<int32_t>>*,
+                              std::vector<DmtpFreeSlotBranch>*, int, int) { return false; }
 int try_handoff(Session*, int, int32_t, int, const int32_t*, int, double, int, int32_t, bool,
                 std::vector<int32_t>&, std::vector<float>&, double*) { return -1; }
 int hybrid_handoff_depth() { return 0; }
@@ -71,5 +76,10 @@ void reset_stats(Session*) {}
 std::string stats_report(Session*) { return {}; }
 void set_lang_guard_mask(Session*, const uint32_t*, size_t) {}
 void set_slot_lang_guard(Session*, int, bool) {}
+
+int acquire_replica_draft_device() { return -1; }
+void release_replica_draft_device(int) {}
+ScopedPinnedDraftDevice::ScopedPinnedDraftDevice(int) {}
+ScopedPinnedDraftDevice::~ScopedPinnedDraftDevice() = default;
 
 }  // namespace vx::spec::dflash2

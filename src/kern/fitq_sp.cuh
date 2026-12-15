@@ -21,6 +21,7 @@
 
 #include "kern/kcommon.cuh"
 #include "quant/fitq.h"
+#include "quant/vtq.h"
 
 namespace vx::kern::fitq_k {
 
@@ -96,6 +97,9 @@ inline void pack_fitq_matrix_sp(int ftype, const uint8_t* src, int64_t src_row_s
     case T_FITQ_T3P5: pack_fitq_matrix_sp_t<T_FITQ_T3P5>(src, src_row_stride, dst, M, nb); break;
     case T_FITQ_T4: pack_fitq_matrix_sp_t<T_FITQ_T4>(src, src_row_stride, dst, M, nb); break;
     case T_FITQ_T5: pack_fitq_matrix_sp_t<T_FITQ_T5>(src, src_row_stride, dst, M, nb); break;
+    case T_VTQ_T2: case T_VTQ_T2P5: case T_VTQ_T3: case T_VTQ_T3P5: case T_VTQ_T4: case T_VTQ_T5:
+      quant::vtq::pack_vtq_matrix_qp(ftype, src, src_row_stride, dst, M, nb);
+      break;
     default: break;
   }
 }
@@ -156,6 +160,9 @@ inline void unpack_fitq_row_sp(int ftype, const uint8_t* mat, int M, int nb, int
     case T_FITQ_T3P5: unpack_fitq_row_sp_t<T_FITQ_T3P5>(mat, M, nb, r, dst_row); break;
     case T_FITQ_T4: unpack_fitq_row_sp_t<T_FITQ_T4>(mat, M, nb, r, dst_row); break;
     case T_FITQ_T5: unpack_fitq_row_sp_t<T_FITQ_T5>(mat, M, nb, r, dst_row); break;
+    case T_VTQ_T2: case T_VTQ_T2P5: case T_VTQ_T3: case T_VTQ_T3P5: case T_VTQ_T4: case T_VTQ_T5:
+      quant::vtq::unpack_vtq_row_qp(ftype, mat, M, nb, r, dst_row);
+      break;
     default: break;
   }
 }

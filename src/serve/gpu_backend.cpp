@@ -48,10 +48,12 @@
 #include "serve/backend.h"
 #include "serve/cli.h"
 #include "serve/engine_hooks.h"
+#include "serve/selection_opts.h"
 #include "serve/sha256.h"
 #include "multi/multi_engine.h"
 #include "multi/split_plan.h"
 #include "spec/dflash2_bridge.h"
+#include "spec/dflash2_pin.h"
 #include "spec/drafter_file.h"
 #include "spec/lang_guard.h"
 #include "spec/pipeline_caller.h"
@@ -399,58 +401,11 @@ class GpuBackend final : public Backend {
     if (c.load_threads < 1) fail("--load-threads {}: expected >= 1", c.load_threads);
     parse_cpu_list(get(eff_opts, "load-cpus", ""), "--load-cpus", c.load_cpus);
     const std::string mode = get(eff_opts, "mode", "default");
-    if (mode != "default" && mode != "exact" && mode != "reproducible") {
-      fail("--mode {}: expected default, exact, or reproducible", mode);
-    }
-    c.sel.mode = mode == "exact" ? kern::Mode::Exact : mode == "reproducible" ? kern::Mode::Reproducible : kern::Mode::Default;
-    c.sel.verify = get(eff_opts, "verify", "0") != "0";
-    kern::validate_selection_csv(get(eff_opts, "opt-in", ""), eff_opts.count("opt-in") > 0,
-                                 get(eff_opts, "disable", ""), eff_opts.count("disable") > 0);
-    if (eff_opts.count("disable")) {
-      c.sel.disable = kern::split_selection_csv(eff_opts.at("disable"), "--disable");
-    } else {
-      c.sel.disable = {c.sel.mode == kern::Mode::Default ? "none" : "*/dense2"};
-    }
-    if (c.sel.mode != kern::Mode::Default && !c.sel.has_disable("*/dense2", false)) {
-      if (c.sel.disable.size() == 1 && c.sel.disable[0] == "none") c.sel.disable[0] = "*/dense2";
-      else c.sel.disable.push_back("*/dense2");
-    }
-    if (eff_opts.count("opt-in")) {
-      c.sel.opt_in = kern::split_selection_csv(eff_opts.at("opt-in"), "--opt-in");
-    }
+    c.sel = build_serve_selection(eff_opts);
     {
-      const bool repro_flag = get(eff_opts, "reproducible", "0") != "0";
-      if (repro_flag) c.sel.require_batch_invariance = true;
+      float dummy_rr = 0.0f, dummy_rp = -1.0f;
+      resolve_serve_relax_defaults(eff_opts, c.sel, dummy_rr, dummy_rp);
       const bool exact_or_repro = c.sel.mode != kern::Mode::Default || c.sel.require_batch_invariance;
-      const bool no_relax_flag = get(eff_opts, "no-relax", "0") != "0";
-      const double explicit_relax_val = eff_opts.count("relax") ? parse_strict_double(eff_opts.at("relax"), "--relax") : 0.0;
-      const double explicit_relax_prose_val =
-          eff_opts.count("relax-prose") ? parse_strict_double(eff_opts.at("relax-prose"), "--relax-prose") : -1.0;
-      const bool explicit_relax = eff_opts.count("relax") > 0 && explicit_relax_val > 0.0;
-      const bool explicit_relax_prose = eff_opts.count("relax-prose") > 0 && explicit_relax_prose_val > 0.0;
-      const bool dis_relax = c.sel.has_disable("relax");
-      const bool opt_in_relax = c.sel.has_opt_in("relax") && !dis_relax;
-      if (no_relax_flag && (explicit_relax || explicit_relax_prose || opt_in_relax)) {
-        fail("--no-relax cannot be combined with --relax / --relax-prose / --opt-in relax");
-      }
-      if (no_relax_flag && !c.sel.has_disable("relax", false)) {
-        if (c.sel.disable.size() == 1 && c.sel.disable[0] == "none") c.sel.disable[0] = "relax";
-        else c.sel.disable.push_back("relax");
-      }
-      if (explicit_relax || explicit_relax_prose || opt_in_relax) {
-        if (exact_or_repro) {
-          fail("relaxed acceptance (--relax / --opt-in relax) is lossy and cannot be used in {} mode",
-               mode != "default" ? mode : "reproducible");
-        }
-      }
-      if (!opt_in_relax) {
-        if (explicit_relax && static_cast<float>(explicit_relax_val) < 0.30f) {
-          fail("--relax below 0.30 requires --opt-in relax");
-        }
-        if (explicit_relax_prose && static_cast<float>(explicit_relax_prose_val) < 0.10f) {
-          fail("--relax-prose below 0.10 requires --opt-in relax");
-        }
-      }
       const bool dis_gdn_fp16 = c.sel.has_disable("gdn-fp16");
       const bool opt_in_gdn_fp16 = c.sel.has_opt_in("gdn-fp16") && !dis_gdn_fp16;
       if (opt_in_gdn_fp16 && exact_or_repro) {
@@ -474,16 +429,13 @@ class GpuBackend final : public Backend {
       if (!has_kv_opt && dis_fp16) c.kv_mode = KvMode::F32;
     }
     const std::string track_off = get(eff_opts, "track-off", "none");
-    if (track_off != "none" && !track_off.empty()) c.tracks_off = split(track_off, ',');
+    c.tracks_off = cli::parse_track_off_csv(track_off);
     kern::validate_selection_options(c.sel);
     kern::validate_lossy_env_gates(
         c.sel, c.prefill_allowed && std::find(c.tracks_off.begin(), c.tracks_off.end(), "s4") == c.tracks_off.end());
     if (eff_opts.count("track-opt")) {
       const std::string t = get(eff_opts, "track-opt", "");
-      const size_t q = t.find(':');
-      if (q == std::string::npos) fail("--track-opt NAME:key=value;...");
-      std::string name = t.substr(0, q), body = t.substr(q + 1);
-      c.track_opts[name] = body;
+      if (!cli::trim_ascii(t).empty()) cli::parse_track_opts(t, c.track_opts);
     }
     double card_h2d_gbs = 0.0;
     double card_d2h_gbs = 0.0;
@@ -497,11 +449,12 @@ class GpuBackend final : public Backend {
     uint64_t min_stage_tier_vram = 0;
     size_t n_planned_stages = 1;
     bool planned_tp_ep = false;
-    const auto default_engine_max_rows = [](bool multi_stages, uint64_t vram_b, int req_slots, bool allow_128 = false) -> int {
+    const auto default_engine_max_rows = [&](bool multi_stages, uint64_t vram_b, int req_slots, bool allow_128 = false) -> int {
       const int cap = allow_128 ? gpu::kMaxWindowRows : std::min(gpu::kMaxWindowRows, 64);
       const auto d2m = platform::env_utf8("VX_DFLASH2_MODEL");
       if (d2m && !d2m->empty() && req_slots >= 2 && (multi_stages || vram_b >= 45'000'000'000ULL)) {
-        return std::min(cap, std::max(32, req_slots * 8));
+        const int per_slot = (allow_128 && (n_planned_stages >= 4 || vram_b >= 23'000'000'000ULL)) ? 16 : 8;
+        return std::min({cap, 256, std::max(32, req_slots * per_slot)});
       }
       if (allow_128 && req_slots >= 8 && multi_stages) {
         return std::min(cap, std::max(64, req_slots * 8));
@@ -1249,6 +1202,7 @@ class GpuBackend final : public Backend {
     sc.mtp_resident = parse_strict_int(get(o, "mtp-resident", "-1"), "--mtp-resident");
     sc.after_late = get(o, "after-late", "1") == "1";
     sc.commit_sync = get(o, "commit-sync", "0") != "0";
+    if (const char* cs_e = std::getenv("VX_COMMIT_SYNC"); cs_e && *cs_e) sc.commit_sync = (std::atoi(cs_e) != 0);
     sc.s3_prune = get(o, "s3-prune", "1") != "0";
     sc.ple_ahead = parse_strict_int(get(o, "ple-ahead", "2"), "--ple-ahead");
     if (sc.ple_ahead < 0) fail("--ple-ahead {}: expected >= 0", sc.ple_ahead);
@@ -1292,6 +1246,10 @@ class GpuBackend final : public Backend {
     cfg_ = c;
     scfg_ = sc;
     opts_ = eff_opts;
+    if (sc.allow_dflash2 && spec::dflash2::live_enabled()) {
+      dflash2_pin_.dev = spec::dflash2::acquire_replica_draft_device();
+    }
+    spec::dflash2::ScopedPinnedDraftDevice d2_pin_scope(dflash2_pin_.dev);
     const bool auto_multi = has_multi_stages && orig_auto_multi;
     try {
       se_ = spec::internal::make_pipeline_spec(mf, mb, c, sc, opts_);
@@ -1479,7 +1437,7 @@ class GpuBackend final : public Backend {
         const double fv_thresh = d2_attached ? 0.80 : 0.95;
         const bool all_vram_auto = !sr_dr.tier && fv_ap >= fv_thresh &&
                                    c.sel.mode == kern::Mode::Default && !c.sel.require_batch_invariance && !c.sel.verify;
-        int d2_bs = 8;
+        int d2_bs = d2_is_dmtp_dir ? 8 : 16;
         if (d2_attached) {
           if (const char* bse = std::getenv("VX_DFLASH2_BLOCK"); bse && *bse) {
             d2_bs = std::clamp(std::atoi(bse), 2, 16);
@@ -1737,15 +1695,6 @@ class GpuBackend final : public Backend {
     require_awake();
     const auto t0 = std::chrono::steady_clock::now();
     const size_t N = items.size();
-    std::vector<int> rs(N);
-    std::vector<int32_t> roots(N);
-    std::vector<spec::TreePolicy> pols(N);
-    std::vector<const spec::SamplerConfig*> cfgs(N);
-    std::vector<const spec::SamplerConfig*> draft_cfgs(N);
-    std::vector<spec::SamplerConfig> draft_cfg_storage;
-    draft_cfg_storage.reserve(N);
-    spec::SamplerConfig unshaped_draft_cfg{};
-    std::vector<const spec::SamplerState*> sts(N);
     struct HostOnlyDecider final : public spec::Decider {
       explicit HostOnlyDecider(spec::Decider& d) : d_(d) {}
       bool coin(double a, int32_t p, int32_t n, int32_t r) override { return d_.coin(a, p, n, r); }
@@ -1757,12 +1706,33 @@ class GpuBackend final : public Backend {
      private:
       spec::Decider& d_;
     };
-    std::vector<spec::PhiloxDecider> decs;
+    thread_local std::vector<int> rs;
+    thread_local std::vector<int32_t> roots;
+    thread_local std::vector<spec::TreePolicy> pols;
+    thread_local std::vector<const spec::SamplerConfig*> cfgs;
+    thread_local std::vector<const spec::SamplerConfig*> draft_cfgs;
+    thread_local std::vector<spec::SamplerConfig> draft_cfg_storage;
+    thread_local std::vector<const spec::SamplerState*> sts;
+    thread_local std::vector<spec::PhiloxDecider> decs;
+    thread_local std::vector<HostOnlyDecider> host_decs;
+    thread_local std::vector<spec::Decider*> dps;
+    thread_local std::vector<uint8_t> greedy, host;
+    rs.resize(N);
+    roots.resize(N);
+    pols.resize(N);
+    cfgs.resize(N);
+    draft_cfgs.resize(N);
+    draft_cfg_storage.clear();
+    draft_cfg_storage.reserve(N);
+    spec::SamplerConfig unshaped_draft_cfg{};
+    sts.resize(N);
+    decs.clear();
     decs.reserve(N);
-    std::vector<HostOnlyDecider> host_decs;
+    host_decs.clear();
     host_decs.reserve(N);
-    std::vector<spec::Decider*> dps(N);
-    std::vector<uint8_t> greedy(N), host(N);
+    dps.resize(N);
+    greedy.assign(N, 0);
+    host.assign(N, 0);
     bool any_suppress_overlap = false;
     const bool pph_active = !scfg_.draft_pph.empty();
     const int ds_cap = std::max(scfg_.max_req, 1);
@@ -1805,7 +1775,8 @@ class GpuBackend final : public Backend {
       }
     }
     auto trees = se_->draft(rs, roots, pols, draft_cfgs, sts, dps);
-    std::vector<spec::VerifyItem> vi(N);
+    thread_local std::vector<spec::VerifyItem> vi;
+    vi.assign(N, spec::VerifyItem{});
     for (size_t k = 0; k < N; ++k) {
       vi[k].req = rs[k];
       vi[k].tree = &trees[k];
@@ -1825,13 +1796,31 @@ class GpuBackend final : public Backend {
       fail_request(rs.back(), "injected decode window request error (VX_TEST_INJECT_DECODE_ERR)");
     }
 #endif
-    std::vector<std::vector<int32_t>> paths(N);
-    std::vector<int32_t> finals(N, 0);
-    // Prepare all host results before the engine commit. SamplerState::committed() appends to a shared base vector,
-    // so calling it here would expose history even when a later request or the engine commit throws.
-    std::vector<spec::SamplerState> next_states(N);
-    std::vector<std::vector<int32_t>> next_tokens(N);
-    std::vector<uint32_t> next_flags(N, 0);
+    thread_local std::vector<std::vector<int32_t>> paths;
+    thread_local std::vector<int32_t> finals;
+    thread_local std::vector<spec::SamplerState> next_states;
+    thread_local std::vector<std::vector<int32_t>> next_tokens;
+    thread_local std::vector<uint32_t> next_flags;
+    struct ScratchRelease {
+      ~ScratchRelease() noexcept {
+        cfgs.clear();
+        draft_cfgs.clear();
+        draft_cfg_storage.clear();
+        sts.clear();
+        decs.clear();
+        host_decs.clear();
+        dps.clear();
+        vi.clear();
+        next_states.clear();
+      }
+    } scratch_release;
+    paths.resize(N);
+    for (auto& p_v : paths) p_v.clear();
+    finals.assign(N, 0);
+    next_states.resize(N);
+    next_tokens.resize(N);
+    for (auto& nt_v : next_tokens) nt_v.clear();
+    next_flags.assign(N, 0);
     bool any_item_error = false;
     auto record_item_error = [&](size_t k, int status, std::string msg) {
       items[k].error_status = status > 0 ? status : 500;
@@ -2455,6 +2444,7 @@ class GpuBackend final : public Backend {
   bool wake() override {
     if (se_) return true;
     const auto t0 = std::chrono::steady_clock::now();
+    spec::dflash2::ScopedPinnedDraftDevice d2_pin_scope(dflash2_pin_.dev);
     auto next_se = spec::internal::make_pipeline_spec(*mf_, *mb_, cfg_, scfg_, opts_);
     bool next_lent = false;
     next_se->set_device_sampler(scfg_.device_sampler);
@@ -2651,6 +2641,15 @@ class GpuBackend final : public Backend {
     se_->set_slot_lang_guard(slot, on);
   }
 
+  struct PinnedDFlash2Lease {
+    int dev = -1;
+    PinnedDFlash2Lease() = default;
+    PinnedDFlash2Lease(const PinnedDFlash2Lease&) = delete;
+    PinnedDFlash2Lease& operator=(const PinnedDFlash2Lease&) = delete;
+    ~PinnedDFlash2Lease() {
+      if (dev >= 0) spec::dflash2::release_replica_draft_device(dev);
+    }
+  } dflash2_pin_;
   std::unique_ptr<spec::SpecEngine> se_;
   spec::LangGuardMode lg_mode_ = spec::LangGuardMode::Off;
   spec::LangGuardMask lg_mask_;

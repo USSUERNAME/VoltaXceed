@@ -2530,8 +2530,9 @@ struct Prefiller::Impl {
         pf_tpep_ag_ffn(tpep_view, ag2_slot, ag2_seq, n_f, k_keep, mixed, chosen, wts, sg, eff_hilo(), cs);
         const bool sh_dense_sup = (w.gate_sh.dense_q8s || pf_tpep_cublas_fmt_supported(w.gate_sh.type)) &&
                                   (w.up_sh.dense_q8s || pf_tpep_cublas_fmt_supported(w.up_sh.type));
-        const bool defer_sp_prep = !eff_hilo() && !pf_repro_or_exact() && sh_dense_sup &&
-                                   quant::fitq::is_fitq(static_cast<int>(w.t_gu)) && quant::fitq::is_fitq(static_cast<int>(w.t_down));
+        const bool is_rot_gu = quant::fitq::is_fitq(static_cast<int>(w.t_gu)) || quant::vtq::is_vtq(static_cast<int>(w.t_gu));
+        const bool is_rot_dn = quant::fitq::is_fitq(static_cast<int>(w.t_down)) || quant::vtq::is_vtq(static_cast<int>(w.t_down));
+        const bool defer_sp_prep = !eff_hilo() && !pf_repro_or_exact() && sh_dense_sup && is_rot_gu && is_rot_dn;
         if (defer_sp_prep) {
           const size_t sh_w = std::max(static_cast<size_t>(w.gate_sh.nrows) * static_cast<size_t>(w.gate_sh.ncols),
                                        static_cast<size_t>(w.up_sh.nrows) * static_cast<size_t>(w.up_sh.ncols));
@@ -2547,8 +2548,9 @@ struct Prefiller::Impl {
         };
         const bool ffn_in_sup = ffn_raw_ok(w.router) && ffn_raw_ok(w.shg) &&
                                 ffn_raw_ok(w.gate_sh) && ffn_raw_ok(w.up_sh);
-        const bool defer_pa_prep = !eff_hilo() && !pf_repro_or_exact() && ffn_in_sup &&
-                                   quant::fitq::is_fitq(static_cast<int>(w.t_gu)) && quant::fitq::is_fitq(static_cast<int>(w.t_down));
+        const bool is_rot_gu = quant::fitq::is_fitq(static_cast<int>(w.t_gu)) || quant::vtq::is_vtq(static_cast<int>(w.t_gu));
+        const bool is_rot_dn = quant::fitq::is_fitq(static_cast<int>(w.t_down)) || quant::vtq::is_vtq(static_cast<int>(w.t_down));
+        const bool defer_pa_prep = !eff_hilo() && !pf_repro_or_exact() && ffn_in_sup && is_rot_gu && is_rot_dn;
         if (defer_pa_prep) {
           const size_t ffn_in_w = std::max({
               static_cast<size_t>(w.router.nrows) * static_cast<size_t>(w.router.ncols),
@@ -2607,8 +2609,12 @@ struct Prefiller::Impl {
                                                                 w.t_gu, w.t_down, n_f, moe_n_local, D.H, D.ff, k_keep, npos);
       const bool fitq_t64_ok = allow_t64_tiles && use_tpep_moe_plan && !dev_shared &&
                                pf_fitq_t64_available(I.cfg.card.cc_major) && pf_tpep_is_t64_ntiles(n_tiles);
-      const bool fitq_gu_prerot = fitq_t64_ok && quant::fitq::is_fitq(static_cast<int>(w.t_gu)) && ((D.H % 128) == 0);
-      const bool fitq_dn_prerot = fitq_t64_ok && quant::fitq::is_fitq(static_cast<int>(w.t_down)) && ((D.ff % 128) == 0);
+      const bool gu_is_vtq = quant::vtq::is_vtq(static_cast<int>(w.t_gu));
+      const bool dn_is_vtq = quant::vtq::is_vtq(static_cast<int>(w.t_down));
+      const bool vtq_gu_t64 = gu_is_vtq && w.fitq_sp_gu && ((D.ff % 8) == 0);
+      const bool vtq_dn_t64 = dn_is_vtq && w.fitq_sp_dn && ((D.H % 8) == 0);
+      const bool fitq_gu_prerot = fitq_t64_ok && (quant::fitq::is_fitq(static_cast<int>(w.t_gu)) || vtq_gu_t64) && ((D.H % 128) == 0);
+      const bool fitq_dn_prerot = fitq_t64_ok && (quant::fitq::is_fitq(static_cast<int>(w.t_down)) || vtq_dn_t64) && ((D.ff % 128) == 0);
       if (!fitq_cublas_moe) {
         if (!ffn_pa_prepped_full) {
           prep(mixed, D.H, D.H, n_f, PA);
@@ -2616,7 +2622,7 @@ struct Prefiller::Impl {
         }
         if (fitq_gu_prerot) {
           pf_fitq_gather_x_kernel<<<(npos + 7) / 8, 256, 0, cs>>>(PA.h, PA.l, PA.s, order, npos, D.H, k_keep, use_hilo,
-                                                                  PG.h, PG.l, PG.s, PG.sum, n_tiles);
+                                                                  PG.h, PG.l, PG.s, PG.sum, n_tiles, gu_is_vtq);
         } else {
           pf_gather_x_kernel<<<(npos + 7) / 8, 256, 0, cs>>>(PA.h, PA.l, PA.s, PA.sum, order, npos, D.H, k_keep, use_hilo,
                                                              PG.h, PG.l, PG.s, PG.sum, n_tiles);
@@ -2660,7 +2666,7 @@ struct Prefiller::Impl {
           }
           if (fitq_gu_prerot) {
             pf_fitq_gather_x_kernel<<<(npos + 7) / 8, 256, 0, cs>>>(PA.h, PA.l, PA.s, order, npos, D.H, k_keep, use_hilo,
-                                                                    PG.h, PG.l, PG.s, PG.sum, n_tiles);
+                                                                    PG.h, PG.l, PG.s, PG.sum, n_tiles, gu_is_vtq);
           } else {
             pf_gather_x_kernel<<<(npos + 7) / 8, 256, 0, cs>>>(PA.h, PA.l, PA.s, PA.sum, order, npos, D.H, k_keep, use_hilo,
                                                                PG.h, PG.l, PG.s, PG.sum, n_tiles);
@@ -2704,7 +2710,7 @@ struct Prefiller::Impl {
             PB.raw_x = nullptr;
             PB.raw_ldx = 0;
             pf_fitq_silu_mul_prep_kernel<<<(npos + 7) / 8, 256, 0, cs>>>(
-                gbuf, ubuf, D.ff, npos, n_tiles, order, PB.h, use_hilo ? PB.l : nullptr, PB.s, PB.sum);
+                gbuf, ubuf, D.ff, npos, n_tiles, order, PB.h, use_hilo ? PB.l : nullptr, PB.s, PB.sum, dn_is_vtq);
             VX_CK(cudaGetLastError());
           } else if (use_tpep_moe_plan) {
             pf_tpep_silu_mul_dyn(gbuf, ubuf, D.ff, hbuf, npos, n_tiles, order, cs);
@@ -4434,38 +4440,8 @@ inline offload::MoeStage* pf_offload_owner(Engine::Impl& e) {
     has_s3 |= std::strcmp(t->name, "s3") == 0;
     has_s4 |= std::strcmp(t->name, "s4") == 0;
   }
-  if (has_s3) {
-    auto has_off_tok = [](const std::string& s) {
-      std::stringstream ss(s);
-      std::string kv;
-      bool is_off = false;
-      while (std::getline(ss, kv, ';')) {
-        const auto b = kv.find_first_not_of(" \t");
-        if (b == std::string::npos) continue;
-        const auto e_pos = kv.find_last_not_of(" \t");
-        std::string tok = kv.substr(b, e_pos - b + 1);
-        for (char& ch : tok) {
-          if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
-        }
-        if (tok == "off" || tok == "off=1" || tok == "off=true" || tok == "off=on" || tok == "off=yes") is_off = true;
-        else if (tok.rfind("off=", 0) == 0) is_off = false;
-      }
-      return is_off;
-    };
-    std::string s3_src;
-    const auto it = e.cfg.track_opts.find("s3");
-    const auto env = platform::env_utf8("VX_S3");
-    const std::string env_s = env ? *env : std::string();
-    if (it != e.cfg.track_opts.end()) {
-      if (!it->second.empty() && it->second[0] == '+') {
-        s3_src = (!env_s.empty() ? env_s + ";" : std::string()) + it->second.substr(1);
-      } else {
-        s3_src = it->second;
-      }
-    } else if (!env_s.empty()) {
-      s3_src = env_s;
-    }
-    if (has_off_tok(s3_src)) has_s3 = false;
+  if (has_s3 && cli::s3_opts_is_off(cli::resolve_s3_opts_map(e.cfg.track_opts))) {
+    has_s3 = false;
   }
   if (!has_s4) fail("prefill: direct executor requires the S4 close owner to be active");
   std::lock_guard lock(pf_executor_mutex());

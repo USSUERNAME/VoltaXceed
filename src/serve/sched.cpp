@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <format>
 #include <limits>
 #include <new>
@@ -41,6 +42,44 @@ void safe_on_done(Sink* s, Finish f, const Usage& u, const std::string& err) noe
     s->on_done(f, u, err);
   } catch (...) {
   }
+}
+
+int cap_multi_spec_fair(int fair_in, int m_act, int tot_rows, int mm, bool is_offload,
+                        bool repro, const BackendInfo& bi) {
+  int f = fair_in;
+  if (!repro && (mm == 1 || (mm < 0 && bi.drafter)) && m_act >= 2) {
+    const char* s_ms = std::getenv("VX_SERVE_MULTI_SPEC");
+    const bool ms_explicit_off = (s_ms && *s_ms && std::atoi(s_ms) == 0);
+    const bool ms_explicit_on = (s_ms && *s_ms && std::atoi(s_ms) != 0);
+    const double f_res = bi.expert_residency;
+    const char* s_d2 = std::getenv("VX_DFLASH2_MODEL");
+    const bool d2_batch_on = (s_d2 && *s_d2);
+    if (!is_offload && (bi.tp_ep || d2_batch_on || (f_res >= 0.95 && !ms_explicit_off))) {
+      static const int env_f2 = [] {
+        const char* s = std::getenv("VX_TPEP_FAIR_M2");
+        return (s && *s) ? std::atoi(s) : -1;
+      }();
+      static const int env_f4 = [] {
+        const char* s = std::getenv("VX_TPEP_FAIR_M4");
+        return (s && *s) ? std::atoi(s) : -1;
+      }();
+      static const int env_f8 = [] {
+        const char* s = std::getenv("VX_TPEP_FAIR_M8");
+        return (s && *s) ? std::atoi(s) : -1;
+      }();
+      const int d2_b_cap = d2_batch_on ? std::clamp(1 + bi.auto_draft_nodes, 8, 16) : 4;
+      const int f2 = (env_f2 >= 0) ? env_f2 : d2_b_cap;
+      const int f4 = (env_f4 >= 0) ? env_f4 : d2_b_cap;
+      const int f8 = (env_f8 >= 0) ? env_f8 : (d2_batch_on ? d2_b_cap : 2);
+      const int cap = (m_act == 2) ? f2 : (m_act <= 4 ? f4 : f8);
+      if (cap > 0) f = std::min(f, cap);
+    } else if (m_act >= 3) {
+      const bool allow_d1 = (!is_offload && ((ms_explicit_on ? m_act <= 8 : m_act <= 4) && tot_rows >= 2 * m_act)) ||
+                            (ms_explicit_on && f_res >= 0.80 && m_act <= 4 && tot_rows >= 8);
+      f = allow_d1 ? std::min(f, 2) : 1;
+    }
+  }
+  return f;
 }
 }  // namespace
 
@@ -131,6 +170,12 @@ Scheduler::Scheduler(Backend& b, const SchedConfig& c) : b_(b), c_(c) {
   if (radix_on_) {
     b_.set_kv_evict_callback([this](int need_pages) { return evict_radix_leaves(need_pages); });
   }
+  const char* s_clamp = std::getenv("VX_SCHED_CLAMP_DEPTH_REM");
+  clamp_depth_rem_ = (s_clamp && *s_clamp && std::atoi(s_clamp) > 0);
+  const char* s_mm = std::getenv("VX_SCHED_MULTI_MODE");
+  multi_mode_ = (s_mm && *s_mm) ? std::atoi(s_mm) : -1;
+  const char* s_qw = std::getenv("VX_SCHED_QUANTUM_WINDOWS");
+  quantum_windows_ = (s_qw && *s_qw) ? std::max(1, std::atoi(s_qw)) : 4;
   for (int l = 0; l < std::min(2, b_.max_lanes()); ++l) lanes_.push_back(std::make_unique<LaneRun>());
   th_ = std::thread([this] { loop(); });
 }
@@ -411,9 +456,12 @@ void Scheduler::latch_if_device_fault(const std::exception& e) {
 
 void Scheduler::loop() {
   auto idle_since = Clock::now();
+  auto last_status_ts = Clock::now() - std::chrono::seconds(1);
+  uint64_t last_status_sig = ~uint64_t{0};
   for (;;) {
     std::vector<uint64_t> cancels;
     bool sleep_req = false, wake_req = false;
+    uint64_t snap_next_id = 0;
     {
       std::lock_guard lk(mu_);
       while (!inbox_.empty()) {
@@ -425,6 +473,7 @@ void Scheduler::loop() {
       cancels.swap(cancel_ids_);
       std::swap(sleep_req, want_sleep_);
       std::swap(wake_req, want_wake_);
+      snap_next_id = next_id_;
     }
     if (sleep_req) sleep_pending_ = true;
     if (wake_req) sleep_pending_ = false;
@@ -645,6 +694,21 @@ void Scheduler::loop() {
       if (!b_.sleeping()) idle_since = Clock::now();
     }
     const int rx_held = radix_checkpoint_count();
+    const bool sleeping_now = b_.sleeping();
+    uint64_t n_pf = 0;
+    for (const auto& r : active_) {
+      if (r->state == Req::State::Prefill) ++n_pf;
+    }
+    const uint64_t status_sig =
+        (static_cast<uint64_t>(sleeping_now) << 63) ^
+        (static_cast<uint64_t>(queue_.size() & 0xFFFFu) << 47) ^
+        (static_cast<uint64_t>(active_.size() & 0xFFFFu) << 31) ^
+        (static_cast<uint64_t>(n_pf & 0xFFu) << 23) ^
+        (static_cast<uint64_t>(cache_.size() & 0xFFu) << 15) ^
+        (static_cast<uint64_t>(static_cast<uint32_t>(rx_held) & 0x7FFFu)) ^
+        (snap_next_id * 0x9E3779B97F4A7C15ull);
+    const auto now_st = Clock::now();
+    const bool rebuild_json = (!worked || status_sig != last_status_sig || ms_between(last_status_ts, now_st) >= 50.0);
     {
       std::lock_guard lk(stat_mu_);
       st_.queued = static_cast<int>(queue_.size());
@@ -653,22 +717,26 @@ void Scheduler::loop() {
       for (const auto& e : cache_) (e.slot >= 0 ? st_.parked : st_.snapshots_held)++;
       st_.radix_nodes = rx_held;
       st_.snapshots_held += rx_held;
-      JsonWriter j;
-      j.begin_object().key("sleeping").value(b_.sleeping()).key("requests").begin_array();
-      auto row = [&](const Req& r, const char* where) {
-        const uint64_t pub_id = replica_tag_ | (r.id & 0x0000FFFFFFFFFFFFull);
-        j.begin_object().key("id").value(pub_id).key("state").value(where).key("slot").value(r.slot);
-        j.key("priority").value(r.g.priority).key("prompt").value(static_cast<int64_t>(r.g.prompt.size()));
-        j.key("fed").value(static_cast<int64_t>(r.fed)).key("generated").value(r.generated).end_object();
-      };
-      for (const auto& r : queue_) row(*r, "queued");
-      for (const auto& r : active_) row(*r, r->state == Req::State::Prefill ? "prefill" : "decode");
-      j.end_array().key("cache").begin_array();
-      for (const auto& e : cache_)
-        j.begin_object().key("kind").value(e.slot >= 0 ? "parked" : e.shared ? "shared" : "turn").key("tokens")
-            .value(static_cast<int64_t>(e.tokens.size())).end_object();
-      j.end_array().key("radix_nodes").value(rx_held).end_object();
-      status_ = j.str();
+      if (rebuild_json) {
+        last_status_ts = now_st;
+        last_status_sig = status_sig;
+        JsonWriter j;
+        j.begin_object().key("sleeping").value(sleeping_now).key("requests").begin_array();
+        auto row = [&](const Req& r, const char* where) {
+          const uint64_t pub_id = replica_tag_ | (r.id & 0x0000FFFFFFFFFFFFull);
+          j.begin_object().key("id").value(pub_id).key("state").value(where).key("slot").value(r.slot);
+          j.key("priority").value(r.g.priority).key("prompt").value(static_cast<int64_t>(r.g.prompt.size()));
+          j.key("fed").value(static_cast<int64_t>(r.fed)).key("generated").value(r.generated).end_object();
+        };
+        for (const auto& r : queue_) row(*r, "queued");
+        for (const auto& r : active_) row(*r, r->state == Req::State::Prefill ? "prefill" : "decode");
+        j.end_array().key("cache").begin_array();
+        for (const auto& e : cache_)
+          j.begin_object().key("kind").value(e.slot >= 0 ? "parked" : e.shared ? "shared" : "turn").key("tokens")
+              .value(static_cast<int64_t>(e.tokens.size())).end_object();
+        j.end_array().key("radix_nodes").value(rx_held).end_object();
+        status_ = j.str();
+      }
     }
     if (!worked) {
       std::unique_lock lk(mu_);
@@ -1826,9 +1894,16 @@ bool Scheduler::tick() {
   bool any_decoder = false;
   for (const auto& r : active_) any_decoder |= r->state == Req::State::Decode;
 
-  constexpr size_t kShortFirstMaxTokens = 64;
-  auto is_short_unfed = [](const Req& x) -> bool {
-    return x.state == Req::State::Prefill && x.fed == 0 && x.g.prompt.size() <= kShortFirstMaxTokens;
+  static const int env_short_pf_max = [] {
+    const char* e = std::getenv("VX_SHORT_PREFILL_MAX");
+    return (e && *e) ? std::max(16, std::atoi(e)) : -1;
+  }();
+  const size_t short_first_max_tokens =
+      (env_short_pf_max > 0) ? static_cast<size_t>(env_short_pf_max)
+                             : (b_.info().offloading ? size_t{64} : size_t{256});
+  const int max_short_pf_streak = b_.info().offloading ? 8 : std::clamp(c_.max_active, 8, 16);
+  auto is_short_unfed = [short_first_max_tokens](const Req& x) -> bool {
+    return x.state == Req::State::Prefill && x.fed == 0 && x.g.prompt.size() <= short_first_max_tokens;
   };
   auto pick_next_prefill = [&](bool allow_short_boost) -> Req* {
     Req* cand = nullptr;
@@ -1854,7 +1929,7 @@ bool Scheduler::tick() {
   // ---- prefill: one request per tick, the highest priority, short unfed prompts up to a bounded streak, then oldest
   tick_prefill_id_ = 0;
   bool prefill_kv_blocked = false;
-  Req* pf = pick_next_prefill(!c_.reproducible && short_pf_streak_ < 8);
+  Req* pf = pick_next_prefill(!c_.reproducible && short_pf_streak_ < max_short_pf_streak);
   if (pf && !b_.has_inflight_overlap()) {
     const uint64_t pf_id = pf->id;
     drain_lanes();  // prefill runs only with no lane in flight
@@ -1892,7 +1967,7 @@ bool Scheduler::tick() {
       const size_t short_route_cap = b_.info().measured_short_prefill_cap > 0
                                          ? static_cast<size_t>(b_.info().measured_short_prefill_cap)
                                          : 32;
-      if (any_decoder && c_.mix.mode != gpu::MixPolicy::Mode::Separate && remaining > kShortFirstMaxTokens) {
+      if (any_decoder && c_.mix.mode != gpu::MixPolicy::Mode::Separate && remaining > short_first_max_tokens) {
         const double cfg_F = std::max(c_.prefill_pass_fixed_ms, c_.cost.prefill_pass_fixed_ms);
         const double F = (remaining <= short_route_cap)
                              ? 0.0
@@ -2095,7 +2170,7 @@ bool Scheduler::tick() {
 
   // ---- decode: one window (every decoding request up to its rows, round-robin when full), or two async lanes
   bool pending_short_pf = false;
-  if (!prefill_kv_blocked && !c_.reproducible && !b_.has_inflight_overlap() && short_pf_streak_ < 8) {
+  if (!prefill_kv_blocked && !c_.reproducible && !b_.has_inflight_overlap() && short_pf_streak_ < max_short_pf_streak) {
     const Req* next_pf = pick_next_prefill(true);
     if (next_pf != nullptr && is_short_unfed(*next_pf)) {
       const int pf_need = b_.kv_total_pages() >= 0 ? b_.kv_pages_needed(next_pf->slot, next_pf->fed, 1) : 0;
@@ -2105,7 +2180,7 @@ bool Scheduler::tick() {
   int n_dec = 0;
   for (const auto& r : active_) n_dec += r->state == Req::State::Decode;
   if (n_dec > 0 && !pending_short_pf) {
-    if (short_pf_streak_ >= 8) short_pf_streak_ = 0;
+    if (short_pf_streak_ >= max_short_pf_streak) short_pf_streak_ = 0;
     if (use_lanes(n_dec)) {
       for (int l = 0; l < static_cast<int>(lanes_.size()); ++l) {
         finish_lane(l);
@@ -2129,9 +2204,10 @@ namespace {
 template <class R>
 std::vector<R*> eligible_sorted(std::vector<std::unique_ptr<R>>& active) {
   std::vector<R*> dec;
+  dec.reserve(active.size());
   for (auto& r : active)
     if (r->state == R::State::Decode && r->lane < 0 && !r->cancel_pending) dec.push_back(r.get());
-  std::sort(dec.begin(), dec.end(), [](const R* a, const R* b) {
+  if (dec.size() > 1) std::sort(dec.begin(), dec.end(), [](const R* a, const R* b) {
     if (a->g.priority != b->g.priority) return a->g.priority > b->g.priority;
     if (a->last_served != b->last_served) return a->last_served < b->last_served;
     return a->id < b->id;
@@ -2173,9 +2249,7 @@ DecodeItem Scheduler::item_for(Req& r, int need) const {
   // the deepest draft node stays inside the context: root at hist.size(), node at depth d at hist.size() + d <= ctx - 1
   // (a fully accepted chain must not commit past the request's KV pages)
   int room = b_.info().max_context - 1 - static_cast<int>(r.hist.size());
-  const char* s_clamp = std::getenv("VX_SCHED_CLAMP_DEPTH_REM");
-  const bool clamp_rem = (s_clamp && *s_clamp && std::atoi(s_clamp) > 0);
-  if (!c_.reproducible && clamp_rem && r.g.max_tokens > 0)
+  if (!c_.reproducible && clamp_depth_rem_ && r.g.max_tokens > 0)
     room = std::min(room, std::max(0, r.g.max_tokens - r.generated - 1));
   it.policy.max_depth = std::min(it.policy.max_depth, std::max(0, room));
   if (it.policy.max_depth == 0) it.policy.max_nodes = 0;
@@ -2197,10 +2271,8 @@ void Scheduler::decode_window_sync() {
   auto dec = eligible_sorted(active_);
   if (dec.empty()) return;
   const int rows = std::max(1, b_.info().max_rows);
-  const char* s_mm = std::getenv("VX_SCHED_MULTI_MODE");
-  const int multi_mode = (s_mm && *s_mm) ? std::atoi(s_mm) : -1;
-  const char* s_qw = std::getenv("VX_SCHED_QUANTUM_WINDOWS");
-  const int q_windows = (s_qw && *s_qw) ? std::max(1, std::atoi(s_qw)) : 4;
+  const int multi_mode = multi_mode_;
+  const int q_windows = quantum_windows_;
   const bool offload = !c_.reproducible && b_.info().offloading && b_.info().expert_residency < 0.45;
   int m = std::min(static_cast<int>(dec.size()), rows);
   if (offload && multi_mode == 2 && dec.size() >= 3 && dec.size() <= 4 && rows >= 8) {
@@ -2238,37 +2310,7 @@ void Scheduler::decode_window_sync() {
   for (int i = 0; i < m; ++i) {
     Req* r = dec[static_cast<size_t>(i)];
     if (used >= rows) break;
-    int fair = (rows - used) / (m - i);
-    if (!c_.reproducible && (multi_mode == 1 || (multi_mode < 0 && b_.info().drafter)) && m >= 2) {
-      const char* s_ms = std::getenv("VX_SERVE_MULTI_SPEC");
-      const bool ms_explicit_off = (s_ms && *s_ms && std::atoi(s_ms) == 0);
-      const bool ms_explicit_on = (s_ms && *s_ms && std::atoi(s_ms) != 0);
-      const double f_res = b_.info().expert_residency;
-      static const bool d2_batch_on = [] {
-        const char* s = std::getenv("VX_DFLASH2_MODEL");
-        return s && *s;
-      }();
-      if (!offload && (b_.info().tp_ep || d2_batch_on || (f_res >= 0.95 && !ms_explicit_off))) {
-        static const int env_f2 = [] {
-          const char* s = std::getenv("VX_TPEP_FAIR_M2");
-          return (s && *s) ? std::atoi(s) : (d2_batch_on ? 8 : 4);
-        }();
-        static const int env_f4 = [] {
-          const char* s = std::getenv("VX_TPEP_FAIR_M4");
-          return (s && *s) ? std::atoi(s) : (d2_batch_on ? 8 : 4);
-        }();
-        static const int env_f8 = [] {
-          const char* s = std::getenv("VX_TPEP_FAIR_M8");
-          return (s && *s) ? std::atoi(s) : (d2_batch_on ? 8 : 2);
-        }();
-        const int cap = (m == 2) ? env_f2 : (m <= 4 ? env_f4 : env_f8);
-        if (cap > 0) fair = std::min(fair, cap);
-      } else if (m >= 3) {
-        const bool allow_d1 = (!offload && ((ms_explicit_on ? m <= 8 : m <= 4) && rows >= 2 * m)) ||
-                              (ms_explicit_on && f_res >= 0.80 && m <= 4 && rows >= 8);
-        fair = allow_d1 ? std::min(fair, 2) : 1;
-      }
-    }
+    int fair = cap_multi_spec_fair((rows - used) / (m - i), m, rows, multi_mode, offload, c_.reproducible, b_.info());
     const int64_t want = 1 + std::max<int64_t>(0, static_cast<int64_t>(r->g.draft_nodes));
     int need = static_cast<int>(std::min<int64_t>({want, static_cast<int64_t>(rows - used), static_cast<int64_t>(std::max(1, fair))}));
     if (need < 1) continue;
@@ -2401,37 +2443,7 @@ void Scheduler::launch_lane(int lane, int n_decoding) {
   for (int i = 0; i < m; ++i) {
     Req* r = dec[static_cast<size_t>(i)];
     if (taken >= share || used >= rows) break;
-    int fair = (rows - used) / (m - i);
-    if (!c_.reproducible && (multi_mode == 1 || (multi_mode < 0 && b_.info().drafter)) && m >= 2) {
-      const char* s_ms = std::getenv("VX_SERVE_MULTI_SPEC");
-      const bool ms_explicit_off = (s_ms && *s_ms && std::atoi(s_ms) == 0);
-      const bool ms_explicit_on = (s_ms && *s_ms && std::atoi(s_ms) != 0);
-      const double f_res = b_.info().expert_residency;
-      static const bool d2_batch_on = [] {
-        const char* s = std::getenv("VX_DFLASH2_MODEL");
-        return s && *s;
-      }();
-      if (!offload && (b_.info().tp_ep || d2_batch_on || (f_res >= 0.95 && !ms_explicit_off))) {
-        static const int env_f2 = [] {
-          const char* s = std::getenv("VX_TPEP_FAIR_M2");
-          return (s && *s) ? std::atoi(s) : (d2_batch_on ? 8 : 4);
-        }();
-        static const int env_f4 = [] {
-          const char* s = std::getenv("VX_TPEP_FAIR_M4");
-          return (s && *s) ? std::atoi(s) : (d2_batch_on ? 8 : 4);
-        }();
-        static const int env_f8 = [] {
-          const char* s = std::getenv("VX_TPEP_FAIR_M8");
-          return (s && *s) ? std::atoi(s) : (d2_batch_on ? 8 : 2);
-        }();
-        const int cap = (m == 2) ? env_f2 : (m <= 4 ? env_f4 : env_f8);
-        if (cap > 0) fair = std::min(fair, cap);
-      } else if (m >= 3) {
-        const bool allow_d1 = (!offload && ((ms_explicit_on ? m <= 8 : m <= 4) && rows >= 2 * m)) ||
-                              (ms_explicit_on && f_res >= 0.80 && m <= 4 && rows >= 8);
-        fair = allow_d1 ? std::min(fair, 2) : 1;
-      }
-    }
+    int fair = cap_multi_spec_fair((rows - used) / (m - i), m, rows, multi_mode, offload, c_.reproducible, b_.info());
     const int64_t want = 1 + std::max<int64_t>(0, static_cast<int64_t>(r->g.draft_nodes));
     int need = static_cast<int>(std::min<int64_t>({want, static_cast<int64_t>(rows - used), static_cast<int64_t>(std::max(1, fair))}));
     if (need < 1) continue;

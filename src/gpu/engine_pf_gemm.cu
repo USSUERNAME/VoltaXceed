@@ -83,7 +83,9 @@ template <int LPR, bool ALIGNED16>
 __global__ void __launch_bounds__(256, 2) pf_gemm_f32_dense_exact_kernel(const PfGemmArgs a) {
   constexpr int M_TILE = 4;
   constexpr int TPW = 32 / LPR;
-  constexpr int T_TILE = 8 * TPW;
+  constexpr int T_SUB = 8 * TPW;
+  constexpr int N_TB = 4;
+  constexpr int T_TILE = N_TB * T_SUB;
   constexpr int W_F4_PER_ROW = LPR * 8;
   __shared__ __align__(16) float sm_w[M_TILE][LPR * 32];
   const int tid = static_cast<int>(threadIdx.x);
@@ -94,10 +96,7 @@ __global__ void __launch_bounds__(256, 2) pf_gemm_f32_dense_exact_kernel(const P
   for (int m0 = static_cast<int>(blockIdx.y) * M_TILE; m0 < a.M; m0 += static_cast<int>(gridDim.y) * M_TILE) {
     const int m_cnt = min(M_TILE, a.M - m0);
     for (int t0 = static_cast<int>(blockIdx.x) * T_TILE; t0 < a.n_tok; t0 += static_cast<int>(gridDim.x) * T_TILE) {
-      const int t = t0 + warp * TPW + tw;
-      const bool tv = (t < a.n_tok);
-      const float* x_row = tv ? (a.raw_x + static_cast<int64_t>(t) * a.raw_ldx) : nullptr;
-      float acc[M_TILE] = {0.f, 0.f, 0.f, 0.f};
+      float acc[N_TB][M_TILE] = {};
       const int total_f4 = m_cnt * W_F4_PER_ROW;
 #pragma unroll 1
       for (int g0 = 0; g0 < G; g0 += LPR) {
@@ -116,38 +115,47 @@ __global__ void __launch_bounds__(256, 2) pf_gemm_f32_dense_exact_kernel(const P
           reinterpret_cast<float4*>(sm_w[r])[f4] = v;
         }
         __syncthreads();
-        if (tv) {
-          const float* xp = x_row + static_cast<int64_t>(g0 + li) * 32;
-          float4 xv[8];
+        const int w_off_f4 = li * 8;
 #pragma unroll
-          for (int k = 0; k < 8; ++k) {
-            if constexpr (ALIGNED16) {
-              xv[k] = __ldg(reinterpret_cast<const float4*>(xp) + k);
-            } else {
-              const float* p = xp + 4 * k;
-              xv[k] = make_float4(__ldg(p), __ldg(p + 1), __ldg(p + 2), __ldg(p + 3));
-            }
-          }
-          const int w_off_f4 = li * 8;
-          for (int r = 0; r < m_cnt; ++r) {
-            const float4* wp = reinterpret_cast<const float4*>(sm_w[r]) + w_off_f4;
-            float sum = acc[r];
+        for (int tb = 0; tb < N_TB; ++tb) {
+          const int t = t0 + tb * T_SUB + warp * TPW + tw;
+          if (t < a.n_tok) {
+            const float* xp = a.raw_x + static_cast<int64_t>(t) * a.raw_ldx + static_cast<int64_t>(g0 + li) * 32;
+            float4 xv[8];
 #pragma unroll
             for (int k = 0; k < 8; ++k) {
-              const float4 wv = wp[k];
-              sum = fmaf(wv.x, xv[k].x, sum);
-              sum = fmaf(wv.y, xv[k].y, sum);
-              sum = fmaf(wv.z, xv[k].z, sum);
-              sum = fmaf(wv.w, xv[k].w, sum);
+              if constexpr (ALIGNED16) {
+                xv[k] = __ldg(reinterpret_cast<const float4*>(xp) + k);
+              } else {
+                const float* p = xp + 4 * k;
+                xv[k] = make_float4(__ldg(p), __ldg(p + 1), __ldg(p + 2), __ldg(p + 3));
+              }
             }
-            acc[r] = sum;
+            for (int r = 0; r < m_cnt; ++r) {
+              const float4* wp = reinterpret_cast<const float4*>(sm_w[r]) + w_off_f4;
+              float sum = acc[tb][r];
+#pragma unroll
+              for (int k = 0; k < 8; ++k) {
+                const float4 wv = wp[k];
+                sum = fmaf(wv.x, xv[k].x, sum);
+                sum = fmaf(wv.y, xv[k].y, sum);
+                sum = fmaf(wv.z, xv[k].z, sum);
+                sum = fmaf(wv.w, xv[k].w, sum);
+              }
+              acc[tb][r] = sum;
+            }
           }
         }
         __syncthreads();
       }
-      for (int r = 0; r < m_cnt; ++r) {
-        const float v = group_sum<LPR>(acc[r]);
-        if (tv && li == 0) a.y[static_cast<int64_t>(t) * a.ldy + m0 + r] = epilogue(a.epi, v);
+#pragma unroll
+      for (int tb = 0; tb < N_TB; ++tb) {
+        const int t = t0 + tb * T_SUB + warp * TPW + tw;
+        const bool tv = (t < a.n_tok);
+        for (int r = 0; r < m_cnt; ++r) {
+          const float v = group_sum<LPR>(acc[tb][r]);
+          if (tv && li == 0) a.y[static_cast<int64_t>(t) * a.ldy + m0 + r] = epilogue(a.epi, v);
+        }
       }
     }
   }
@@ -162,7 +170,7 @@ int pf_f32_gemv_lpr(int ncols) {
 
 template <int LPR>
 void launch_pf_gemm_f32_dense_exact_lpr(const PfGemmArgs& a, bool aligned16, cudaStream_t s) {
-  constexpr int T_TILE = 8 * (32 / LPR);
+  constexpr int T_TILE = 4 * 8 * (32 / LPR);
   const unsigned gx = static_cast<unsigned>(std::min((a.n_tok + T_TILE - 1) / T_TILE, 65535));
   const unsigned gy = static_cast<unsigned>(std::min((a.M + 3) / 4, 65535));
   if (aligned16) pf_gemm_f32_dense_exact_kernel<LPR, true><<<dim3(gx, gy), 256, 0, s>>>(a);
@@ -707,6 +715,46 @@ void pf_launch(uint32_t type, const PfGemmArgs& a, dim3 grid, cudaStream_t s) {
       default: break;
     }
   }
+  if (quant::vtq::is_vtq(static_cast<int>(type))) {
+    if (a.K <= 0 || (a.K % 128) != 0 || a.M <= 0)
+      fail("prefill: {} requires K % 128 == 0 and M > 0, got {} x {}", ggml_type_name(type), a.M, a.K);
+    PfGemmArgs af = a;
+    dim3 gf = grid;
+    const bool use_hilo = af.hilo && af.xl;
+    const int cc = pf_device_cc();
+    if (af.tiles) {
+      int dev = 0;
+      if (cudaGetDevice(&dev) == cudaSuccess) pf_tpep_cublas_invalidate_x(dev);
+    }
+    switch (type) {
+#define XPFV_T64(T)                                                                                                  \
+  case T:                                                                                                            \
+    if (use_hilo ? vx::arch::try_launch_pf_vtq<T, true>(af, gf, s, cc)                                               \
+                 : vx::arch::try_launch_pf_vtq<T, false>(af, gf, s, cc)) {                                           \
+      VX_CK(cudaGetLastError());                                                                                     \
+      return;                                                                                                        \
+    }                                                                                                                \
+    break;
+      XPFV_T64(T_VTQ_T2) XPFV_T64(T_VTQ_T2P5) XPFV_T64(T_VTQ_T3) XPFV_T64(T_VTQ_T3P5) XPFV_T64(T_VTQ_T4)
+      XPFV_T64(T_VTQ_T5)
+#undef XPFV_T64
+      default: break;
+    }
+    if (af.fitq_prerot != 0)
+      fail("prefill: fitq_prerot set without active T64 kernel for {}", ggml_type_name(type));
+    if (af.tiles && af.n_tiles && pf_tpep_is_t64_ntiles(af.n_tiles)) pf_tpep_split_t64_to_t32(af, gf, s);
+    switch (type) {
+#define XPFV(T)                                                                                                      \
+  case T:                                                                                                            \
+    if (use_hilo) pf_gemm_vtq_kernel<T, true><<<gf, kPfThreads, 0, s>>>(af);                                         \
+    else pf_gemm_vtq_kernel<T, false><<<gf, kPfThreads, 0, s>>>(af);                                                 \
+    VX_CK(cudaGetLastError());                                                                                       \
+    return;
+      XPFV(T_VTQ_T2) XPFV(T_VTQ_T2P5) XPFV(T_VTQ_T3) XPFV(T_VTQ_T3P5) XPFV(T_VTQ_T4) XPFV(T_VTQ_T5)
+#undef XPFV
+      default: break;
+    }
+  }
   if (lane::is_nl3(static_cast<int>(type)) || lane::is_nl4(static_cast<int>(type))) {
     if (a.K != quant::nl3::kCols || a.M <= 0 || a.M % 4)
       fail("prefill: {} rows are {} wide in groups of 4, got {} rows x {}", ggml_type_name(type), quant::nl3::kCols, a.M, a.K);
@@ -720,7 +768,7 @@ void pf_launch(uint32_t type, const PfGemmArgs& a, dim3 grid, cudaStream_t s) {
     return;
   }
   if (type == T_F32) {
-    const int env_f32_tc = pf_env_int("VX_PF_F32_TC", 0);
+    const int env_f32_tc = pf_env_int("VX_PF_F32_TC", 1);
     if (!a.exact_f32 && env_f32_tc != 0 && a.xh && (!a.hilo || a.xl) && a.xs && a.M > 0 && a.K > 0 && a.K % 32 == 0) {
       pf_launch_t<T_F32>(a, grid, s);
       VX_CK(cudaGetLastError());

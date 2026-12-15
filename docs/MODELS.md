@@ -1,6 +1,6 @@
 # Companion Models, Drafters & 3-Tier Memory Regimes
 
-VoltaXceed natively runs **`qwen4exp`-family MoE GGUF v2/v3** models (other GGUF architectures are rejected with an explicit error) across all 38 supported weight formats (`1.5–16 bpw`), including calibration-free GGUF-native **FITQ-128** (`FITQ_T2..T5`), custom non-linear **NL3 / NL4**, and standard `llama.cpp` GGUF formats (`IQ3_*`, `IQ4_XS`/`IQ4_NL`, `Q4_K..Q8_0`, `BF16`/`F16`):
+VoltaXceed natively runs **`qwen4exp`-family MoE GGUF v2/v3** models (other GGUF architectures are rejected with an explicit error) across all 44 supported weight formats (`1.5–16 bpw`), including **[VTQ 1.0](https://github.com/wjsghk7664/VTQ)** (`VTQ_T2..VTQ_T5`), calibration-free GGUF-native **FITQ-128** (`FITQ_T2..T5`), custom non-linear **NL3 / NL4**, and standard `llama.cpp` GGUF formats (`IQ3_*`, `IQ4_XS`/`IQ4_NL`, `Q4_K..Q8_0`, `BF16`/`F16`):
 
 - **Qwen3.8-Flash-Next (120B MoE)**: `48` layers, `H = 2560`, `512` routed / `10` active + `1` shared expert, `d.ff = 640`, `248,320` vocab, external `mtp.vxd` (`1.89 GB`) and optional `4+1` `DFlash2` / `DMTP` drafters.
 - **Qwen4-35B-A3B (35B MoE)**: `40` layers, `H = 2048`, `256` routed / `8` active + `1` shared expert, `d.ff = 512`, `248,320` vocab, `@embedded` or external `mtp.vxd` / `.gguf` drafter, optional `4+1` or `4+0` co-resident `DMTP-v4` / `DMTP-v3` (`L20/24/28/32/36` `attn_mix` taps, `770 MiB`), and prompt-aware `--lang-guard off|auto|force`.
@@ -26,6 +26,19 @@ All 7 tiers retain the 7 dense projections (`2.8B`) in near-lossless `Q8_0` and 
 | [VX-P6-Uncensored-FITQ-4.2bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-FITQ-4.2bpw) | `67.63 GB` (`4.30`) | `FITQ_T4` (`22.24 dB`) | `0.00742` `[0.0054, 0.0097]` | `80 GB` (`5×16 GB`, `3×32 GB`) |
 | [VX-P6-Uncensored-FITQ-4.5bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-FITQ-4.5bpw) | `72.66 GB` (`4.62`) | `FITQ_T4 / T5` (`22.2/28.0 dB`) | `0.00558` `[0.0040, 0.0073]` | `80–96 GB` |
 | [VX-P6-Uncensored-FITQ-5.1bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-FITQ-5.1bpw) | `82.73 GB` (`5.26`) | `FITQ_T5` (`27.95 dB`) | `0.00290` `[0.0021, 0.0038]` | `96 GB` (`6×16 GB`, `3×32 GB`) |
+
+### A2. Calibration-Free 7-Tier `VX-P6-Uncensored-VTQ-*` Ladder (`2.2 → 5.1 bpw`, [VTQ 1.0](https://github.com/wjsghk7664/VTQ))
+Built specifically for Volta `sm_70` Direct-HMMA (`mma.sync.aligned.m8n8k4`) All-VRAM execution (`0-ULP` FP16 decode & prefill, `0 B` SMEM staging), keeping all 7 dense projections (`2.8B`) in `Q8_0`, routers in `BF16`, MoE routed experts in `VTQ_T2..VTQ_T5` (`GGUF types 64..69`), universal `mtp.vxd` (`1.89 GB`) + `qwen38fn_vocab64k_ids.txt` + `qwen38fn_popularity.txt` bundled, and paired with the shared `28.80 GB` RAM-resident `IQ4_NL` PLE shard (`VX-P6-Uncensored-PLE-IQ4NL.gguf`):
+
+| Hugging Face Repository (`karwin7664`) | `vx pull` Preset | Core Size (`bpw`, `+ 28.80 GB` RAM PLE) | VTQ Recipe (`SQNR gu / dn`) | Recommended VRAM Topology |
+|---|---|---:|---|---|
+| [VX-P6-Uncensored-VTQ-2.2bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-VTQ-2.2bpw) | `flash-vtq-2.2bpw` | `37.43 GB` (`2.38`) | `VTQ_T2` (`10.22 / 10.21 dB`) | `48 GB` All-VRAM (`3×16 GB` / `16+32 GB`) or `2×16 GB` + RAM offload |
+| [VX-P6-Uncensored-VTQ-2.8bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-VTQ-2.8bpw) | `flash-vtq-2.8bpw` | `47.49 GB` (`3.02`) | `VTQ_T2P5 / VTQ_T3` (`12.81 / 16.17 dB`) | `64 GB` All-VRAM (`4×16 GB` / `2×32 GB`) or `3×16 GB` + light offload |
+| **[VX-P6-Uncensored-VTQ-3.4bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-VTQ-3.4bpw)** | `flash-vtq-3.4bpw` | `55.05 GB` (`3.50`) | `VTQ_T3 / VTQ_T3P5` (`16.17 / 18.93 dB`) | **`64 GB` Flagship (`4×16 GB` / `16+16+32 GB` / `2×32 GB`, `128K f16 KV`)** |
+| [VX-P6-Uncensored-VTQ-3.7bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-VTQ-3.7bpw) | `flash-vtq-3.7bpw` | `60.08 GB` (`3.82`) | `VTQ_T3P5` (`18.93 / 18.93 dB`) | `64–80 GB` (`5×16 GB` / `3×32 GB` All-VRAM, or `4×16 GB` short-ctx) |
+| **[VX-P6-Uncensored-VTQ-4.2bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-VTQ-4.2bpw)** | `flash-vtq-4.2bpw` | `67.63 GB` (`4.30`) | `VTQ_T4` (`22.31 / 22.31 dB`) | **`80 GB` Hybrid Flagship (`5×16 GB` `1+4` NVLink / `3×32 GB`)** |
+| [VX-P6-Uncensored-VTQ-4.5bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-VTQ-4.5bpw) | `flash-vtq-4.5bpw` | `72.66 GB` (`4.62`) | `VTQ_T4 / VTQ_T5` (`22.31 / 28.37 dB`) | `80–96 GB` (`6×16 GB` / `3×32 GB` All-VRAM, or `5×16 GB` short-ctx) |
+| **[VX-P6-Uncensored-VTQ-5.1bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-VTQ-5.1bpw)** | `flash-vtq-5.1bpw` | `82.73 GB` (`5.26`) | `VTQ_T5` (`28.37 / 28.37 dB`) | **`96 GB` Near-Lossless Flagship (`6×16 GB` / `3×32 GB`)** |
 
 ### B. 300K-Calibrated `NL3` / `NL4` & Standard `llama.cpp`-Compatible GGUF Catalog
 
@@ -66,6 +79,19 @@ Built with the exact same zero-imatrix FITQ-128 recipe as Flash-Next (`Q8_0` den
 | **[VX-Qwen4-35B-A3B-KO-FITQ-4.5bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-4.5bpw)** | `21.86 GB` | `FITQ_T4 / T5` (`22.25/27.95 dB`) | **`0.07574` `[0.0626, 0.0899]`** | `0.01422` / `90.17%` | **`4× 16 GB` / `1× 32 GB` Flagship (`128K f16 KV`)** |
 | [VX-Qwen4-35B-A3B-KO-FITQ-5.1bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-5.1bpw) | `24.54 GB` | `FITQ_T5` (`27.95 dB`) | `0.04593` `[0.0365, 0.0568]` | `0.00822` / `92.82%` | `1× 32 GB` / `2× 16 GB` / `4× 16 GB` |
 | [VX-Qwen4-35B-A3B-KO-Q8_0](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-Q8_0) *(Ref · Std GGUF)* | `38.13 GB` | `Q8_0` (100% standard GGUF) | `0.00000` *(reference)* | `0.00000` / `100%` | `4× 16 GB` / `2× 32 GB` / RAM offload (**VoltaXceed + `llama.cpp`**) |
+
+### A2. 7-Tier `VX-Qwen4-35B-A3B-KO-VTQ-*` Ladder (`2.2 → 5.1 bpw`, [VTQ 1.0](https://github.com/wjsghk7664/VTQ))
+Offline VTQ quantization and encoder tooling are maintained in the standalone **[wjsghk7664/VTQ](https://github.com/wjsghk7664/VTQ)** repository. VoltaXceed includes the runtime GGUF format descriptors (`VTQ_T2`, `VTQ_T2P5`, `VTQ_T3`, `VTQ_T3P5`, `VTQ_T4`, `VTQ_T5`, GGUF types `64..69`) and dedicated Volta `sm_70` Direct-HMMA (`mma.sync.aligned.m8n8k4`) Tensor Core decode/prefill kernels (`src/quant/vtq.h`, `src/kern/vtq_kernels.cuh`, `src/kern/vtq_direct.cuh`). All 7 tiers pair with the shared `11.52 GB` RAM-resident `VX-Qwen4-35B-A3B-PLE-IQ4NL.gguf` shard:
+
+| Hugging Face Repository (`karwin7664`) | `vx pull` Preset | VTQ Tensor Formats | Recommended VRAM Tier |
+|---|---|---|---|
+| [VX-Qwen4-35B-A3B-KO-VTQ-2.2bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-2.2bpw) | `qwen4-vtq-2.2bpw` | `VTQ_T2` | `1× 16 GB` Core-in-VRAM (`0` routed misses) + `>= 16 GB` host RAM |
+| [VX-Qwen4-35B-A3B-KO-VTQ-2.8bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-2.8bpw) | `qwen4-vtq-2.8bpw` | `VTQ_T2P5 / VTQ_T3` | `1× 32 GB` / `2× 16 GB` |
+| [VX-Qwen4-35B-A3B-KO-VTQ-3.4bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-3.4bpw) | `qwen4-vtq-3.4bpw` | `VTQ_T3 / VTQ_T3P5` | `1× 32 GB` / `2× 16 GB` / `4× 16 GB` |
+| [VX-Qwen4-35B-A3B-KO-VTQ-3.7bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-3.7bpw) | `qwen4-vtq-3.7bpw` | `VTQ_T3P5` | `1× 32 GB` / `2× 16 GB` / `4× 16 GB` |
+| [VX-Qwen4-35B-A3B-KO-VTQ-4.2bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-4.2bpw) | `qwen4-vtq-4.2bpw` | `VTQ_T4` | `1× 32 GB` / `2× 16 GB` / `4× 16 GB` |
+| [VX-Qwen4-35B-A3B-KO-VTQ-4.5bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-4.5bpw) | `qwen4-vtq-4.5bpw` | `VTQ_T4 / VTQ_T5` | `4× 16 GB` / `1× 32 GB` (`128K f16 KV`) |
+| **[VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw)** | `qwen4-vtq-5.1bpw` | `VTQ_T5` | **`4× 16 GB` / `1× 32 GB` High-Precision Flagship** |
 
 ### B. Standard Third-Party Qwen4 GGUFs & Speculative Drafters
 - **Third-Party GGUF Drop-In Support**: VoltaXceed also runs community `Qwen4-35B-A3B` GGUFs (verified with `bartowski/Qwen4-35B-A3B-IQ4_XS.gguf` + `ggml-org/mtp-Qwen4-35B-A3B-Q8_0.gguf` on both `1× 16 GB` RAM-offload and `4× 16 GB` NVLink `TP-4+EP-4`).

@@ -66,7 +66,8 @@ inline void launch_hc_q8s(
     const uint8_t*, int, int64_t, bool,
     const float*, float, const float*, int,
     float*, float*, int, float*, float*,
-    bool, cudaStream_t, int = 2560, bool = true) {}
+    bool, cudaStream_t, int = 2560, bool = true,
+    bool = false, bool = false, bool = false) {}
 
 inline constexpr bool l1x_try_launch(int, const GemvArgs&, int, cudaStream_t) { return false; }
 inline constexpr bool try_launch_router_f16_hilo(int, const GemvArgs&, int, cudaStream_t) { return false; }

@@ -153,7 +153,7 @@ void launch_expert_gate_up(int type, const exec::WindowHeader* hdr, const uint64
                            bool fitq_sp = false) {
   if (vx::kern::lane::is_nl3(type) || vx::kern::lane::is_nl4(type))
     return dense::launch_expert_gate_up2(type, hdr, cell_ptr, slab, x, d, h, cells, s, canon);
-  if (fitq_sp && vx::quant::fitq::is_fitq(type))
+  if (fitq_sp && (vx::quant::fitq::is_fitq(type) || vx::quant::vtq::is_vtq(type)))
     return dense::launch_expert_gate_up2(type, hdr, cell_ptr, slab, x, d, h, cells, s, canon, true);
   // Convert a lane-layout tensor (L4 layout-marked type) back to canonical GGUF rows in lane scratch for row decoding
   if (vx::kern::lane::is_lane(type)) {
@@ -178,7 +178,7 @@ void launch_expert_gate_up(int type, const exec::WindowHeader* hdr, const uint64
 
 void launch_expert_down(int type, const exec::WindowHeader* hdr, const uint64_t* cell_ptr, int64_t gu_slab, int64_t down_row,
                         const float* h, const Dims& d, float* out, int cells, cudaStream_t s, bool fitq_sp = false) {
-  if (fitq_sp && vx::quant::fitq::is_fitq(type))
+  if (fitq_sp && (vx::quant::fitq::is_fitq(type) || vx::quant::vtq::is_vtq(type)))
     return dense::launch_expert_down2(type, hdr, cell_ptr, gu_slab, down_row, h, d, out, cells, s, true);
   if (d.ff / 32 % 4) {
     launch_expert_down_rt(type, hdr, cell_ptr, gu_slab, down_row, h, d, out, cells, s);
@@ -565,6 +565,245 @@ void write_synthetic_qwen4exp_gguf(const std::filesystem::path& path) {
   if (!out) fail("selftest: failed writing synthetic GGUF {}", path.string());
 }
 
+void write_synthetic_qwen4exp_tpep4_h2048_gguf(const std::filesystem::path& path) {
+  struct KvRec {
+    std::string key;
+    uint32_t type = 0;
+    uint32_t u32 = 0;
+    float f32 = 0.0f;
+    std::string str;
+    std::vector<int32_t> i32_arr;
+  };
+  struct TensorSpec {
+    std::string name;
+    std::vector<uint64_t> shape;
+    uint32_t ggml_type = 0u;  // 0 = F32, 30 = BF16
+    float fill_val = 0.0f;
+    uint16_t bf16_val = 0x3c80u;  // 0.015625f in BF16
+    uint64_t n_elems = 0;
+    uint64_t n_bytes = 0;
+    uint64_t offset = 0;
+  };
+
+  auto kv_str = [](std::string k, std::string v) {
+    KvRec r;
+    r.key = std::move(k);
+    r.type = 8u;
+    r.str = std::move(v);
+    return r;
+  };
+  auto kv_u32 = [](std::string k, uint32_t v) {
+    KvRec r;
+    r.key = std::move(k);
+    r.type = 4u;
+    r.u32 = v;
+    return r;
+  };
+  auto kv_f32 = [](std::string k, float v) {
+    KvRec r;
+    r.key = std::move(k);
+    r.type = 6u;
+    r.f32 = v;
+    return r;
+  };
+  auto kv_i32_arr = [](std::string k, std::vector<int32_t> v) {
+    KvRec r;
+    r.key = std::move(k);
+    r.type = 9u;
+    r.i32_arr = std::move(v);
+    return r;
+  };
+
+  const std::vector<KvRec> kvs = {
+      kv_str("general.architecture", "qwen4exp"),
+      kv_u32("general.alignment", 32u),
+      kv_u32("qwen4exp.block_count", 2u),
+      kv_u32("qwen4exp.embedding_length", 2048u),
+      kv_u32("qwen4exp.context_length", 256u),
+      kv_u32("qwen4exp.vocab_size", 64u),
+      kv_u32("qwen4exp.attention.head_count", 16u),
+      kv_u32("qwen4exp.attention.head_count_kv", 4u),
+      kv_u32("qwen4exp.attention.key_length", 256u),
+      kv_u32("qwen4exp.attention.value_length", 256u),
+      kv_u32("qwen4exp.rope.dimension_count", 64u),
+      kv_u32("qwen4exp.expert_count", 32u),
+      kv_u32("qwen4exp.expert_used_count", 8u),
+      kv_u32("qwen4exp.expert_feed_forward_length", 32u),
+      kv_u32("qwen4exp.expert_shared_feed_forward_length", 128u),
+      kv_u32("qwen4exp.ssm.conv_kernel", 4u),
+      kv_u32("qwen4exp.ssm.state_size", 128u),
+      kv_u32("qwen4exp.ssm.group_count", 8u),
+      kv_u32("qwen4exp.ssm.time_step_rank", 8u),
+      kv_u32("qwen4exp.ssm.inner_size", 1024u),
+      kv_u32("qwen4exp.full_attention_interval", 2u),
+      kv_u32("qwen4exp.hyper_connection.count", 4u),
+      kv_u32("qwen4exp.hyper_connection.low_rank", 256u),
+      kv_u32("qwen4exp.attention.indexer.head_count", 4u),
+      kv_u32("qwen4exp.attention.indexer.key_length", 128u),
+      kv_u32("qwen4exp.attention.indexer.top_k", 64u),
+      kv_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f),
+      kv_f32("qwen4exp.rope.freq_base", 1e7f),
+      kv_i32_arr("qwen4exp.attention.compress_ratios", {0, 4}),
+  };
+
+  std::vector<TensorSpec> tensors;
+  auto add_f32 = [&](std::string name, std::initializer_list<uint64_t> dims, float fill_val = 1e-3f) {
+    TensorSpec t;
+    t.name = std::move(name);
+    t.shape.assign(dims.begin(), dims.end());
+    t.ggml_type = 0u;
+    t.fill_val = fill_val;
+    t.n_elems = 1;
+    for (uint64_t d : t.shape) t.n_elems *= d;
+    t.n_bytes = t.n_elems * sizeof(float);
+    tensors.push_back(std::move(t));
+  };
+  auto add_bf16 = [&](std::string name, std::initializer_list<uint64_t> dims, uint16_t bf16_val = 0x3c80u) {
+    TensorSpec t;
+    t.name = std::move(name);
+    t.shape.assign(dims.begin(), dims.end());
+    t.ggml_type = 30u;  // BF16 -> repacked to Q8S HC in Mode::Default
+    t.bf16_val = bf16_val;
+    t.n_elems = 1;
+    for (uint64_t d : t.shape) t.n_elems *= d;
+    t.n_bytes = t.n_elems * sizeof(uint16_t);
+    tensors.push_back(std::move(t));
+  };
+
+  add_f32("token_embd.weight", {2048, 64}, 0.02f);
+  add_f32("per_layer_token_embd.weight", {2048, 64}, 0.01f);
+  add_f32("output_hc_norm.weight", {8192}, 1.0f);
+  add_bf16("output_hc_down.weight", {8192, 256});
+  add_bf16("output_hc_up.weight", {256, 8192});
+  add_f32("output.weight", {2048, 64}, 0.02f);
+
+  for (int l = 0; l < 2; ++l) {
+    const std::string p = "blk." + std::to_string(l) + ".";
+    add_f32(p + "hc_attn_norm.weight", {8192}, 1.0f);
+    add_bf16(p + "hc_attn_down.weight", {8192, 256});
+    add_bf16(p + "hc_attn_up.weight", {256, 8192});
+    add_f32(p + "hc_attn_inject.weight", {8192, 4}, 0.01f);
+    add_f32(p + "hc_ffn_norm.weight", {8192}, 1.0f);
+    add_bf16(p + "hc_ffn_down.weight", {8192, 256});
+    add_bf16(p + "hc_ffn_up.weight", {256, 8192});
+    add_f32(p + "hc_ffn_inject.weight", {8192, 4}, 0.01f);
+    add_f32(p + "ffn_gate_inp.weight", {2048, 32}, 0.005f);
+    add_f32(p + "ffn_gate_inp_shexp.weight", {2048, 1}, 0.005f);
+    add_f32(p + "ffn_gate_shexp.weight", {2048, 128}, 0.01f);
+    add_f32(p + "ffn_up_shexp.weight", {2048, 128}, 0.01f);
+    add_f32(p + "ffn_down_shexp.weight", {128, 2048}, 0.01f);
+    add_f32(p + "ffn_gate_exps.weight", {2048, 32, 32}, 0.005f);
+    add_f32(p + "ffn_up_exps.weight", {2048, 32, 32}, 0.005f);
+    add_f32(p + "ffn_down_exps.weight", {32, 2048, 32}, 0.005f);
+    if (l == 0) {
+      add_f32(p + "attn_qkv.weight", {2048, 3072}, 0.01f);
+      add_f32(p + "attn_gate.weight", {2048, 1024}, 0.01f);
+      add_f32(p + "ssm_alpha.weight", {2048, 8}, 0.01f);
+      add_f32(p + "ssm_beta.weight", {2048, 8}, 0.01f);
+      add_f32(p + "ssm_out.weight", {1024, 2048}, 0.01f);
+      add_f32(p + "ssm_a", {8}, -1.0f);
+      add_f32(p + "ssm_dt.bias", {8}, 0.1f);
+      add_f32(p + "ssm_conv1d.weight", {4, 3072}, 0.05f);
+      add_f32(p + "ssm_norm.weight", {128}, 1.0f);
+    } else {
+      add_f32(p + "attn_q.weight", {2048, 8192}, 0.01f);
+      add_f32(p + "attn_k.weight", {2048, 1024}, 0.01f);
+      add_f32(p + "attn_v.weight", {2048, 1024}, 0.01f);
+      add_f32(p + "attn_output.weight", {4096, 2048}, 0.01f);
+      add_f32(p + "indexer.q_proj.weight", {2048, 512}, 0.01f);
+      add_f32(p + "indexer.k_proj.weight", {2048, 128}, 0.01f);
+      add_f32(p + "attn_q_norm.weight", {256}, 1.0f);
+      add_f32(p + "attn_k_norm.weight", {256}, 1.0f);
+      add_f32(p + "indexer.q_norm.weight", {128}, 1.0f);
+      add_f32(p + "indexer.k_norm.weight", {128}, 1.0f);
+    }
+  }
+
+  auto align32 = [](uint64_t x) { return (x + 31ull) & ~31ull; };
+  uint64_t data_off = 0;
+  for (auto& t : tensors) {
+    data_off = align32(data_off);
+    t.offset = data_off;
+    data_off += t.n_bytes;
+  }
+
+  std::vector<uint8_t> hdr;
+  hdr.reserve(8192);
+  auto put_raw = [&](const void* p, size_t n) {
+    const auto* b = static_cast<const uint8_t*>(p);
+    hdr.insert(hdr.end(), b, b + n);
+  };
+  auto put_u32 = [&](uint32_t v) { put_raw(&v, sizeof(v)); };
+  auto put_i32 = [&](int32_t v) { put_raw(&v, sizeof(v)); };
+  auto put_u64 = [&](uint64_t v) { put_raw(&v, sizeof(v)); };
+  auto put_f32 = [&](float v) { put_raw(&v, sizeof(v)); };
+  auto put_str = [&](const std::string& s) {
+    put_u64(static_cast<uint64_t>(s.size()));
+    put_raw(s.data(), s.size());
+  };
+
+  put_u32(0x46554747u);
+  put_u32(3u);
+  put_u64(static_cast<uint64_t>(tensors.size()));
+  put_u64(static_cast<uint64_t>(kvs.size()));
+  for (const auto& kv : kvs) {
+    put_str(kv.key);
+    put_u32(kv.type);
+    if (kv.type == 8u) put_str(kv.str);
+    else if (kv.type == 4u) put_u32(kv.u32);
+    else if (kv.type == 6u) put_f32(kv.f32);
+    else if (kv.type == 9u) {
+      put_u32(5u);
+      put_u64(static_cast<uint64_t>(kv.i32_arr.size()));
+      for (int32_t x : kv.i32_arr) put_i32(x);
+    }
+  }
+  for (const auto& t : tensors) {
+    put_str(t.name);
+    put_u32(static_cast<uint32_t>(t.shape.size()));
+    for (uint64_t d : t.shape) put_u64(d);
+    put_u32(t.ggml_type);
+    put_u64(t.offset);
+  }
+  hdr.resize(static_cast<size_t>(align32(static_cast<uint64_t>(hdr.size()))), 0u);
+
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  if (!out) fail("selftest: cannot create synthetic H=2048 GGUF {}", path.string());
+  out.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
+
+  constexpr size_t kChunkElems = 65536;
+  std::vector<float> fchunk(kChunkElems);
+  std::vector<uint16_t> bchunk(kChunkElems);
+  const char zeros[32] = {};
+  uint64_t cur_off = 0;
+  for (const auto& t : tensors) {
+    if (t.offset > cur_off) {
+      out.write(zeros, static_cast<std::streamsize>(t.offset - cur_off));
+      cur_off = t.offset;
+    }
+    if (t.ggml_type == 30u) {
+      std::fill(bchunk.begin(), bchunk.end(), t.bf16_val);
+      uint64_t rem = t.n_elems;
+      while (rem > 0) {
+        const size_t n = static_cast<size_t>(std::min<uint64_t>(rem, kChunkElems));
+        out.write(reinterpret_cast<const char*>(bchunk.data()), static_cast<std::streamsize>(n * sizeof(uint16_t)));
+        rem -= n;
+      }
+    } else {
+      std::fill(fchunk.begin(), fchunk.end(), t.fill_val);
+      uint64_t rem = t.n_elems;
+      while (rem > 0) {
+        const size_t n = static_cast<size_t>(std::min<uint64_t>(rem, kChunkElems));
+        out.write(reinterpret_cast<const char*>(fchunk.data()), static_cast<std::streamsize>(n * sizeof(float)));
+        rem -= n;
+      }
+    }
+    cur_off += t.n_bytes;
+  }
+  out.flush();
+  if (!out) fail("selftest: failed writing synthetic H=2048 GGUF {}", path.string());
+}
+
 }  // namespace
 
 void selftest_engine_repairs(int device) {
@@ -865,6 +1104,374 @@ void selftest_engine_repairs(int device) {
 
       pipe.close();
     }
+
+    // 4. TP+EP post-link deferred CUDA Graph capture + LL16 SS4 kernel selection regression:
+    //    (a) Pre-link 4-rank TP+EP Engine defers graph capture until link_tp_ep_stages() publishes peer_ll8[].
+    //    (b) Actual CUDA stream-captured cudaGraph_t kernel nodes verify Default (3-peer, 288 threads),
+    //        EAGER=1/3PEER=0 (Eager4, 256 threads), EAGER=0/3PEER=1 (Base4, 256 threads),
+    //        EAGER=0/3PEER=0 (Base4, 256 threads), null/unaligned peer_ll8 guards, and PCIe host-mailbox fallback.
+    //    (c) MultiEngine 4-GPU TP+EP host-mailbox & (when 4 NVLink GPUs are visible) live 4-GPU NVLink H=2048 SS4 capture.
+    {
+      const std::filesystem::path tmp_h2048 =
+          std::filesystem::temp_directory_path() /
+          std::format("vx_selftest_tpep4_h2048_{}_{}.gguf", device, platform::now_ns());
+      struct TempH2048Guard {
+        std::filesystem::path p;
+        ~TempH2048Guard() {
+          std::error_code ec;
+          std::filesystem::remove(p, ec);
+        }
+      } h2048_guard{tmp_h2048};
+      write_synthetic_qwen4exp_tpep4_h2048_gguf(tmp_h2048);
+      const gguf::ModelFiles mf4 = gguf::ModelFiles::open(tmp_h2048);
+      check(mf4.validate().empty(), "synthetic H=2048 4-rank TP+EP GGUF must pass ModelFiles::validate()");
+      const model::ModelBinding mb4 = model::bind_qwen4exp(mf4);
+      check(mb4.missing.empty() && mb4.unknown.empty(), "synthetic H=2048 ModelBinding must have zero missing/unknown tensors");
+
+      Config c_tp = base_cfg;
+      c_tp.sel.mode = kern::Mode::Default;
+      c_tp.max_requests = 1;
+      c_tp.max_rows = 4;
+      c_tp.ep_rank = 0;
+      c_tp.ep_world = 4;
+      c_tp.track_opts["s7"] = "mode=tp_ep;stage=0;stages=4;nvlink=1";
+      Engine eng_tp(mf4, mb4, c_tp);
+      check(eng_tp.impl().tp_dense_active &&
+                s7track::tp_ep_awaiting_peer_links(eng_tp.impl()) && eng_tp.impl().graphs.empty(),
+            "pre-link 4-rank TP+EP Engine must activate tp_dense_active and defer CUDA Graph capture until link_tp_ep_stages()");
+
+#if defined(CX_ARCH_PACK_VOLTA)
+      if (kern::dense::p15::ss4_on()) {
+        auto* s = s7track::stage_of(eng_tp.impl());
+        check(s != nullptr && s->tp_ep && !s->tpep_published, "TP+EP stage must exist and be unpublished before link");
+        struct OverrideReset {
+          int prev_e, prev_3;
+          s7track::Stage* stg;
+          s7track::TpEpView prev_h;
+          bool prev_pub, prev_nvl, prev_host;
+          int prev_rcap, prev_lcap;
+          uint2* prev_ll8;
+          ~OverrideReset() {
+            s7track::tp_vtq_eager_test_override_ref() = prev_e;
+            s7track::tp_ll16_3peer_test_override_ref() = prev_3;
+            if (stg) {
+              stg->h_tpep = prev_h;
+              stg->tpep_published = prev_pub;
+              stg->nvlink_clique = prev_nvl;
+              stg->host_link = prev_host;
+              stg->rows_cap = prev_rcap;
+              stg->ll8_rows_cap = prev_lcap;
+              stg->tp_ll8 = prev_ll8;
+            }
+          }
+        } ov_guard{
+            s7track::tp_vtq_eager_test_override_ref(),
+            s7track::tp_ll16_3peer_test_override_ref(),
+            s,
+            s->h_tpep,
+            s->tpep_published,
+            s->nvlink_clique,
+            s->host_link,
+            s->rows_cap,
+            s->ll8_rows_cap,
+            s->tp_ll8,
+        };
+
+        constexpr int kTestH = 2048;
+        constexpr int kTestR = 4;
+        check(eng_tp.impl().D.H == kTestH && eng_tp.impl().D.HC == 4 && eng_tp.impl().D.n_used == 8,
+              "synthetic H=2048 TP+EP Engine must initialize H=2048, HC=4, n_used=8");
+
+        struct DevScratch {
+          uint2* ll8[4] = {};
+          float* ybuf = nullptr;
+          float* inj = nullptr;
+          float* hyper = nullptr;
+          float* nw = nullptr;
+          float* xn = nullptr;
+          uint64_t* cell = nullptr;
+          float* dbuf = nullptr;
+          float* wts = nullptr;
+          float* sg = nullptr;
+          float* shared = nullptr;
+          ~DevScratch() {
+            for (auto* p : ll8) if (p) (void)cudaFree(p);
+            if (ybuf) (void)cudaFree(ybuf);
+            if (inj) (void)cudaFree(inj);
+            if (hyper) (void)cudaFree(hyper);
+            if (nw) (void)cudaFree(nw);
+            if (xn) (void)cudaFree(xn);
+            if (cell) (void)cudaFree(cell);
+            if (dbuf) (void)cudaFree(dbuf);
+            if (wts) (void)cudaFree(wts);
+            if (sg) (void)cudaFree(sg);
+            if (shared) (void)cudaFree(shared);
+          }
+        } ds;
+
+        const size_t ll8_elems = static_cast<size_t>(s7track::kTpPushSlots) * 4 * 16 * kTestH;
+        for (int p = 0; p < 4; ++p) VX_CK(cudaMalloc(&ds.ll8[p], ll8_elems * sizeof(uint2)));
+        VX_CK(cudaMalloc(&ds.ybuf, static_cast<size_t>(kTestR) * kTestH * sizeof(float)));
+        VX_CK(cudaMalloc(&ds.inj, static_cast<size_t>(kTestR) * 4 * sizeof(float)));
+        VX_CK(cudaMalloc(&ds.hyper, static_cast<size_t>(kTestR) * 4 * kTestH * sizeof(float)));
+        VX_CK(cudaMalloc(&ds.nw, static_cast<size_t>(4 * kTestH) * sizeof(float)));
+        VX_CK(cudaMalloc(&ds.xn, static_cast<size_t>(kTestR) * 4 * kTestH * sizeof(float)));
+        VX_CK(cudaMalloc(&ds.cell, static_cast<size_t>(kTestR) * 8 * sizeof(uint64_t)));
+        VX_CK(cudaMalloc(&ds.dbuf, static_cast<size_t>(kTestR) * 8 * kTestH * sizeof(float)));
+        VX_CK(cudaMalloc(&ds.wts, static_cast<size_t>(kTestR) * 8 * sizeof(float)));
+        VX_CK(cudaMalloc(&ds.sg, static_cast<size_t>(kTestR) * sizeof(float)));
+        VX_CK(cudaMalloc(&ds.shared, static_cast<size_t>(kTestR) * kTestH * sizeof(float)));
+
+        s->rows_cap = 16;
+        s->ll8_rows_cap = 16;
+        s->tp_ll8 = ds.ll8[0];
+        s->h_tpep.world = 4;
+        s->h_tpep.rank = 0;
+        s->h_tpep.H = kTestH;
+        s->h_tpep.rows_cap = 16;
+        s->h_tpep.ll8_rows_cap = 16;
+
+        struct CapturedNodes {
+          std::vector<const void*> funcs;
+          std::vector<unsigned int> block_x;
+          uint32_t mask = 0u;
+        };
+        auto capture_probe = [&](bool is_moe) -> CapturedNodes {
+          s->captured_ss4_mask = 0u;
+          cudaGraph_t g = nullptr;
+          VX_CK(cudaStreamBeginCapture(eng_tp.impl().st, cudaStreamCaptureModeThreadLocal));
+          bool ok = false;
+          if (is_moe) {
+            ok = s7track::tp_push_allreduce_moe_inject_hcnorm(
+                eng_tp.impl(), eng_tp.impl().d_hdr, 0, kTestR, ds.cell, ds.dbuf, ds.wts, ds.sg, ds.shared, 1,
+                ds.inj, ds.hyper, ds.nw, eng_tp.impl().rr, ds.xn, 4 * kTestH, eng_tp.impl().st, true);
+          } else {
+            ok = s7track::tp_push_allreduce_inject_hcnorm(
+                eng_tp.impl(), eng_tp.impl().d_hdr, 0, kTestR, ds.ybuf, ds.inj, ds.hyper, ds.nw, eng_tp.impl().rr,
+                ds.xn, 4 * kTestH, eng_tp.impl().st, true);
+          }
+          VX_CK(cudaStreamEndCapture(eng_tp.impl().st, &g));
+          check(ok && g != nullptr, "SS4 hcnorm stream capture must succeed");
+          size_t nn = 0;
+          VX_CK(cudaGraphGetNodes(g, nullptr, &nn));
+          std::vector<cudaGraphNode_t> nodes(nn);
+          if (nn > 0) VX_CK(cudaGraphGetNodes(g, nodes.data(), &nn));
+          CapturedNodes out;
+          out.mask = s->captured_ss4_mask;
+          for (cudaGraphNode_t nd : nodes) {
+            cudaGraphNodeType nt{};
+            VX_CK(cudaGraphNodeGetType(nd, &nt));
+            if (nt == cudaGraphNodeTypeKernel) {
+              cudaKernelNodeParams kp{};
+              VX_CK(cudaGraphKernelNodeGetParams(nd, &kp));
+              out.funcs.push_back(kp.func);
+              out.block_x.push_back(kp.blockDim.x);
+            }
+          }
+          VX_CK(cudaGraphDestroy(g));
+          return out;
+        };
+
+        const void* fn_3p_inj = reinterpret_cast<const void*>(&s7track::tp_ll16_allreduce_3peer_inject_ss4_kernel<2048, 48>);
+        const void* fn_eg_inj = reinterpret_cast<const void*>(&s7track::tp_ll16_allreduce_inject_ss4_kernel<2048, 4, true>);
+        const void* fn_bs_inj = reinterpret_cast<const void*>(&s7track::tp_ll16_allreduce_inject_ss4_kernel<2048, 4, false>);
+        const void* fn_l8_inj = reinterpret_cast<const void*>(&s7track::tp_ll8_allreduce_inject_ss4_kernel<2048, 4>);
+        const void* fn_3p_moe = reinterpret_cast<const void*>(&s7track::tp_ll16_allreduce_3peer_moe_inject_ss4_kernel<2048, 48>);
+        const void* fn_eg_moe = reinterpret_cast<const void*>(&s7track::tp_ll16_allreduce_moe_inject_ss4_kernel<2048, 4, true>);
+        const void* fn_bs_moe = reinterpret_cast<const void*>(&s7track::tp_ll16_allreduce_moe_inject_ss4_kernel<2048, 4, false>);
+        const void* fn_l8_moe = reinterpret_cast<const void*>(&s7track::tp_ll8_allreduce_moe_inject_ss4_kernel<2048, 4>);
+
+        // (i) Unpublished / null peer_ll8[1..3] guard: must NOT select 3peer or Eager4.
+        s->nvlink_clique = true;
+        s->host_link = false;
+        s->h_tpep.host = 0u;
+        s->tpep_published = false;
+        s->h_tpep.peer_ll8[0] = ds.ll8[0];
+        s->h_tpep.peer_ll8[1] = nullptr;
+        s->h_tpep.peer_ll8[2] = nullptr;
+        s->h_tpep.peer_ll8[3] = nullptr;
+        s7track::tp_vtq_eager_test_override_ref() = 1;
+        s7track::tp_ll16_3peer_test_override_ref() = 1;
+        {
+          const auto ci = capture_probe(false);
+          const auto cm = capture_probe(true);
+          check(ci.funcs.size() == 1 && ci.funcs[0] == fn_bs_inj && ci.block_x[0] == 256u &&
+                    cm.funcs.size() == 1 && cm.funcs[0] == fn_bs_moe && cm.block_x[0] == 256u,
+                "unpublished / null peer_ll8 must guard against 3-peer and Eager4");
+        }
+
+        // Publish full 4-peer 16B-aligned NVLink mesh.
+        for (int p = 0; p < 4; ++p) s->h_tpep.peer_ll8[p] = ds.ll8[p];
+        s->tpep_published = true;
+
+        // (ii) Default (unset env -> EAGER=1, 3PEER=1) and explicit (1, 1) -> 3-peer (288 threads).
+        const char* env_eg = std::getenv("VX_VTQ_LL16_EAGER");
+        const char* env_3p = std::getenv("VX_VTQ_LL16_3PEER");
+        const char* env_l16 = std::getenv("VX_TP_LL16");
+        if ((!env_eg || !*env_eg) && (!env_3p || !*env_3p) && (!env_l16 || std::atoi(env_l16) != 0)) {
+          s7track::tp_vtq_eager_test_override_ref() = -1;
+          s7track::tp_ll16_3peer_test_override_ref() = -1;
+          const auto ci = capture_probe(false);
+          const auto cm = capture_probe(true);
+          check(ci.funcs.size() == 1 && ci.funcs[0] == fn_3p_inj && ci.block_x[0] == 288u &&
+                    ci.mask == static_cast<uint32_t>(s7track::TpSs4CaptureBit::Ll16ThreePeer) &&
+                    cm.funcs.size() == 1 && cm.funcs[0] == fn_3p_moe && cm.block_x[0] == 288u &&
+                    cm.mask == static_cast<uint32_t>(s7track::TpSs4CaptureBit::Ll16ThreePeer),
+                "zero-env default on published 4-GPU NVLink mesh must capture 288-thread 3-peer SS4 kernels");
+        }
+        if (!env_l16 || std::atoi(env_l16) != 0) {
+          s7track::tp_vtq_eager_test_override_ref() = 1;
+          s7track::tp_ll16_3peer_test_override_ref() = 1;
+          {
+            const auto ci = capture_probe(false);
+            const auto cm = capture_probe(true);
+            check(ci.funcs.size() == 1 && ci.funcs[0] == fn_3p_inj && ci.block_x[0] == 288u &&
+                      cm.funcs.size() == 1 && cm.funcs[0] == fn_3p_moe && cm.block_x[0] == 288u,
+                  "EAGER=1, 3PEER=1 must capture 288-thread 3-peer SS4 kernels");
+          }
+          // (iii) EAGER=1, 3PEER=0 -> Eager4 (256 threads).
+          s7track::tp_vtq_eager_test_override_ref() = 1;
+          s7track::tp_ll16_3peer_test_override_ref() = 0;
+          {
+            const auto ci = capture_probe(false);
+            const auto cm = capture_probe(true);
+            check(ci.funcs.size() == 1 && ci.funcs[0] == fn_eg_inj && ci.block_x[0] == 256u &&
+                      ci.mask == static_cast<uint32_t>(s7track::TpSs4CaptureBit::Ll16Eager4) &&
+                      cm.funcs.size() == 1 && cm.funcs[0] == fn_eg_moe && cm.block_x[0] == 256u &&
+                      cm.mask == static_cast<uint32_t>(s7track::TpSs4CaptureBit::Ll16Eager4),
+                  "EAGER=1, 3PEER=0 must capture 256-thread Eager4 LL16 SS4 kernels");
+          }
+          // (iv) EAGER=0, 3PEER=1 -> Base4 (256 threads; EAGER=0 blocks 3-peer as well).
+          s7track::tp_vtq_eager_test_override_ref() = 0;
+          s7track::tp_ll16_3peer_test_override_ref() = 1;
+          {
+            const auto ci = capture_probe(false);
+            const auto cm = capture_probe(true);
+            check(ci.funcs.size() == 1 && ci.funcs[0] == fn_bs_inj && ci.block_x[0] == 256u &&
+                      ci.mask == static_cast<uint32_t>(s7track::TpSs4CaptureBit::Ll16Base4) &&
+                      cm.funcs.size() == 1 && cm.funcs[0] == fn_bs_moe && cm.block_x[0] == 256u &&
+                      cm.mask == static_cast<uint32_t>(s7track::TpSs4CaptureBit::Ll16Base4),
+                  "EAGER=0, 3PEER=1 must block 3-peer and capture baseline LL16 SS4 kernels");
+          }
+          // (v) EAGER=0, 3PEER=0 -> Base4 (256 threads).
+          s7track::tp_vtq_eager_test_override_ref() = 0;
+          s7track::tp_ll16_3peer_test_override_ref() = 0;
+          {
+            const auto ci = capture_probe(false);
+            const auto cm = capture_probe(true);
+            check(ci.funcs.size() == 1 && ci.funcs[0] == fn_bs_inj && ci.block_x[0] == 256u &&
+                      cm.funcs.size() == 1 && cm.funcs[0] == fn_bs_moe && cm.block_x[0] == 256u,
+                  "EAGER=0, 3PEER=0 must capture baseline LL16 SS4 kernels");
+          }
+          // (vi) Misaligned peer_ll8 pointer (+8B) -> falls back from LL16 to LL8 (8B uint2).
+          s7track::tp_vtq_eager_test_override_ref() = 1;
+          s7track::tp_ll16_3peer_test_override_ref() = 1;
+          s->h_tpep.peer_ll8[2] = ds.ll8[2] + 1;  // +8 bytes -> not 16B aligned
+          {
+            const auto ci = capture_probe(false);
+            const auto cm = capture_probe(true);
+            check(ci.funcs.size() == 1 && ci.funcs[0] == fn_l8_inj &&
+                      ci.mask == static_cast<uint32_t>(s7track::TpSs4CaptureBit::Ll8) &&
+                      cm.funcs.size() == 1 && cm.funcs[0] == fn_l8_moe &&
+                      cm.mask == static_cast<uint32_t>(s7track::TpSs4CaptureBit::Ll8),
+                  "8-byte-misaligned peer_ll8 must reject LL16/3-peer and fall back to LL8");
+          }
+          s->h_tpep.peer_ll8[2] = ds.ll8[2];
+        }
+
+        // (vii) PCIe / Host-mailbox fallback -> captures PCIe SS4 kernels (zero LL16/3-peer kernels).
+        s7track::tp_vtq_eager_test_override_ref() = 1;
+        s7track::tp_ll16_3peer_test_override_ref() = 1;
+        s->nvlink_clique = false;
+        s->host_link = true;
+        s->h_tpep.host = s7track::tp_host_flags();
+        {
+          const auto ci = capture_probe(false);
+          const auto cm = capture_probe(true);
+          check(!ci.funcs.empty() && ci.funcs[0] != fn_3p_inj && ci.funcs[0] != fn_eg_inj && ci.funcs[0] != fn_bs_inj &&
+                    ci.mask == static_cast<uint32_t>(s7track::TpSs4CaptureBit::PcieHost) &&
+                    !cm.funcs.empty() && cm.funcs[0] != fn_3p_moe && cm.funcs[0] != fn_eg_moe && cm.funcs[0] != fn_bs_moe &&
+                    cm.mask == static_cast<uint32_t>(s7track::TpSs4CaptureBit::PcieHost),
+                "PCIe host-mailbox fallback must capture PCIe SS4 kernels and never capture LL16/3-peer");
+        }
+      }
+#endif
+      eng_tp.close();
+
+      // (c) When >= 4 CUDA GPUs are visible, run end-to-end 4-GPU MultiEngine TP+EP H=2048 post-link graph capture
+      //     and live Decode execution on PCIe host-mailbox link AND (when an all-pairs NVLink clique exists) NVLink 3-peer.
+      int ndev_tp = 0;
+      if (cudaGetDeviceCount(&ndev_tp) == cudaSuccess && ndev_tp >= 4) {
+        std::vector<int> devs4;
+        for (int a = 0; a < ndev_tp && devs4.size() < 4; ++a) {
+          for (int b = a + 1; b < ndev_tp && devs4.size() < 4; ++b) {
+            for (int c = b + 1; c < ndev_tp && devs4.size() < 4; ++c) {
+              for (int d = c + 1; d < ndev_tp && devs4.size() < 4; ++d) {
+                if (probe::all_pairs_nvlink({a, b, c, d})) devs4 = {a, b, c, d};
+              }
+            }
+          }
+        }
+        const bool has_nvl4 = (devs4.size() == 4);
+        if (!has_nvl4) devs4 = {0, 1, 2, 3};
+
+        auto run_tpep4_case = [&](const char* link_mode, uint32_t expected_ss4_bit) {
+          multi::PipelineConfig pc_tp;
+          pc_tp.base = base_cfg;
+          pc_tp.base.sel.mode = kern::Mode::Default;
+          pc_tp.base.max_requests = 1;
+          pc_tp.base.max_rows = 2;
+          pc_tp.mode = multi::ParallelMode::TpEp;
+          pc_tp.link = link_mode;
+          pc_tp.stages.resize(4);
+          for (int k = 0; k < 4; ++k) {
+            pc_tp.stages[static_cast<size_t>(k)].device = devs4[static_cast<size_t>(k)];
+            pc_tp.stages[static_cast<size_t>(k)].layer_begin = 0;
+            pc_tp.stages[static_cast<size_t>(k)].layer_end = 2;
+            pc_tp.stages[static_cast<size_t>(k)].ep_rank = k;
+            pc_tp.stages[static_cast<size_t>(k)].ep_world = 4;
+          }
+          multi::MultiEngine pipe_tp(mf4, mb4, pc_tp);
+          for (int k = 0; k < 4; ++k) {
+            auto* stg = s7track::stage_of(pipe_tp.stage(k).impl());
+            check(stg != nullptr && !s7track::tp_ep_awaiting_peer_links(pipe_tp.stage(k).impl()) &&
+                      !pipe_tp.stage(k).impl().graphs.empty(),
+                  "4-GPU MultiEngine TP+EP must populate deferred CUDA Graphs during link_tp_ep_stages()");
+            if (expected_ss4_bit != 0u) {
+              check((stg->captured_ss4_mask & expected_ss4_bit) != 0u,
+                    "4-GPU MultiEngine TP+EP captured_ss4_mask must match expected SS4 kernel family");
+            }
+          }
+          const int rq = pipe_tp.open_request();
+          WindowIn w_tp;
+          w_tp.kind = WindowKind::Decode;
+          w_tp.rows.push_back({rq, 0, 0, -1, 1, exec::kRowCommit});
+          StepOut out_tp;
+          pipe_tp.run_window(w_tp, out_tp, false);
+          check(out_tp.next.size() == 1 && pipe_tp.position(rq) == 1,
+                "4-GPU MultiEngine TP+EP post-link graph must execute Decode cleanly");
+          pipe_tp.close();
+        };
+
+        uint32_t exp_host_bit = 0u;
+        uint32_t exp_nvl_bit = 0u;
+#if defined(CX_ARCH_PACK_VOLTA)
+        const char* env_eg = std::getenv("VX_VTQ_LL16_EAGER");
+        const char* env_3p = std::getenv("VX_VTQ_LL16_3PEER");
+        const char* env_l16 = std::getenv("VX_TP_LL16");
+        const bool sm70_ss4 = (prop.major == 7 && prop.minor == 0) &&
+                              kern::dense::p15::ss4_on() && kern::dense::p15::hc_q8s_on();
+        if (sm70_ss4) {
+          exp_host_bit = static_cast<uint32_t>(s7track::TpSs4CaptureBit::PcieHost);
+          if ((!env_eg || !*env_eg) && (!env_3p || !*env_3p) && (!env_l16 || std::atoi(env_l16) != 0)) {
+            exp_nvl_bit = static_cast<uint32_t>(s7track::TpSs4CaptureBit::Ll16ThreePeer);
+          }
+        }
+#endif
+        run_tpep4_case("host", exp_host_bit);
+        if (has_nvl4) run_tpep4_case("auto", exp_nvl_bit);
+      }
+    }
   }
 }
 
@@ -1041,20 +1648,40 @@ void kcheck_volta_p15(int& fails) {
     VX_CK(cudaMalloc(&d_t320, M_hc * 4));
     VX_CK(cudaMalloc(&d_inj, 16));
     VX_CK(cudaMalloc(&d_mix, H_hc * 4));
+    int cur_dev_hc = 0;
+    VX_CK(cudaGetDevice(&cur_dev_hc));
+    cudaStream_t st_hc_a = nullptr, st_hc_b = nullptr;
+    VX_CK(cudaStreamCreateWithFlags(&st_hc_a, cudaStreamNonBlocking));
+    VX_CK(cudaStreamCreateWithFlags(&st_hc_b, cudaStreamNonBlocking));
+    (void)dense::tc2_slot(st_hc_a);
+    const int slot_hc_b = dense::tc2_slot(st_hc_b);
     for (int inj_t : {static_cast<int>(T_F32), static_cast<int>(T_Q8_0)}) {
       const uint8_t* d_iw = (inj_t == T_Q8_0) ? d_iw_q8 : d_iw_f32;
       const int64_t irb = (inj_t == T_Q8_0) ? dn_rb : static_cast<int64_t>(K_hc) * 4;
-      for (int pre : {0, 1}) {
-        VX_CK(cudaMemset(d_t320, 0, M_hc * 4));
-        VX_CK(cudaMemset(d_inj, 0, 16));
-        VX_CK(cudaMemset(d_mix, 0, H_hc * 4));
+      for (int pre : {0, 1, 2}) {
+        cudaStream_t run_st = (pre == 2) ? st_hc_b : nullptr;
+        const bool use_ffn = (pre == 2);
+        VX_CK(cudaMemsetAsync(d_t320, 0, M_hc * 4, run_st));
+        VX_CK(cudaMemsetAsync(d_inj, 0, 16, run_st));
+        VX_CK(cudaMemsetAsync(d_mix, 0, H_hc * 4, run_st));
         if (pre == 1) {
           const int slot_hc = dense::tc2_slot(nullptr);
           if (H_hc == 2048) dense::p15::hc_ss4_hyp4s_kernel<2048><<<dim3(8, 1), 256>>>(nullptr, 0, 1, slot_hc, d_hyp, d_nw, d_hyp4s);
           else dense::p15::hc_ss4_hyp4s_kernel<2560><<<dim3(10, 1), 256>>>(nullptr, 0, 1, slot_hc, d_hyp, d_nw, d_hyp4s);
+        } else if (pre == 2) {
+          if (H_hc == 2048) dense::p15::hc_ss4_hyp4s_kernel<2048><<<dim3(8, 1), 256, 0, run_st>>>(nullptr, 0, 1, slot_hc_b, d_hyp, d_nw, d_hyp4s);
+          else dense::p15::hc_ss4_hyp4s_kernel<2560><<<dim3(10, 1), 256, 0, run_st>>>(nullptr, 0, 1, slot_hc_b, d_hyp, d_nw, d_hyp4s);
+          float* dst_ffn = dense::p15::hc_q8s_ffn_ss4_ptr(slot_hc_b);
+          const float* src_ss0 = dense::p15::hc_q8s_ss4_ptr(slot_hc_b);
+          if (!(slot_hc_b >= 1 && dst_ffn != nullptr && src_ss0 != nullptr))
+            fail("hc_q8s_ffn_ss4_ptr/hc_q8s_ss4_ptr must resolve non-null on multi-stream slot >= 1");
+          VX_CK(cudaMemcpyAsync(dst_ffn, src_ss0, static_cast<size_t>(4 * (H_hc / 256)) * sizeof(float),
+                                cudaMemcpyDeviceToDevice, run_st));
         }
         dense::p15::launch_hc_q8s(nullptr, 1, d_dn, d_up, d_iw, inj_t, irb, true,
-                                  d_nw, eps_hc, d_hyp, K_hc, d_hyp4s, d_t320, M_hc, d_inj, d_mix, pre != 0, nullptr, H_hc, true);
+                                  d_nw, eps_hc, d_hyp, K_hc, d_hyp4s, d_t320, M_hc, d_inj, d_mix,
+                                  pre != 0, run_st, H_hc, true, use_ffn);
+        if (run_st) VX_CK(cudaStreamSynchronize(run_st));
         VX_CK(cudaGetLastError());
         std::vector<float> got_t(M_hc), got_i(4), got_m(H_hc);
         VX_CK(cudaMemcpy(got_t.data(), d_t320, M_hc * 4, cudaMemcpyDeviceToHost));
@@ -1070,6 +1697,10 @@ void kcheck_volta_p15(int& fails) {
                          H_hc, inj_t == T_Q8_0 ? "Q8_0" : "F32", pre, em_t, em_i, em_m));
       }
     }
+    dense::tc2_release_slot(cur_dev_hc, st_hc_b);
+    dense::tc2_release_slot(cur_dev_hc, st_hc_a);
+    (void)cudaStreamDestroy(st_hc_b);
+    (void)cudaStreamDestroy(st_hc_a);
     cudaFree(d_dn), cudaFree(d_up), cudaFree(d_iw_f32), cudaFree(d_iw_q8), cudaFree(d_hyp), cudaFree(d_nw);
     cudaFree(d_hyp4s), cudaFree(d_t320), cudaFree(d_inj), cudaFree(d_mix);
   }

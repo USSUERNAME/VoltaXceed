@@ -1,0 +1,85 @@
+{
+  "name": "sparkdash-ko-code-c16",
+  "items": [
+    {
+      "id": "sd_ko_code_binary_search",
+      "kind": "code",
+      "p": "binary_search\ndef binary_search(nums, target) -> int: 정렬된 리스트에서 target의 인덱스를 반환하고, 없으면 -1을 반환합니다.\n파이썬 소스 코드만 출력하세요. 주석, 독스트링, 마크다운 코드 블록 없이 작성하고, 이어서 테스트 코드와 필요한 헬퍼 함수도 계속 작성하세요."
+    },
+    {
+      "id": "sd_ko_code_merge_sort",
+      "kind": "code",
+      "p": "merge_sort\ndef merge_sort(nums) -> list: 정수 리스트를 안정 정렬(stable sort)하여 새 리스트로 반환합니다.\n파이썬 소스 코드만 출력하세요. 주석, 독스트링, 마크다운 코드 블록 없이 작성하고, 이어서 테스트 코드와 필요한 헬퍼 함수도 계속 작성하세요."
+    },
+    {
+      "id": "sd_ko_code_lru_cache",
+      "kind": "code",
+      "p": "lru_cache\nclass LRUCache: 고정 용량을 가지며 가장 오래 사용되지 않은 항목을 제거하는 get(key)과 put(key, value)를 구현합니다.\n파이썬 소스 코드만 출력하세요. 주석, 독스트링, 마크다운 코드 블록 없이 작성하고, 이어서 테스트 코드와 필요한 헬퍼 함수도 계속 작성하세요."
+    },
+    {
+      "id": "sd_ko_code_token_bucket",
+      "kind": "code",
+      "p": "token_bucket\nclass TokenBucket: 고정 속도로 리필되는 버킷에서 allow(n) 호출 시 n개 토큰을 소비하고 부족하면 False를 반환합니다.\n파이썬 소스 코드만 출력하세요. 주석, 독스트링, 마크다운 코드 블록 없이 작성하고, 이어서 테스트 코드와 필요한 헬퍼 함수도 계속 작성하세요."
+    },
+    {
+      "id": "sd_ko_code_ring_buffer",
+      "kind": "code",
+      "p": "ring_buffer\nclass RingBuffer: 고정 용량 배열 위에서 push와 pop을 수행하며 오버플로와 언더플로 시 예외를 발생시킵니다.\n파이썬 소스 코드만 출력하세요. 주석, 독스트링, 마크다운 코드 블록 없이 작성하고, 이어서 테스트 코드와 필요한 헬퍼 함수도 계속 작성하세요."
+    },
+    {
+      "id": "sd_ko_code_dijkstra",
+      "kind": "code",
+      "p": "dijkstra\ndef dijkstra(graph, src) -> dict: 음수 가중치가 없는 그래프에서 src로부터의 최단 경로 거리를 반환합니다.\n파이썬 소스 코드만 출력하세요. 주석, 독스트링, 마크다운 코드 블록 없이 작성하고, 이어서 테스트 코드와 필요한 헬퍼 함수도 계속 작성하세요."
+    },
+    {
+      "id": "sd_ko_code_edit_distance",
+      "kind": "code",
+      "p": "edit_distance\ndef edit_distance(a, b) -> int: 두 문자열 사이의 레벤슈타인 편집 거리를 반환합니다.\n파이썬 소스 코드만 출력하세요. 주석, 독스트링, 마크다운 코드 블록 없이 작성하고, 이어서 테스트 코드와 필요한 헬퍼 함수도 계속 작성하세요."
+    },
+    {
+      "id": "sd_ko_code_semver_cmp",
+      "kind": "code",
+      "p": "semver_cmp\ndef semver_cmp(a, b) -> int: 점으로 구분된 숫자 버전을 비교해 a < b이면 음수를 반환합니다.\n파이썬 소스 코드만 출력하세요. 주석, 독스트링, 마크다운 코드 블록 없이 작성하고, 이어서 테스트 코드와 필요한 헬퍼 함수도 계속 작성하세요."
+    },
+    {
+      "id": "sd_ko_code_topo_sort",
+      "kind": "code",
+      "p": "topo_sort\ndef topo_sort(nodes, edges) -> list: 유효한 위상 정렬 순서를 반환하고 사이클이 있으면 None을 반환합니다.\n파이썬 소스 코드만 출력하세요. 주석, 독스트링, 마크다운 코드 블록 없이 작성하고, 이어서 테스트 코드와 필요한 헬퍼 함수도 계속 작성하세요."
+    },
+    {
+      "id": "sd_ko_code_bloom_filter",
+      "kind": "code",
+      "p": "bloom_filter\nclass BloomFilter: 비트 배열과 두 개의 해시 함수를 사용해 add(item)와 might_contain(item)을 구현합니다.\n파이썬 소스 코드만 출력하세요. 주석, 독스트링, 마크다운 코드 블록 없이 작성하고, 이어서 테스트 코드와 필요한 헬퍼 함수도 계속 작성하세요."
+    },
+    {
+      "id": "sd_ko_code_moving_average",
+      "kind": "code",
+      "p": "moving_average\nclass MovingAverage: next(x) 호출 시 최근 윈도우 크기만큼의 값들의 평균을 반환합니다.\n파이썬 소스 코드만 출력하세요. 주석, 독스트링, 마크다운 코드 블록 없이 작성하고, 이어서 테스트 코드와 필요한 헬퍼 함수도 계속 작성하세요."
+    },
+    {
+      "id": "sd_ko_code_retry_backoff",
+      "kind": "code",
+      "p": "retry_backoff\ndef backoff_delays(attempts, base_ms, cap_ms) -> list: 상한값으로 클리핑된 지수 백오프 지연 시간 리스트를 반환합니다.\n파이썬 소스 코드만 출력하세요. 주석, 독스트링, 마크다운 코드 블록 없이 작성하고, 이어서 테스트 코드와 필요한 헬퍼 함수도 계속 작성하세요."
+    },
+    {
+      "id": "sd_ko_code_base64_encode",
+      "kind": "code",
+      "p": "base64_encode\ndef b64_encode(data) -> str 및 b64_decode(text) -> bytes: 외부 라이브러리 없이 표준 Base64를 구현합니다.\n파이썬 소스 코드만 출력하세요. 주석, 독스트링, 마크다운 코드 블록 없이 작성하고, 이어서 테스트 코드와 필요한 헬퍼 함수도 계속 작성하세요."
+    },
+    {
+      "id": "sd_ko_code_expr_eval",
+      "kind": "code",
+      "p": "expr_eval\ndef eval_expr(text) -> int: 음이 아닌 정수와 + - * / 및 괄호를 포함한 수식을 계산합니다.\n파이썬 소스 코드만 출력하세요. 주석, 독스트링, 마크다운 코드 블록 없이 작성하고, 이어서 테스트 코드와 필요한 헬퍼 함수도 계속 작성하세요."
+    },
+    {
+      "id": "sd_ko_code_histogram_percentile",
+      "kind": "code",
+      "p": "histogram_percentile\ndef percentile(samples, p) -> float: 숫자 리스트의 최근접 순위(nearest-rank) 백분위수를 반환합니다.\n파이썬 소스 코드만 출력하세요. 주석, 독스트링, 마크다운 코드 블록 없이 작성하고, 이어서 테스트 코드와 필요한 헬퍼 함수도 계속 작성하세요."
+    },
+    {
+      "id": "sd_ko_code_redact_secrets",
+      "kind": "code",
+      "p": "redact_secrets\ndef redact(text) -> str: AWS 형태 키와 password= 값을 ***로 마스킹하고 나머지는 그대로 유지합니다.\n파이썬 소스 코드만 출력하세요. 주석, 독스트링, 마크다운 코드 블록 없이 작성하고, 이어서 테스트 코드와 필요한 헬퍼 함수도 계속 작성하세요."
+    }
+  ]
+}
