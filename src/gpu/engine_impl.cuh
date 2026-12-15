@@ -1,4 +1,5 @@
 // Engine::Impl (included once, at the end of src/gpu/engine.cu: one translation unit with the kernels).
+#include "core/parse_util.h"
 #include "gpu/arch_policy.cuh"
 #include "gpu/kv_page_pool.h"
 #include "arch_decode_hooks.cuh"
@@ -1123,10 +1124,11 @@ struct Engine::Impl {
     std::stringstream ss(src);
     std::string kv;
     while (std::getline(ss, kv, ';')) {
-      if (kv.empty()) continue;
-      const size_t q = kv.find('=');
-      if (q == std::string::npos) m[kv] = "1";
-      else m[kv.substr(0, q)] = kv.substr(q + 1);
+      const std::string_view t = cli::trim_ascii(kv);
+      if (t.empty()) continue;
+      const size_t q = t.find('=');
+      if (q == std::string_view::npos) m[std::string(t)] = "1";
+      else m[std::string(cli::trim_ascii(t.substr(0, q)))] = std::string(cli::trim_ascii(t.substr(q + 1)));
     }
     return m;
   }
@@ -1189,9 +1191,14 @@ struct Engine::Impl {
       const int st_b = cfg.layer_begin > 0 ? cfg.layer_begin : 0;
       const int st_e = (cfg.layer_end > 0 && cfg.layer_end <= n_lay) ? cfg.layer_end : n_lay;
       const double stage_frac = std::max(1, st_e - st_b) / static_cast<double>(n_lay);
+      const bool s3_on = std::find(cfg.tracks_off.begin(), cfg.tracks_off.end(), "s3") == cfg.tracks_off.end();
       const auto options = parse_s3_opts();
       const auto r = options.find("repro");
-      if (r != options.end() && r->second == "1") cfg.sel.require_batch_invariance = true;
+      const auto off_it = options.find("off");
+      const auto bm_it = options.find("builtin_moe");
+      const bool s3_skip = (off_it != options.end() && off_it->second != "0" && off_it->second != "false") ||
+                           (bm_it != options.end() && bm_it->second != "0" && bm_it->second != "false");
+      if (s3_on && !s3_skip && r != options.end() && r->second == "1") cfg.sel.require_batch_invariance = true;
       double ram_gb = cfg.expert_ram_gb;
       if (const auto rg = options.find("ram_gb"); rg != options.end()) ram_gb = std::stod(rg->second);
       double vram_cap_gb = cfg.expert_vram_gb;

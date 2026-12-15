@@ -10,6 +10,7 @@
 #include <string_view>
 
 #include "core/error.h"
+#include "platform/platform.h"
 
 namespace vx::cli {
 
@@ -87,7 +88,8 @@ inline double parse_strict_double(std::string_view raw, std::string_view label) 
 }
 
 // Parses '|'-separated `--track-opt NAME:key=value;...[|NAME2:...]` segments into `out`.
-// Repeated segments for the same track name are concatenated with ';'.
+// For repeated segments of the same track: a leading '+' appends onto the prior segment (`+k=v`),
+// whereas a segment without '+' replaces the prior segment (matching `vx run` last-segment-wins semantics).
 inline void parse_track_opts(std::string_view raw, std::map<std::string, std::string>& out) {
   const std::string_view trimmed = trim_ascii(raw);
   if (trimmed.empty()) return;
@@ -105,37 +107,82 @@ inline void parse_track_opts(std::string_view raw, std::map<std::string, std::st
     if (name.empty()) fail("--track-opt {}: expected NAME:key=value;...", seg);
     const std::string body(trim_ascii(seg.substr(colon + 1)));
     auto it = out.find(name);
-    if (it == out.end() || it->second.empty()) {
+    if (it == out.end()) {
       out[name] = body;
-    } else if (!body.empty()) {
-      it->second += ";";
-      it->second += body;
+    } else if (!body.empty() && body[0] == '+') {
+      const std::string_view rest = trim_ascii(std::string_view(body).substr(1));
+      if (!rest.empty()) {
+        if (!it->second.empty() && it->second != "+") it->second += ";";
+        it->second.append(rest.data(), rest.size());
+      }
+    } else {
+      it->second = body;
     }
     if (bar == std::string_view::npos) break;
     pos = bar + 1;
   }
 }
 
-inline bool track_opts_s3_repro(const std::map<std::string, std::string>& track_opts) {
+// Evaluates whether S3 reproducibility (`repro=1`) is effectively active, matching `Engine::Impl::parse_s3_opts()`
+// and `vx run`'s `s3_repro_requested()` 1:1 (`--track-off s3`, `VX_S3` env, `+` merge prefix, bare keys, `off=1` /
+// `builtin_moe=1`, and `;`-separated last-value-wins precedence).
+inline bool track_opts_s3_repro(const std::map<std::string, std::string>& track_opts,
+                                std::string_view track_off_csv = "",
+                                std::optional<std::string_view> vx_s3_override = std::nullopt) {
+  const std::string_view toff = trim_ascii(track_off_csv);
+  if (!toff.empty() && toff != "none") {
+    size_t tp = 0;
+    while (tp <= toff.size()) {
+      const size_t tc = toff.find(',', tp);
+      const std::string_view item =
+          trim_ascii((tc == std::string_view::npos) ? toff.substr(tp) : toff.substr(tp, tc - tp));
+      if (item == "s3") return false;
+      if (tc == std::string_view::npos) break;
+      tp = tc + 1;
+    }
+  }
+
+  std::string env_s;
+  if (vx_s3_override.has_value()) {
+    env_s.assign(vx_s3_override->data(), vx_s3_override->size());
+  } else if (const auto env_opt = platform::env_utf8("VX_S3")) {
+    env_s = *env_opt;
+  }
+
+  std::string src;
   const auto it = track_opts.find("s3");
-  if (it == track_opts.end() || it->second.empty()) return false;
-  const std::string_view body = it->second;
+  if (it != track_opts.end()) {
+    if (!it->second.empty() && it->second[0] == '+') {
+      src = (!env_s.empty() ? (env_s + ";") : std::string()) + it->second.substr(1);
+    } else {
+      src = it->second;
+    }
+  } else if (!env_s.empty()) {
+    src = env_s;
+  }
+  if (src.empty()) return false;
+
+  std::string repro_val, off_val, builtin_val;
   size_t pos = 0;
-  while (pos <= body.size()) {
-    const size_t sep = body.find_first_of(";,", pos);
+  while (pos <= src.size()) {
+    const size_t semi = src.find(';', pos);
     const std::string_view kv =
-        trim_ascii((sep == std::string_view::npos) ? body.substr(pos) : body.substr(pos, sep - pos));
+        trim_ascii((semi == std::string_view::npos) ? std::string_view(src).substr(pos)
+                                                    : std::string_view(src).substr(pos, semi - pos));
     if (!kv.empty()) {
       const size_t eq = kv.find('=');
-      if (eq != std::string_view::npos && trim_ascii(kv.substr(0, eq)) == "repro") {
-        const auto nb = norm_bool01(trim_ascii(kv.substr(eq + 1)));
-        if (nb.has_value() && *nb == "1") return true;
-      }
+      const std::string_view k = (eq == std::string_view::npos) ? kv : trim_ascii(kv.substr(0, eq));
+      const std::string_view v = (eq == std::string_view::npos) ? std::string_view("1") : trim_ascii(kv.substr(eq + 1));
+      if (k == "repro") repro_val.assign(v.data(), v.size());
+      else if (k == "off") off_val.assign(v.data(), v.size());
+      else if (k == "builtin_moe") builtin_val.assign(v.data(), v.size());
     }
-    if (sep == std::string_view::npos) break;
-    pos = sep + 1;
+    if (semi == std::string_view::npos) break;
+    pos = semi + 1;
   }
-  return false;
+  const bool s3_skipped = (!off_val.empty() && off_val != "0" && off_val != "false") ||
+                          (!builtin_val.empty() && builtin_val != "0" && builtin_val != "false");
+  return !s3_skipped && repro_val == "1";
 }
 
 }  // namespace vx::cli

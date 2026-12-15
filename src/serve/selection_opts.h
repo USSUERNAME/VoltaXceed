@@ -14,11 +14,12 @@
 
 namespace vx::serve {
 
-inline bool track_opt_requests_s3_repro(std::string_view topt) {
-  if (cli::trim_ascii(topt).empty()) return false;
+inline bool track_opt_requests_s3_repro(std::string_view topt,
+                                        std::string_view track_off_csv = "",
+                                        std::optional<std::string_view> vx_s3_override = std::nullopt) {
   std::map<std::string, std::string> parsed;
-  cli::parse_track_opts(topt, parsed);
-  return cli::track_opts_s3_repro(parsed);
+  if (!cli::trim_ascii(topt).empty()) cli::parse_track_opts(topt, parsed);
+  return cli::track_opts_s3_repro(parsed, track_off_csv, vx_s3_override);
 }
 
 inline kern::Selection build_serve_selection(const std::map<std::string, std::string>& opts) {
@@ -51,7 +52,7 @@ inline kern::Selection build_serve_selection(const std::map<std::string, std::st
   s.verify = flag_on("verify");
   s.require_batch_invariance =
       flag_on("reproducible") || flag_on("check-invariance") || flag_on("check") ||
-      cli::track_opts_s3_repro(track_opts);
+      cli::track_opts_s3_repro(track_opts, get_opt("track-off", ""));
 
   if (has_opt_in) s.opt_in = kern::split_selection_csv(get_opt("opt-in", ""), "--opt-in");
   if (has_disable) {

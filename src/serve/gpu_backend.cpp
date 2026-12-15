@@ -403,32 +403,9 @@ class GpuBackend final : public Backend {
     const std::string mode = get(eff_opts, "mode", "default");
     c.sel = build_serve_selection(eff_opts);
     {
+      float dummy_rr = 0.0f, dummy_rp = -1.0f;
+      resolve_serve_relax_defaults(eff_opts, c.sel, dummy_rr, dummy_rp);
       const bool exact_or_repro = c.sel.mode != kern::Mode::Default || c.sel.require_batch_invariance;
-      const bool no_relax_flag = get(eff_opts, "no-relax", "0") != "0";
-      const double explicit_relax_val = eff_opts.count("relax") ? parse_strict_double(eff_opts.at("relax"), "--relax") : 0.0;
-      const double explicit_relax_prose_val =
-          eff_opts.count("relax-prose") ? parse_strict_double(eff_opts.at("relax-prose"), "--relax-prose") : -1.0;
-      const bool explicit_relax = eff_opts.count("relax") > 0 && explicit_relax_val > 0.0;
-      const bool explicit_relax_prose = eff_opts.count("relax-prose") > 0 && explicit_relax_prose_val > 0.0;
-      const bool dis_relax = c.sel.has_disable("relax");
-      const bool opt_in_relax = c.sel.has_opt_in("relax") && !dis_relax;
-      if (no_relax_flag && (explicit_relax || explicit_relax_prose || opt_in_relax)) {
-        fail("--no-relax cannot be combined with --relax / --relax-prose / --opt-in relax");
-      }
-      if (explicit_relax || explicit_relax_prose || opt_in_relax) {
-        if (exact_or_repro) {
-          fail("relaxed acceptance (--relax / --opt-in relax) is lossy and cannot be used in {} mode",
-               mode != "default" ? mode : "reproducible");
-        }
-      }
-      if (!opt_in_relax) {
-        if (explicit_relax && static_cast<float>(explicit_relax_val) < 0.30f) {
-          fail("--relax below 0.30 requires --opt-in relax");
-        }
-        if (explicit_relax_prose && static_cast<float>(explicit_relax_prose_val) < 0.10f) {
-          fail("--relax-prose below 0.10 requires --opt-in relax");
-        }
-      }
       const bool dis_gdn_fp16 = c.sel.has_disable("gdn-fp16");
       const bool opt_in_gdn_fp16 = c.sel.has_opt_in("gdn-fp16") && !dis_gdn_fp16;
       if (opt_in_gdn_fp16 && exact_or_repro) {

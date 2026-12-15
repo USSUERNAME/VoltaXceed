@@ -2191,6 +2191,9 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
     const int tr = a.geti("turns", 2);
     if (tr < 0) fail("vx bench: --turns must be >= 0, got {}", tr);
   }
+  if (a.has("each-item") && a.has("check-invariance")) {
+    fail("vx bench: --check-invariance cannot be combined with --each-item");
+  }
   ModelCtx m;
   const bool want_gpu = a.get("backend", gpu && gpu->make_backend ? "gpu" : "mock") == "gpu";
   load_model(a, m, want_gpu);
@@ -2248,8 +2251,11 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
     auto norm_p = [](const std::string& raw) -> std::string {
       if (raw.empty()) return {};
       std::error_code ec;
-      const fs::path wp = fs::weakly_canonical(utf8_path(raw), ec);
-      return path_to_utf8(ec ? utf8_path(raw).lexically_normal() : wp);
+      fs::path ap = fs::absolute(utf8_path(raw), ec);
+      if (ec) ap = utf8_path(raw);
+      ec.clear();
+      const fs::path wp = fs::weakly_canonical(ap, ec);
+      return path_to_utf8(ec ? ap.lexically_normal() : wp);
     };
     std::set<std::string> seen_outs;
     std::set<std::string> seen_sets;
@@ -2346,6 +2352,7 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
     }
   }
   int mismatches = 0;
+  uint64_t inv_comparisons = 0;
   if (a.has("each-item")) {
     report["items_summary"] = json::array();
     for (size_t it_i = 0; it_i < items.size(); ++it_i) {
@@ -2366,9 +2373,14 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
           meas_tok += u.completion > 1 ? static_cast<uint64_t>(u.completion - 1) : 0;
           meas_win += dw;
         }
-        report["runs"].push_back({{"item", items[it_i].id}, {"kind", items[it_i].kind}, {"temperature", eff_t},
-                                  {"n", 1}, {"rep", rep}, {"tokens", u.completion}, {"windows", dw},
-                                  {"wall_s", r.wall_ms / 1000.0}, {"steady_sum_tok_s", tps}, {"ttft_ms_mean", u.ttft_ms}});
+        json run_j = {{"item", items[it_i].id}, {"kind", items[it_i].kind}, {"temperature", eff_t},
+                      {"n", 1}, {"rep", rep}, {"tokens", u.completion}, {"windows", dw},
+                      {"wall_s", r.wall_ms / 1000.0}, {"steady_sum_tok_s", tps}, {"ttft_ms_mean", u.ttft_ms}};
+        if (rep == n_reps - 1) {
+          run_j["sample_token_ids"] = r.toks[0];
+          if (m.tok) run_j["sample_text"] = m.tok->decode(r.toks[0]);
+        }
+        report["runs"].push_back(std::move(run_j));
       }
       auto svals = rep_steady;
       std::sort(svals.begin(), svals.end());
@@ -2431,13 +2443,17 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
         dec_rates.push_back(tps);
         bool same = true;
         if (inv) {
+          ++inv_comparisons;
           same = r.toks[k] == alone[k];
           if (!same) ++mismatches;
         }
         json rq = {{"item", items[pick[k]].id}, {"kind", items[pick[k]].kind}, {"prompt", u.prompt}, {"completion", u.completion},
                    {"ttft_ms", u.ttft_ms}, {"decode_tok_s", tps}, {"finish", finish_name(r.fin[k])},
                    {"same_as_alone", inv ? json(same) : json(nullptr)}};
-        if (m.tok && rep == n_reps - 1 && k < 2) rq["sample_text"] = m.tok->decode(r.toks[k]);
+        if (rep == n_reps - 1 && k < 2) {
+          rq["sample_token_ids"] = r.toks[k];
+          if (m.tok) rq["sample_text"] = m.tok->decode(r.toks[k]);
+        }
         reqs.push_back(std::move(rq));
       }
       // All N short requests start decoding together only after the last prefill finishes at max_ttft (sched.cpp:626 pending_short_pf).
@@ -2489,7 +2505,10 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
       pick.push_back((item_idx >= 0 ? static_cast<size_t>(item_idx) : static_cast<size_t>(i)) % items.size());
     const RunOut r = run_batch(*sched, items, pick, a, 0, a.geti("cancel-after", 8), false, prose_tab);
     int same = 0;
-    for (size_t k = 1; k < pick.size(); ++k) same += !inv || r.toks[k] == alone[k];
+    for (size_t k = 1; k < pick.size(); ++k) {
+      if (inv) ++inv_comparisons;
+      same += !inv || r.toks[k] == alone[k];
+    }
     if (inv) mismatches += (n - 1) - same;
     const SchedStats st = sched->stats();
     std::printf("cancel: request 0 stopped after %zu tokens (%s), others same as alone %d/%d, scheduler active %d, cancelled %llu\n",
@@ -2511,6 +2530,7 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
         const RunOut cold = run_batch(*sched, one, {0}, a, -1, -1, false, prose_tab);
         const RunOut warm = run_batch(*sched, one, {0}, a, -1, -1, true, prose_tab);
         const bool same = cold.toks[0] == warm.toks[0];
+        ++inv_comparisons;
         std::printf("turn %d of %s: prompt %zu tokens, TTFT without reuse %.0f ms, with reuse %.0f ms (%s, %d reused), tokens %s\n", turn, items[i].id.c_str(),
                     conv.prompt.size(), cold.usage[0].ttft_ms, warm.usage[0].ttft_ms, warm.usage[0].reuse_kind.c_str(), warm.usage[0].reused,
                     same ? "same" : "DIFFERENT");
@@ -2532,8 +2552,9 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
                          {"lane_windows", {st_acc.lane_windows[0], st_acc.lane_windows[1]}},
                          {"stagger_mode", {st_acc.stagger_mode[0], st_acc.stagger_mode[1],
                                            st_acc.stagger_mode[2], st_acc.stagger_mode[3]}}};
-  const bool did_inv_check = inv || (n_turns >= 2);
+  const bool did_inv_check = inv_comparisons > 0;
   report["invariance_checked"] = did_inv_check;
+  report["invariance_comparisons"] = inv_comparisons;
   report["invariance_mismatches"] = did_inv_check ? json(mismatches) : json(nullptr);
   total_mismatches += mismatches;
   if (!out_specs.empty()) {
@@ -2544,7 +2565,7 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
     if (!o) fail("vx bench: write failed for --out '{}'", out_p);
     std::printf("wrote %s\n", out_p.c_str());
   }
-  if (inv || n_turns >= 2) std::printf("invariance: %d mismatch(es)\n", mismatches);
+  if (did_inv_check) std::printf("invariance: %d mismatch(es)\n", mismatches);
   }
   sched->stop();
   return total_mismatches ? 3 : 0;

@@ -3,7 +3,7 @@
 
 > **Flagship Model**: `Qwen4-35B-A3B-KO` **`VTQ-5.1bpw`** (`100% ALL-VRAM` experts, `0 B` PCIe offload, `--max-tokens 256` fixed)  
 > **Single-Stream (`C = 1`) Peak (`VTQ-5.1bpw`)**: **`1,002.26 tok/s`** (`Median 1,002.20 tok/s`, 3/3 consecutive measured reps `[1,002.26, 1,001.15, 1,002.20] tok/s`, `E[τ] = 11.59`, `TTFT = 62.0 ms`)  
-> **100% Strict Lossless (`C = 1`, `--no-relax`, `invariance_mismatches = 0`)**: **`886.28 tok/s`** (`EN Code`, `E[τ] = 8.32`) · **`872.72 tok/s`** (`KO Structured`, `E[τ] = 9.11`)  
+> **100% Strict Lossless (`C = 1`, `--no-relax`, 1:1 `sample_token_ids` parity vs `--draft 0` target)**: **`886.28 tok/s`** (`EN Code`, `E[τ] = 8.32`) · **`872.72 tok/s`** (`KO Structured`, `E[τ] = 9.11`)  
 > **`T = 0.7` Strict Lossless Sampling (`C = 1`, `--no-relax`)**: **`804.50 tok/s`** (`KO Structured`, `E[τ] = 9.33`) · **`768.62 tok/s`** (`EN Structured`) · **`763.28 tok/s`** (`EN Code`)  
 > **Pure Prefill (`vx-prefill`, `4× V100 TP-EP-4`, `--opt-in pf_hi`)**: **`10,148.6 tok/s`** (`4K`, `0.404 s`) · **`8,699.7 tok/s`** (`16K`, `1.883 s`) · **`8,537.0 tok/s`** (`32K`, `3.838 s`, `H2D = 0 B`)
 
@@ -134,9 +134,10 @@ numactl --physcpubind=40,41,42,43,44,45 --preferred=5 \
   --reps 4 --max-tokens 256 --no-think --no-reuse \
   --out ./c1_1000tok_result.json
 # Add `--no-relax` for 100% Strict Lossless greedy mode (`886.28 tok/s`), or `--temperature 0.7 --no-relax` for lossless rejection sampling (`763.28 tok/s`).
-# To verify 1:1 greedy token parity between DFlash2 (`--no-relax`) and non-speculative target decoding (`VX_DFLASH2_MODEL="" --draft 0 --no-relax`):
+# To verify 1:1 greedy token-ID parity between DFlash2 (`--no-relax`) and non-speculative target decoding (`VX_DFLASH2_MODEL="" --draft 0 --no-relax`):
 #   run once with `--no-relax --reps 1 --out ./c1_dflash2_lossless.json` and once with `VX_DFLASH2_MODEL="" ... --draft 0 --no-relax --reps 1 --out ./c1_target_ref.json`,
-#   then compare `runs[0].requests[0].sample_text` (exact 1:1 string/token match).
+#   then compare `runs[0].requests[0].sample_token_ids` (exact 1:1 token-ID array equality):
+#   python3 -c 'import json; a=json.load(open("c1_dflash2_lossless.json"))["runs"][0]["requests"][0]["sample_token_ids"]; b=json.load(open("c1_target_ref.json"))["runs"][0]["requests"][0]["sample_token_ids"]; assert a==b and len(a)==256, (len(a),len(b)); print("PASS: 256/256 token IDs identical")'
 
 # 2. Pure Prefill on VTQ-5.1bpw (4K: 10,148.6 tok/s · 16K: 8,699.7 tok/s · 32K: 8,537.0 tok/s, separated from TTFT)
 CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=2,3,4,5 \
