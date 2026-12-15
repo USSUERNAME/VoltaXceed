@@ -45,8 +45,11 @@ __global__ void __launch_bounds__(THREADS, 4) vtq_q8_prep_kernel(
 }
 
 inline bool vtq_try_q8_prep(const GemvArgs& a, int R, int slot, cudaStream_t st) {
-  static const bool on=[] { const char* v=std::getenv("VX_VTQ_PREP_ONCE"); return v && std::atoi(v)==1; }();
-  if (!on || a.ncols < 512 || a.ncols > 2048 || (a.ncols & (a.ncols-1)) ||
+  static const bool on = [] {
+    const char* v = std::getenv("VX_VTQ_PREP_ONCE");
+    return (!v || !*v) ? true : (std::atoi(v) != 0);
+  }();
+  if (!on || R < 1 || R > 16 || a.ncols < 512 || a.ncols > 2048 || (a.ncols & (a.ncols - 1)) ||
       (a.ldx & 3) || (reinterpret_cast<uintptr_t>(a.x) & 15u)) return false;
   auto run = [&]<int NT>() {
     if (R <= 4) vtq_q8_prep_kernel<1,NT><<<4,NT,0,st>>>(a.hdr,R,a.ldx,a.x,slot);

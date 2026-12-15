@@ -17,6 +17,7 @@
 #include "quant/nl3.h"
 #include "quant/nl4.h"
 #include "quant/nvfp4.h"
+#include "quant/vtq.h"
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
@@ -1673,6 +1674,488 @@ void down_fitq_avx2(uint32_t type, const uint8_t* down, size_t rb, int nrows, in
     case quant::fitq::kFITQ_T3P5: down_fitq_type_avx2<quant::fitq::kFITQ_T3P5>(down, rb, nrows, nn, h, ldh, T, out, ldo, accm); break;
     case quant::fitq::kFITQ_T4: down_fitq_type_avx2<quant::fitq::kFITQ_T4>(down, rb, nrows, nn, h, ldh, T, out, ldo, accm); break;
     case quant::fitq::kFITQ_T5: down_fitq_type_avx2<quant::fitq::kFITQ_T5>(down, rb, nrows, nn, h, ldh, T, out, ldo, accm); break;
+    default: down_scalar(type, down, rb, nrows, nn, h, ldh, T, out, ldo, accm); break;
+  }
+}
+
+// Rotated-activation full 8-wide AVX2/FMA/F16C kernels for all 6 VTQ 1.0 formats (types 64-69, 2 x R_64 superblocks).
+// Uses (D * H_64 / 8)^T = (H_64 / 8) * D = rot128_2x64_fwd on activation rows once per chunk and VPSHUFB + VPSIGNB
+// 32-way int8 trellis decoding, preserving strict T=1 vs T=N bit invariance and <1e-6 parity with scalar dequant.
+struct alignas(32) VtqAvx2Tables {
+  int8_t b2[32];
+  int8_t b3_s01[32];
+  int8_t b3_s23[32];
+  int8_t b4[4][32];
+  int8_t b5[4][2][32];
+};
+
+constexpr VtqAvx2Tables make_vtq_avx2_tables() {
+  VtqAvx2Tables t{};
+  for (int s = 0; s < 4; ++s) {
+    const int eb = s * 2;
+    for (int u = 0; u < 4; ++u) {
+      const uint32_t m = (quant::vtq::kVtqHostB2[eb] >> (8 * u)) & 0xFFu;
+      const int8_t sv = static_cast<int8_t>(static_cast<int>(m) - 128);
+      t.b2[s * 4 + u] = sv;
+      t.b2[16 + s * 4 + u] = sv;
+    }
+    for (int u = 0; u < 8; ++u) {
+      const uint32_t m = (quant::vtq::kVtqHostB3[eb][u >> 2] >> (8 * (u & 3))) & 0xFFu;
+      const int8_t sv = static_cast<int8_t>(static_cast<int>(m) - 128);
+      if (s < 2) {
+        t.b3_s01[s * 8 + u] = sv;
+        t.b3_s01[16 + s * 8 + u] = sv;
+      } else {
+        t.b3_s23[(s - 2) * 8 + u] = sv;
+        t.b3_s23[16 + (s - 2) * 8 + u] = sv;
+      }
+    }
+    for (int u = 0; u < 16; ++u) {
+      const uint32_t m = (quant::vtq::kVtqHostB4[eb][u >> 2] >> (8 * (u & 3))) & 0xFFu;
+      const int8_t sv = static_cast<int8_t>(static_cast<int>(m) - 128);
+      t.b4[s][u] = sv;
+      t.b4[s][16 + u] = sv;
+    }
+    for (int u = 0; u < 32; ++u) {
+      const uint32_t m = (quant::vtq::kVtqHostB5[eb][u >> 2] >> (8 * (u & 3))) & 0xFFu;
+      const int8_t sv = static_cast<int8_t>(static_cast<int>(m) - 128);
+      t.b5[s][u >> 4][u & 15] = sv;
+      t.b5[s][u >> 4][16 + (u & 15)] = sv;
+    }
+  }
+  return t;
+}
+
+inline constexpr VtqAvx2Tables kVtqAvx2Tab = make_vtq_avx2_tables();
+
+void vtq_prepare_x_avx2(const float* x, int ldx, int T, int ncols, float* x_rot) {
+  const int nb = ncols / 128;
+  for (int r = 0; r < T; ++r) {
+    const float* xt = x + static_cast<size_t>(r) * ldx;
+    float* xr = x_rot + static_cast<size_t>(r) * ncols;
+    for (int b = 0; b < nb; ++b) {
+      float tmp[128];
+      std::memcpy(tmp, xt + static_cast<size_t>(b) * 128, sizeof(tmp));
+      quant::vtq::rot128_2x64_fwd(tmp);
+      float* dst = xr + static_cast<size_t>(b) * 128;
+      for (int st = 0; st < 4; ++st) {
+        for (int q = 0; q < 4; ++q) {
+          const int col = (st < 2) ? (16 * q + 8 * st) : (64 + 16 * q + 8 * (st - 2));
+          _mm256_storeu_ps(dst + (st * 4 + q) * 8, _mm256_loadu_ps(tmp + col));
+        }
+      }
+    }
+  }
+}
+
+template <int B>
+inline __m256i vtq_unpack4_b_avx2(__m256i x) {
+  x = _mm256_and_si256(x, _mm256_set1_epi32((1 << (4 * B)) - 1));
+  if constexpr (B == 2) {
+    const __m256i t = _mm256_and_si256(_mm256_or_si256(x, _mm256_slli_epi32(x, 12)), _mm256_set1_epi32(0x000F000F));
+    return _mm256_and_si256(_mm256_or_si256(t, _mm256_slli_epi32(t, 6)), _mm256_set1_epi32(0x03030303));
+  } else if constexpr (B == 3) {
+    const __m256i t = _mm256_and_si256(_mm256_or_si256(x, _mm256_slli_epi32(x, 10)), _mm256_set1_epi32(0x003F003F));
+    return _mm256_and_si256(_mm256_or_si256(t, _mm256_slli_epi32(t, 5)), _mm256_set1_epi32(0x07070707));
+  } else if constexpr (B == 4) {
+    const __m256i t = _mm256_and_si256(_mm256_or_si256(x, _mm256_slli_epi32(x, 8)), _mm256_set1_epi32(0x00FF00FF));
+    return _mm256_and_si256(_mm256_or_si256(t, _mm256_slli_epi32(t, 4)), _mm256_set1_epi32(0x0F0F0F0F));
+  } else {
+    const __m256i u0 = _mm256_and_si256(x, _mm256_set1_epi32(0x0000001F));
+    const __m256i u1 = _mm256_and_si256(_mm256_slli_epi32(x, 3), _mm256_set1_epi32(0x00001F00));
+    const __m256i u2 = _mm256_and_si256(_mm256_slli_epi32(x, 6), _mm256_set1_epi32(0x001F0000));
+    const __m256i u3 = _mm256_and_si256(_mm256_slli_epi32(x, 9), _mm256_set1_epi32(0x1F000000));
+    return _mm256_or_si256(_mm256_or_si256(u0, u1), _mm256_or_si256(u2, u3));
+  }
+}
+
+inline __m256i vtq_lut_b2_avx2(__m256i u_vec, __m256i sb0, __m256i sb1, bool step0) {
+  const __m256i tab = _mm256_load_si256(reinterpret_cast<const __m256i*>(kVtqAvx2Tab.b2));
+  __m256i idx = _mm256_and_si256(u_vec, _mm256_set1_epi8(0x03));
+  if (!step0) {
+    idx = _mm256_or_si256(idx, _mm256_or_si256(_mm256_and_si256(sb0, _mm256_set1_epi8(0x04)),
+                                               _mm256_and_si256(sb1, _mm256_set1_epi8(0x08))));
+  }
+  return _mm256_shuffle_epi8(tab, idx);
+}
+
+inline __m256i vtq_lut_b3_avx2(__m256i u_vec, __m256i sb0, __m256i sb1, bool step0) {
+  const __m256i t01 = _mm256_load_si256(reinterpret_cast<const __m256i*>(kVtqAvx2Tab.b3_s01));
+  __m256i idx = _mm256_and_si256(u_vec, _mm256_set1_epi8(0x07));
+  if (step0) return _mm256_shuffle_epi8(t01, idx);
+  idx = _mm256_or_si256(idx, _mm256_and_si256(sb0, _mm256_set1_epi8(0x08)));
+  const __m256i t23 = _mm256_load_si256(reinterpret_cast<const __m256i*>(kVtqAvx2Tab.b3_s23));
+  return _mm256_blendv_epi8(_mm256_shuffle_epi8(t01, idx), _mm256_shuffle_epi8(t23, idx), sb1);
+}
+
+inline __m256i vtq_lut_b4_avx2(__m256i u_vec, __m256i sb0, __m256i sb1, bool step0) {
+  const __m256i idx = _mm256_and_si256(u_vec, _mm256_set1_epi8(0x0F));
+  const __m256i p0 = _mm256_shuffle_epi8(_mm256_load_si256(reinterpret_cast<const __m256i*>(kVtqAvx2Tab.b4[0])), idx);
+  if (step0) return p0;
+  const __m256i p1 = _mm256_shuffle_epi8(_mm256_load_si256(reinterpret_cast<const __m256i*>(kVtqAvx2Tab.b4[1])), idx);
+  const __m256i p2 = _mm256_shuffle_epi8(_mm256_load_si256(reinterpret_cast<const __m256i*>(kVtqAvx2Tab.b4[2])), idx);
+  const __m256i p3 = _mm256_shuffle_epi8(_mm256_load_si256(reinterpret_cast<const __m256i*>(kVtqAvx2Tab.b4[3])), idx);
+  return _mm256_blendv_epi8(_mm256_blendv_epi8(p0, p1, sb0), _mm256_blendv_epi8(p2, p3, sb0), sb1);
+}
+
+inline __m256i vtq_lut_b5_avx2(__m256i u_vec, __m256i sb0, __m256i sb1, bool step0) {
+  const __m256i idx5 = _mm256_and_si256(u_vec, _mm256_set1_epi8(0x1F));
+  const __m256i bit4_to_7 = _mm256_slli_epi16(_mm256_and_si256(idx5, _mm256_set1_epi8(0x10)), 3);
+  const __m256i ilo = _mm256_or_si256(idx5, bit4_to_7);
+  const __m256i ihi = _mm256_xor_si256(ilo, _mm256_set1_epi8(static_cast<char>(0x80)));
+  auto look1 = [&](int s) -> __m256i {
+    const __m256i a = _mm256_shuffle_epi8(_mm256_load_si256(reinterpret_cast<const __m256i*>(kVtqAvx2Tab.b5[s][0])), ilo);
+    const __m256i b = _mm256_shuffle_epi8(_mm256_load_si256(reinterpret_cast<const __m256i*>(kVtqAvx2Tab.b5[s][1])), ihi);
+    return _mm256_or_si256(a, b);
+  };
+  const __m256i p0 = look1(0);
+  if (step0) return p0;
+  return _mm256_blendv_epi8(_mm256_blendv_epi8(p0, look1(1), sb0), _mm256_blendv_epi8(look1(2), look1(3), sb0), sb1);
+}
+
+template <int TYPE>
+inline void vtq_decode_blk_i8_avx2(const uint8_t* blk, __m256i (&qs)[4]) {
+  const uint8_t* pay = blk + 2;
+  __m256i sb0 = _mm256_setzero_si256();
+  __m256i sb1 = _mm256_setzero_si256();
+
+  uint16_t hi16_q[4] = {};
+  uint32_t hi32_q[4] = {};
+  if constexpr (TYPE == quant::vtq::kVTQ_T2P5) {
+    for (int q = 0; q < 4; ++q) hi16_q[q] = rd16(pay + 32 + q * 2);
+  } else if constexpr (TYPE == quant::vtq::kVTQ_T3) {
+    for (int q = 0; q < 4; ++q) hi32_q[q] = rd32(pay + 32 + q * 4);
+  } else if constexpr (TYPE == quant::vtq::kVTQ_T3P5) {
+    for (int q = 0; q < 4; ++q) {
+      hi32_q[q] = rd32(pay + 32 + q * 4);
+      hi16_q[q] = rd16(pay + 48 + q * 2);
+    }
+  } else if constexpr (TYPE == quant::vtq::kVTQ_T5) {
+    for (int q = 0; q < 4; ++q) hi32_q[q] = rd32(pay + 64 + q * 4);
+  }
+
+  for (int st = 0; st < 4; ++st) {
+    uint64_t wq[4];
+    if constexpr (TYPE == quant::vtq::kVTQ_T2) {
+      for (int q = 0; q < 4; ++q) wq[q] = rd16(pay + q * 8 + 2 * st);
+    } else if constexpr (TYPE == quant::vtq::kVTQ_T2P5) {
+      for (int q = 0; q < 4; ++q)
+        wq[q] = static_cast<uint64_t>(rd16(pay + q * 8 + 2 * st)) |
+                (static_cast<uint64_t>((hi16_q[q] >> (4 * st)) & 0xFu) << 16);
+    } else if constexpr (TYPE == quant::vtq::kVTQ_T3) {
+      for (int q = 0; q < 4; ++q)
+        wq[q] = static_cast<uint64_t>(rd16(pay + q * 8 + 2 * st)) |
+                (static_cast<uint64_t>((hi32_q[q] >> (8 * st)) & 0xFFu) << 16);
+    } else if constexpr (TYPE == quant::vtq::kVTQ_T3P5) {
+      for (int q = 0; q < 4; ++q)
+        wq[q] = static_cast<uint64_t>(rd16(pay + q * 8 + 2 * st)) |
+                (static_cast<uint64_t>((hi32_q[q] >> (8 * st)) & 0xFFu) << 16) |
+                (static_cast<uint64_t>((hi16_q[q] >> (4 * st)) & 0xFu) << 24);
+    } else if constexpr (TYPE == quant::vtq::kVTQ_T4) {
+      for (int q = 0; q < 4; ++q) wq[q] = rd32(pay + q * 16 + 4 * st);
+    } else {
+      for (int q = 0; q < 4; ++q)
+        wq[q] = static_cast<uint64_t>(rd32(pay + q * 16 + 4 * st)) |
+                (static_cast<uint64_t>((hi32_q[q] >> (8 * st)) & 0xFFu) << 32);
+    }
+
+    const __m256i vw = _mm256_setr_epi64x(static_cast<long long>(wq[0]), static_cast<long long>(wq[1]),
+                                          static_cast<long long>(wq[2]), static_cast<long long>(wq[3]));
+    const __m256i vc = _mm256_and_si256(vw, _mm256_set1_epi64x(1));
+    const __m256i vinv = _mm256_sub_epi64(_mm256_setzero_si256(), vc);
+    const __m256i vsign8 = _mm256_or_si256(vinv, _mm256_set1_epi8(1));
+    const __m256i vn = _mm256_xor_si256(vw, vinv);
+
+    constexpr int kBaseB = (TYPE == quant::vtq::kVTQ_T2 || TYPE == quant::vtq::kVTQ_T2P5)   ? 2
+                         : (TYPE == quant::vtq::kVTQ_T3 || TYPE == quant::vtq::kVTQ_T3P5)   ? 3
+                         : (TYPE == quant::vtq::kVTQ_T4)                                    ? 4
+                                                                                            : 5;
+    constexpr int kHiShift = 1 + 4 * kBaseB;
+    constexpr uint64_t kU7HiMask = ((1ull << kBaseB) - 2ull) << 56;
+
+    const __m256i vlo = _mm256_srli_epi64(vn, 1);
+    const __m256i vhi = _mm256_slli_epi64(_mm256_srli_epi64(vn, kHiShift), 32);
+    __m256i u_vec = vtq_unpack4_b_avx2<kBaseB>(_mm256_blend_epi32(vlo, vhi, 0xAA));
+
+    if constexpr (TYPE == quant::vtq::kVTQ_T2P5) {
+      const __m256i h4 = _mm256_and_si256(_mm256_srli_epi32(vn, 16), _mm256_set1_epi32(0xF));
+      const __m256i hb = _mm256_slli_epi32(_mm256_and_si256(_mm256_mullo_epi32(h4, _mm256_set1_epi32(0x00204081)),
+                                                            _mm256_set1_epi32(0x01010101)),
+                                           2);
+      u_vec = _mm256_or_si256(u_vec, _mm256_and_si256(hb, _mm256_set1_epi64x(0x0000000004040404ll)));
+    } else if constexpr (TYPE == quant::vtq::kVTQ_T3P5) {
+      const __m256i h4 = _mm256_and_si256(_mm256_srli_epi32(vn, 24), _mm256_set1_epi32(0xF));
+      const __m256i hb = _mm256_slli_epi32(_mm256_and_si256(_mm256_mullo_epi32(h4, _mm256_set1_epi32(0x00204081)),
+                                                            _mm256_set1_epi32(0x01010101)),
+                                           3);
+      u_vec = _mm256_or_si256(u_vec, _mm256_and_si256(hb, _mm256_set1_epi64x(0x0000000008080808ll)));
+    }
+
+    const __m256i u7_hi = _mm256_and_si256(_mm256_slli_epi64(u_vec, 1),
+                                           _mm256_set1_epi64x(static_cast<long long>(kU7HiMask)));
+    const __m256i u_base = _mm256_or_si256(_mm256_and_si256(u_vec, _mm256_set1_epi64x(0x00FFFFFFFFFFFFFFll)), u7_hi);
+    const __m256i b0 = _mm256_and_si256(u_base, _mm256_set1_epi64x(0x0001010101010101ll));
+    __m256i p = _mm256_xor_si256(b0, _mm256_slli_epi64(b0, 32));
+    p = _mm256_xor_si256(p, _mm256_slli_epi64(p, 16));
+    p = _mm256_xor_si256(p, _mm256_slli_epi64(p, 8));
+    u_vec = _mm256_or_si256(u_base, _mm256_and_si256(p, _mm256_set1_epi64x(0x0100000000000000ll)));
+
+    const bool step0 = (st == 0);
+    __m256i s_even;
+    if constexpr (TYPE == quant::vtq::kVTQ_T2) {
+      s_even = vtq_lut_b2_avx2(u_vec, sb0, sb1, step0);
+    } else if constexpr (TYPE == quant::vtq::kVTQ_T2P5) {
+      s_even = _mm256_blend_epi32(vtq_lut_b3_avx2(u_vec, sb0, sb1, step0),
+                                  vtq_lut_b2_avx2(u_vec, sb0, sb1, step0), 0xAA);
+    } else if constexpr (TYPE == quant::vtq::kVTQ_T3) {
+      s_even = vtq_lut_b3_avx2(u_vec, sb0, sb1, step0);
+    } else if constexpr (TYPE == quant::vtq::kVTQ_T3P5) {
+      s_even = _mm256_blend_epi32(vtq_lut_b4_avx2(u_vec, sb0, sb1, step0),
+                                  vtq_lut_b3_avx2(u_vec, sb0, sb1, step0), 0xAA);
+    } else if constexpr (TYPE == quant::vtq::kVTQ_T4) {
+      s_even = vtq_lut_b4_avx2(u_vec, sb0, sb1, step0);
+    } else {
+      s_even = vtq_lut_b5_avx2(u_vec, sb0, sb1, step0);
+    }
+
+    qs[st] = _mm256_sign_epi8(s_even, vsign8);
+    if (st < 3) {
+      const __m256i u_raw = _mm256_xor_si256(u_vec, vinv);
+      sb0 = _mm256_sub_epi64(_mm256_setzero_si256(), _mm256_and_si256(u_raw, _mm256_set1_epi64x(1)));
+      sb1 = _mm256_sub_epi64(_mm256_setzero_si256(),
+                             _mm256_and_si256(_mm256_srli_epi64(u_raw, 8), _mm256_set1_epi64x(1)));
+    }
+  }
+}
+
+template <int TYPE, int T, bool F32D>
+inline void vtq_dot_row_avx2(const uint8_t* row, int nb, const float* x_rot, int ncols, double* out_d) {
+  using Tr = quant::vtq::Traits<TYPE>;
+  double sum_d[T];
+  float sum_f[T];
+  for (int r = 0; r < T; ++r) {
+    sum_d[r] = 0.0;
+    sum_f[r] = 0.0f;
+  }
+  for (int b = 0; b < nb; ++b) {
+    const uint8_t* blk = row + static_cast<size_t>(b) * Tr::kBlockBytes;
+    const float d = 0.5f * h2f(blk);
+    __m256i qs[4];
+    vtq_decode_blk_i8_avx2<TYPE>(blk, qs);
+    __m256 a0[T], a1[T];
+    for (int r = 0; r < T; ++r) a0[r] = a1[r] = _mm256_setzero_ps();
+    for (int j = 0; j < 4; ++j) {
+      const __m128i lo = _mm256_castsi256_si128(qs[j]);
+      const __m128i hi = _mm256_extracti128_si256(qs[j], 1);
+      const __m256 f0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo));
+      const __m256 f1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo, 8)));
+      const __m256 f2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi));
+      const __m256 f3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi, 8)));
+      const int xoff = b * 128 + j * 32;
+      for (int r = 0; r < T; ++r) {
+        const float* xr = x_rot + static_cast<size_t>(r) * ncols + xoff;
+        a0[r] = _mm256_fmadd_ps(f0, _mm256_loadu_ps(xr), a0[r]);
+        a1[r] = _mm256_fmadd_ps(f1, _mm256_loadu_ps(xr + 8), a1[r]);
+        a0[r] = _mm256_fmadd_ps(f2, _mm256_loadu_ps(xr + 16), a0[r]);
+        a1[r] = _mm256_fmadd_ps(f3, _mm256_loadu_ps(xr + 24), a1[r]);
+      }
+    }
+    for (int r = 0; r < T; ++r) {
+      const float val = d * hsum8(_mm256_add_ps(a0[r], a1[r]));
+      if constexpr (F32D) sum_d[r] += static_cast<double>(val);
+      else sum_f[r] += val;
+    }
+  }
+  for (int r = 0; r < T; ++r) out_d[r] = F32D ? sum_d[r] : static_cast<double>(sum_f[r]);
+}
+
+template <int TYPE, int T, bool F32D>
+inline void vtq_dot_row2_avx2(const uint8_t* row0, const uint8_t* row1, int nb, const float* x_rot, int ncols,
+                              double* out0, double* out1) {
+  using Tr = quant::vtq::Traits<TYPE>;
+  double s0d[T], s1d[T];
+  float s0f[T], s1f[T];
+  for (int r = 0; r < T; ++r) {
+    s0d[r] = s1d[r] = 0.0;
+    s0f[r] = s1f[r] = 0.0f;
+  }
+  for (int b = 0; b < nb; ++b) {
+    const uint8_t* blk0 = row0 + static_cast<size_t>(b) * Tr::kBlockBytes;
+    const uint8_t* blk1 = row1 + static_cast<size_t>(b) * Tr::kBlockBytes;
+    const float d0 = 0.5f * h2f(blk0), d1 = 0.5f * h2f(blk1);
+    __m256i q0[4], q1[4];
+    vtq_decode_blk_i8_avx2<TYPE>(blk0, q0);
+    vtq_decode_blk_i8_avx2<TYPE>(blk1, q1);
+    __m256 a0[T], a1[T], b0[T], b1[T];
+    for (int r = 0; r < T; ++r) {
+      a0[r] = a1[r] = _mm256_setzero_ps();
+      b0[r] = b1[r] = _mm256_setzero_ps();
+    }
+    for (int j = 0; j < 4; ++j) {
+      const __m128i lo0 = _mm256_castsi256_si128(q0[j]);
+      const __m128i hi0 = _mm256_extracti128_si256(q0[j], 1);
+      const __m128i lo1 = _mm256_castsi256_si128(q1[j]);
+      const __m128i hi1 = _mm256_extracti128_si256(q1[j], 1);
+      const __m256 f0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo0));
+      const __m256 f1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo0, 8)));
+      const __m256 f2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi0));
+      const __m256 f3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi0, 8)));
+      const __m256 g0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo1));
+      const __m256 g1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo1, 8)));
+      const __m256 g2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi1));
+      const __m256 g3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi1, 8)));
+      const int xoff = b * 128 + j * 32;
+      for (int r = 0; r < T; ++r) {
+        const float* xr = x_rot + static_cast<size_t>(r) * ncols + xoff;
+        const __m256 x0 = _mm256_loadu_ps(xr);
+        const __m256 x1 = _mm256_loadu_ps(xr + 8);
+        const __m256 x2 = _mm256_loadu_ps(xr + 16);
+        const __m256 x3 = _mm256_loadu_ps(xr + 24);
+        a0[r] = _mm256_fmadd_ps(f0, x0, a0[r]);
+        b0[r] = _mm256_fmadd_ps(g0, x0, b0[r]);
+        a1[r] = _mm256_fmadd_ps(f1, x1, a1[r]);
+        b1[r] = _mm256_fmadd_ps(g1, x1, b1[r]);
+        a0[r] = _mm256_fmadd_ps(f2, x2, a0[r]);
+        b0[r] = _mm256_fmadd_ps(g2, x2, b0[r]);
+        a1[r] = _mm256_fmadd_ps(f3, x3, a1[r]);
+        b1[r] = _mm256_fmadd_ps(g3, x3, b1[r]);
+      }
+    }
+    for (int r = 0; r < T; ++r) {
+      const float v0 = d0 * hsum8(_mm256_add_ps(a0[r], a1[r]));
+      const float v1 = d1 * hsum8(_mm256_add_ps(b0[r], b1[r]));
+      if constexpr (F32D) {
+        s0d[r] += static_cast<double>(v0);
+        s1d[r] += static_cast<double>(v1);
+      } else {
+        s0f[r] += v0;
+        s1f[r] += v1;
+      }
+    }
+  }
+  for (int r = 0; r < T; ++r) {
+    out0[r] = F32D ? s0d[r] : static_cast<double>(s0f[r]);
+    out1[r] = F32D ? s1d[r] : static_cast<double>(s1f[r]);
+  }
+}
+
+template <int TYPE, int T, bool F32D>
+void gu_vtq_rows_avx2(const GuWeights& w, int nn, int ncols, const float* x_rot, float* h, int ldh) {
+  const int nb = ncols / 128;
+  const int pfa = g_pf_gu > 0 ? g_pf_gu : 2;
+  double gv[T], uv[T];
+  for (int n = 0; n < nn; ++n) {
+    if (n + pfa < nn) {
+      pf_bytes(w.gate + static_cast<size_t>(n + pfa) * w.rb, w.rb);
+      pf_bytes(w.up + static_cast<size_t>(n + pfa) * w.rb, w.rb);
+    }
+    vtq_dot_row2_avx2<TYPE, T, F32D>(w.gate + static_cast<size_t>(n) * w.rb, w.up + static_cast<size_t>(n) * w.rb,
+                                     nb, x_rot, ncols, gv, uv);
+    for (int r = 0; r < T; ++r) {
+      h[static_cast<size_t>(r) * ldh + n] = silu(static_cast<float>(gv[r])) * static_cast<float>(uv[r]);
+    }
+  }
+}
+
+template <int TYPE, int T, bool F32D>
+void down_vtq_rows_avx2(const uint8_t* down, size_t rb, int nrows, int nn, const float* h_rot, double* out, int ldo) {
+  const int nb = nn / 128;
+  const size_t chunk_bytes = static_cast<size_t>(nb) * quant::vtq::Traits<TYPE>::kBlockBytes;
+  double dv0[T], dv1[T];
+  int i = 0;
+  for (; i + 1 < nrows; i += 2) {
+    if (g_pf_down > 0 && i + g_pf_down + 1 < nrows) {
+      pf_bytes(down + static_cast<size_t>(i + g_pf_down) * rb, chunk_bytes);
+      pf_bytes(down + static_cast<size_t>(i + g_pf_down + 1) * rb, chunk_bytes);
+    }
+    vtq_dot_row2_avx2<TYPE, T, F32D>(down + static_cast<size_t>(i) * rb, down + static_cast<size_t>(i + 1) * rb,
+                                     nb, h_rot, nn, dv0, dv1);
+    for (int r = 0; r < T; ++r) {
+      out[static_cast<size_t>(r) * ldo + i] = dv0[r];
+      out[static_cast<size_t>(r) * ldo + i + 1] = dv1[r];
+    }
+  }
+  if (i < nrows) {
+    vtq_dot_row_avx2<TYPE, T, F32D>(down + static_cast<size_t>(i) * rb, nb, h_rot, nn, dv0);
+    for (int r = 0; r < T; ++r) out[static_cast<size_t>(r) * ldo + i] = dv0[r];
+  }
+}
+
+template <int TYPE>
+void gu_vtq_type_avx2(const GuWeights& w, int nn, int ncols, const float* x, int ldx, int T, float* h, int ldh, Accum accm) {
+  thread_local std::vector<float> x_rot;
+  const bool f32d = (accm == Accum::F32D);
+  for (int t0 = 0; t0 < T; t0 += 4) {
+    const int tn = T - t0 < 4 ? T - t0 : 4;
+    x_rot.resize(static_cast<size_t>(tn) * ncols);
+    vtq_prepare_x_avx2(x + static_cast<size_t>(t0) * ldx, ldx, tn, ncols, x_rot.data());
+    float* ht = h + static_cast<size_t>(t0) * ldh;
+    if (f32d) {
+      switch (tn) {
+        case 1: gu_vtq_rows_avx2<TYPE, 1, true>(w, nn, ncols, x_rot.data(), ht, ldh); break;
+        case 2: gu_vtq_rows_avx2<TYPE, 2, true>(w, nn, ncols, x_rot.data(), ht, ldh); break;
+        case 3: gu_vtq_rows_avx2<TYPE, 3, true>(w, nn, ncols, x_rot.data(), ht, ldh); break;
+        default: gu_vtq_rows_avx2<TYPE, 4, true>(w, nn, ncols, x_rot.data(), ht, ldh); break;
+      }
+    } else {
+      switch (tn) {
+        case 1: gu_vtq_rows_avx2<TYPE, 1, false>(w, nn, ncols, x_rot.data(), ht, ldh); break;
+        case 2: gu_vtq_rows_avx2<TYPE, 2, false>(w, nn, ncols, x_rot.data(), ht, ldh); break;
+        case 3: gu_vtq_rows_avx2<TYPE, 3, false>(w, nn, ncols, x_rot.data(), ht, ldh); break;
+        default: gu_vtq_rows_avx2<TYPE, 4, false>(w, nn, ncols, x_rot.data(), ht, ldh); break;
+      }
+    }
+  }
+}
+
+template <int TYPE>
+void down_vtq_type_avx2(const uint8_t* down, size_t rb, int nrows, int nn, const float* h, int ldh, int T, double* out, int ldo, Accum accm) {
+  thread_local std::vector<float> h_rot;
+  const bool f32d = (accm == Accum::F32D);
+  for (int t0 = 0; t0 < T; t0 += 4) {
+    const int tn = T - t0 < 4 ? T - t0 : 4;
+    h_rot.resize(static_cast<size_t>(tn) * nn);
+    vtq_prepare_x_avx2(h + static_cast<size_t>(t0) * ldh, ldh, tn, nn, h_rot.data());
+    double* ot = out + static_cast<size_t>(t0) * ldo;
+    if (f32d) {
+      switch (tn) {
+        case 1: down_vtq_rows_avx2<TYPE, 1, true>(down, rb, nrows, nn, h_rot.data(), ot, ldo); break;
+        case 2: down_vtq_rows_avx2<TYPE, 2, true>(down, rb, nrows, nn, h_rot.data(), ot, ldo); break;
+        case 3: down_vtq_rows_avx2<TYPE, 3, true>(down, rb, nrows, nn, h_rot.data(), ot, ldo); break;
+        default: down_vtq_rows_avx2<TYPE, 4, true>(down, rb, nrows, nn, h_rot.data(), ot, ldo); break;
+      }
+    } else {
+      switch (tn) {
+        case 1: down_vtq_rows_avx2<TYPE, 1, false>(down, rb, nrows, nn, h_rot.data(), ot, ldo); break;
+        case 2: down_vtq_rows_avx2<TYPE, 2, false>(down, rb, nrows, nn, h_rot.data(), ot, ldo); break;
+        case 3: down_vtq_rows_avx2<TYPE, 3, false>(down, rb, nrows, nn, h_rot.data(), ot, ldo); break;
+        default: down_vtq_rows_avx2<TYPE, 4, false>(down, rb, nrows, nn, h_rot.data(), ot, ldo); break;
+      }
+    }
+  }
+}
+
+void gu_vtq_avx2(const GuWeights& w, int nn, int ncols, const float* x, int ldx, int T, float* h, int ldh, Accum accm) {
+  switch (static_cast<int>(w.type)) {
+    case quant::vtq::kVTQ_T2: gu_vtq_type_avx2<quant::vtq::kVTQ_T2>(w, nn, ncols, x, ldx, T, h, ldh, accm); break;
+    case quant::vtq::kVTQ_T2P5: gu_vtq_type_avx2<quant::vtq::kVTQ_T2P5>(w, nn, ncols, x, ldx, T, h, ldh, accm); break;
+    case quant::vtq::kVTQ_T3: gu_vtq_type_avx2<quant::vtq::kVTQ_T3>(w, nn, ncols, x, ldx, T, h, ldh, accm); break;
+    case quant::vtq::kVTQ_T3P5: gu_vtq_type_avx2<quant::vtq::kVTQ_T3P5>(w, nn, ncols, x, ldx, T, h, ldh, accm); break;
+    case quant::vtq::kVTQ_T4: gu_vtq_type_avx2<quant::vtq::kVTQ_T4>(w, nn, ncols, x, ldx, T, h, ldh, accm); break;
+    case quant::vtq::kVTQ_T5: gu_vtq_type_avx2<quant::vtq::kVTQ_T5>(w, nn, ncols, x, ldx, T, h, ldh, accm); break;
+    default: gu_scalar(w, nn, ncols, x, ldx, T, h, ldh, accm); break;
+  }
+}
+
+void down_vtq_avx2(uint32_t type, const uint8_t* down, size_t rb, int nrows, int nn, const float* h, int ldh, int T, double* out, int ldo,
+                   Accum accm) {
+  switch (static_cast<int>(type)) {
+    case quant::vtq::kVTQ_T2: down_vtq_type_avx2<quant::vtq::kVTQ_T2>(down, rb, nrows, nn, h, ldh, T, out, ldo, accm); break;
+    case quant::vtq::kVTQ_T2P5: down_vtq_type_avx2<quant::vtq::kVTQ_T2P5>(down, rb, nrows, nn, h, ldh, T, out, ldo, accm); break;
+    case quant::vtq::kVTQ_T3: down_vtq_type_avx2<quant::vtq::kVTQ_T3>(down, rb, nrows, nn, h, ldh, T, out, ldo, accm); break;
+    case quant::vtq::kVTQ_T3P5: down_vtq_type_avx2<quant::vtq::kVTQ_T3P5>(down, rb, nrows, nn, h, ldh, T, out, ldo, accm); break;
+    case quant::vtq::kVTQ_T4: down_vtq_type_avx2<quant::vtq::kVTQ_T4>(down, rb, nrows, nn, h, ldh, T, out, ldo, accm); break;
+    case quant::vtq::kVTQ_T5: down_vtq_type_avx2<quant::vtq::kVTQ_T5>(down, rb, nrows, nn, h, ldh, T, out, ldo, accm); break;
     default: down_scalar(type, down, rb, nrows, nn, h, ldh, T, out, ldo, accm); break;
   }
 }
@@ -3540,7 +4023,7 @@ bool fast_gu(uint32_t t) {
       t == kQ8_0 || t == kIQ4_NL)
     return true;
 #if defined(VX_X86)
-  if (quant::fitq::is_fitq(static_cast<int>(t))) return true;
+  if (quant::fitq::is_fitq(static_cast<int>(t)) || quant::vtq::is_vtq(static_cast<int>(t))) return true;
 #endif
   if (kern::lane::is_nl3(static_cast<int>(t)) || kern::lane::is_nl4(static_cast<int>(t))) {
     static const bool nl3_en = []() {
@@ -3554,7 +4037,7 @@ bool fast_gu(uint32_t t) {
 bool fast_down(uint32_t t) {
   if (t == kIQ4_NL || t == kQ8_0 || t == kQ2_0) return true;
 #if defined(VX_X86)
-  if (quant::fitq::is_fitq(static_cast<int>(t))) return true;
+  if (quant::fitq::is_fitq(static_cast<int>(t)) || quant::vtq::is_vtq(static_cast<int>(t))) return true;
 #endif
   return false;
 }
@@ -3645,6 +4128,11 @@ void chunk_gate_up(Isa isa, const GuWeights& w, int nn, int ncols, const float* 
     gu_fitq_avx2(w, nn, ncols, x, ldx, T, h, ldh, acc);
     return;
   }
+  if ((isa == Isa::Avx512 || isa == Isa::Avx2) && !w.r4 && acc != Accum::F64 &&
+      quant::vtq::is_vtq(static_cast<int>(w.type)) && ncols > 0 && (ncols % 128 == 0)) {
+    gu_vtq_avx2(w, nn, ncols, x, ldx, T, h, ldh, acc);
+    return;
+  }
   const uint32_t bt = static_cast<uint32_t>(kern::lane::base(static_cast<int>(w.type)));
   const bool width_ok = (ncols % 256 == 0) ||
                         (!w.r4 && !kern::lane::is_lane(static_cast<int>(w.type)) &&
@@ -3680,6 +4168,11 @@ void chunk_down(Isa isa, uint32_t type, const uint8_t* down, size_t rb, int nrow
   if ((isa == Isa::Avx512 || isa == Isa::Avx2) && acc != Accum::F64 &&
       quant::fitq::is_fitq(static_cast<int>(type)) && nn > 0 && (nn % 128 == 0)) {
     down_fitq_avx2(type, down, rb, nrows, nn, h, ldh, T, out, ldo, acc);
+    return;
+  }
+  if ((isa == Isa::Avx512 || isa == Isa::Avx2) && acc != Accum::F64 &&
+      quant::vtq::is_vtq(static_cast<int>(type)) && nn > 0 && (nn % 128 == 0)) {
+    down_vtq_avx2(type, down, rb, nrows, nn, h, ldh, T, out, ldo, acc);
     return;
   }
   if ((isa == Isa::Avx512 || isa == Isa::Avx2) && nn % 32 == 0 && down_col_offset(type, nn) > 0 &&

@@ -106,6 +106,34 @@ PRESETS: Dict[str, Tuple[str, str]] = {
         "karwin7664/VX-P6-Uncensored-FITQ-5.1bpw",
         "Qwen3.8-Flash-Next FITQ 5.1bpw (flagship precision 6x16G / 3x32G V100)",
     ),
+    "flash-vtq-5.1bpw": (
+        "karwin7664/VX-P6-Uncensored-VTQ-5.1bpw",
+        "Qwen3.8-Flash-Next VTQ 5.1bpw (Volta Tensor Quant flagship, 6x16G / 3x32G V100)",
+    ),
+    "flash-vtq-4.5bpw": (
+        "karwin7664/VX-P6-Uncensored-VTQ-4.5bpw",
+        "Qwen3.8-Flash-Next VTQ 4.5bpw (high precision 80-96GB, 5-6x16G / 3x32G V100)",
+    ),
+    "flash-vtq-4.2bpw": (
+        "karwin7664/VX-P6-Uncensored-VTQ-4.2bpw",
+        "Qwen3.8-Flash-Next VTQ 4.2bpw (80GB Hybrid flagship, 5x16G / 3x32G V100)",
+    ),
+    "flash-vtq-3.7bpw": (
+        "karwin7664/VX-P6-Uncensored-VTQ-3.7bpw",
+        "Qwen3.8-Flash-Next VTQ 3.7bpw (balanced 64-80GB, 4-5x16G / 3x32G V100)",
+    ),
+    "flash-vtq-3.4bpw": (
+        "karwin7664/VX-P6-Uncensored-VTQ-3.4bpw",
+        "Qwen3.8-Flash-Next VTQ 3.4bpw (recommended 64GB flagship, 4x16G / 2x32G V100)",
+    ),
+    "flash-vtq-2.8bpw": (
+        "karwin7664/VX-P6-Uncensored-VTQ-2.8bpw",
+        "Qwen3.8-Flash-Next VTQ 2.8bpw (compact 64GB, 4x16G / 2x32G V100)",
+    ),
+    "flash-vtq-2.2bpw": (
+        "karwin7664/VX-P6-Uncensored-VTQ-2.2bpw",
+        "Qwen3.8-Flash-Next VTQ 2.2bpw (48GB all-VRAM 3x16G / 2x16G+RAM offload)",
+    ),
     "flash-nl3": (
         "karwin7664/VX-P6-Uncensored-NL3-CNY256",
         "Qwen3.8-Flash-Next NL3-CNY256 compact non-linear quant",
@@ -631,7 +659,7 @@ def verify_local_dir(out_dir: Path) -> int:
 def print_presets() -> None:
     print("Curated VoltaXceed presets (use `vx pull <preset>` or `vx pull <owner/repo>`):")
     for key, (repo, desc) in PRESETS.items():
-        print(f"  {key:<16} -> {repo:<45}  {desc}")
+        print(f"  {key:<17} -> {repo:<45}  {desc}")
 
 
 def main(argv: Optional[List[str]] = None) -> int:

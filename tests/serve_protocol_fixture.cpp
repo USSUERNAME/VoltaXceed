@@ -2,11 +2,13 @@
 #include "core/parse_util.h"
 #include "serve/backend.h"
 #include "serve/chat_template.h"
+#include "serve/cli.h"
 #include "serve/grammar.h"
 #include "serve/http_server.h"
 #include "serve/ollama.h"
 #include "serve/openai.h"
 #include "serve/sched.h"
+#include "serve/selection_opts.h"
 #include "serve/tokenizer.h"
 #include "spec/dmtp_policy.h"
 
@@ -17,6 +19,8 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -820,6 +824,175 @@ void test_parse_util_and_env_registry() {
   }
   check(seen.size() == vx::kPublicEnvVars.size() && seen.size() >= 45, "env registry populated");
   check(api_key_secret, "VX_API_KEY must be marked secret for redaction");
+
+  // Validate shared Selection builder (`vx serve` + `vx bench`) batch-invariance propagation
+  {
+    const auto s_def = vx::serve::build_serve_selection({});
+    check(!s_def.require_batch_invariance, "default selection leaves require_batch_invariance off");
+
+    const auto s_ci = vx::serve::build_serve_selection({{"check-invariance", "1"}});
+    check(s_ci.require_batch_invariance, "--check-invariance enables require_batch_invariance");
+
+    const auto s_chk = vx::serve::build_serve_selection({{"check", "1"}});
+    check(s_chk.require_batch_invariance, "--check enables require_batch_invariance");
+
+    const auto s_rep = vx::serve::build_serve_selection({{"reproducible", "1"}});
+    check(s_rep.require_batch_invariance, "--reproducible enables require_batch_invariance");
+
+    const auto s_topt = vx::serve::build_serve_selection({{"track-opt", "s2:foo=1|s3:bar=0;repro=1"}});
+    check(s_topt.require_batch_invariance, "--track-opt s3:...;repro=1 enables require_batch_invariance");
+
+    // S3 '+' merge syntax (`s3:+repro=1`), bare `repro`, last-value-wins (`repro=1;repro=0`), `VX_S3` env merge,
+    // `off=1` / `builtin_moe=1`, and `--track-off s3` suppression:
+    const std::map<std::string, std::string> plus_opts = {{"track-opt", "s3:+repro=1"}};
+    const auto s_plus = vx::serve::build_serve_selection(plus_opts);
+    check(s_plus.require_batch_invariance, "--track-opt s3:+repro=1 enables require_batch_invariance");
+    {
+      float rr_p = -1.0f, rp_p = -9.0f;
+      vx::serve::resolve_serve_relax_defaults(plus_opts, s_plus, rr_p, rp_p);
+      check(rr_p == 0.0f && rp_p < 0.0f, "--track-opt s3:+repro=1 disables default relax_r and relax_prose");
+    }
+    check(vx::serve::track_opt_requests_s3_repro("s3:+repro"), "bare s3:+repro treated as repro=1");
+    check(!vx::serve::track_opt_requests_s3_repro("s3:repro=1;repro=0"), "last-value-wins repro=1;repro=0 -> off");
+    check(vx::serve::track_opt_requests_s3_repro("s3:repro=0;repro=1"), "last-value-wins repro=0;repro=1 -> on");
+    check(vx::serve::track_opt_requests_s3_repro("s3:+cpus=0,2,4", "", "repro=1"),
+          "VX_S3=repro=1 preserved by s3:+cpus=0,2,4 merge (commas inside cpus list preserved)");
+    check(!vx::serve::track_opt_requests_s3_repro("s3:cpus=0,2,4", "", "repro=1"),
+          "non-'+' s3:cpus=0,2,4 replaces VX_S3=repro=1");
+    check(!vx::serve::track_opt_requests_s3_repro("s3:+repro=0", "", "repro=1"),
+          "s3:+repro=0 overrides VX_S3=repro=1");
+    check(!vx::serve::track_opt_requests_s3_repro("s3:+repro=1", "s5, s3"),
+          "--track-off 's5, s3' (with whitespace) disables S3 repro batch-invariance force");
+    {
+      const auto off_toks = vx::cli::parse_track_off_csv(" s5 , s3 , none , ");
+      check(off_toks.size() == 2 && off_toks[0] == "s5" && off_toks[1] == "s3",
+            "parse_track_off_csv trims whitespace and drops empty/none items");
+    }
+    check(!vx::serve::track_opt_requests_s3_repro("s3:off=1;repro=1"),
+          "s3:off=1 skips S3 and does not force batch invariance");
+    check(vx::serve::track_opt_requests_s3_repro("s3:+repro=1; off=0", "", "off=1"),
+          "s3:+repro=1; off=0 trims whitespace and overrides VX_S3=off=1");
+    check(vx::serve::track_opt_requests_s3_repro("s3:builtin_moe=1;repro=1"),
+          "s3:builtin_moe=1 still runs S3 prepare_state and honors repro=1");
+
+    // Multi-segment --track-opt parsing + relax default suppression when s3:repro=1 is in a non-first segment
+    std::map<std::string, std::string> topts;
+    vx::cli::parse_track_opts("s5:ple_ahead=0|s3:cpus=0-3;repro=1", topts);
+    check(topts["s5"] == "ple_ahead=0" && topts["s3"] == "cpus=0-3;repro=1",
+          "parse_track_opts splits '|'-separated track options");
+    check(vx::cli::track_opts_s3_repro(topts), "track_opts_s3_repro detects repro=1 in multi-segment track-opt");
+    {
+      std::map<std::string, std::string> rep_seg;
+      vx::cli::parse_track_opts("s3:+cpus=0-3|s3:+repro=1", rep_seg);
+      check(vx::cli::track_opts_s3_repro(rep_seg, "", "tier=0"),
+            "repeated s3:+...|s3:+repro=1 preserves leading '+' merge and repro=1");
+      std::map<std::string, std::string> concat_seg;
+      vx::cli::parse_track_opts("s3:cpus=0-3|s3:repro=1", concat_seg);
+      const auto resolved_concat = vx::cli::resolve_s3_opts_map(concat_seg, "");
+      check(resolved_concat.at("cpus") == "0-3" && resolved_concat.at("repro") == "1",
+            "repeated non-'+' s3 segments concatenate and preserve earlier keys");
+    }
+
+    float rr = -1.0f, rp = -9.0f;
+    const std::map<std::string, std::string> multi_topt_opts = {{"track-opt", "s5:ple_ahead=0|s3:repro=1"}};
+    const auto s_multi = vx::serve::build_serve_selection(multi_topt_opts);
+    check(s_multi.require_batch_invariance, "multi-segment s5:...|s3:repro=1 sets require_batch_invariance");
+    vx::serve::resolve_serve_relax_defaults(multi_topt_opts, s_multi, rr, rp);
+    check(rr == 0.0f && rp < 0.0f, "multi-segment s5:...|s3:repro=1 disables default relax_r and relax_prose");
+  }
+
+  // Validate `vx bench --backend mock` CLI safeguards & JSON fields (`--each-item` + `--check-invariance` rejection,
+  // `invariance_checked` / `invariance_comparisons`, `sample_token_ids`, and relative/absolute `--out` collision check).
+  {
+    auto run_bench_args = [](std::vector<std::string> args) -> int {
+      std::vector<char*> argv;
+      argv.reserve(args.size());
+      for (auto& s : args) argv.push_back(s.data());
+      return vx::serve::command("bench", static_cast<int>(argv.size()), argv.data(), nullptr);
+    };
+
+    check(run_bench_args({"vx", "bench", "--backend", "mock", "--each-item", "--check-invariance", "--n", "1",
+                          "--max-tokens", "4"}) != 0,
+          "vx bench rejects --each-item combined with --check-invariance");
+
+    namespace fs = std::filesystem;
+    const fs::path tmp_dir =
+        fs::temp_directory_path() / ("vx_serve_fixture_bench_" + std::to_string(vx::platform::now_ns()));
+    std::error_code ec;
+    fs::create_directories(tmp_dir, ec);
+    const fs::path rep_no_inv = tmp_dir / "no_inv.json";
+    const fs::path rep_with_inv = tmp_dir / "with_inv.json";
+    const fs::path rep_each = tmp_dir / "each_item.json";
+
+    // Relative vs absolute duplicate `--out` alias detection on a non-existent file (and `--set` collision check)
+    {
+      const fs::path set_a = tmp_dir / "set_a.json";
+      const fs::path set_b = tmp_dir / "set_b.json";
+      {
+        std::ofstream fa(set_a);
+        fa << R"([{"id":"p1","kind":"en","p":"hello"}])";
+        std::ofstream fb(set_b);
+        fb << R"([{"id":"p2","kind":"code","p":"world"}])";
+      }
+      const std::string two_sets = vx::platform::path_to_utf8(set_a) + ";" + vx::platform::path_to_utf8(set_b);
+      const fs::path prev_cwd = fs::current_path(ec);
+      if (!ec) {
+        fs::current_path(tmp_dir, ec);
+        if (!ec) {
+          const std::string distinct_out = "./alias_ok_a.json;" + vx::platform::path_to_utf8(tmp_dir / "alias_ok_b.json");
+          const int ok_rc = run_bench_args(
+              {"vx", "bench", "--backend", "mock", "--set", two_sets, "--n", "1", "--max-tokens", "2", "--out", distinct_out});
+          const std::string dup_out = "./alias_dup.json;" + vx::platform::path_to_utf8(tmp_dir / "alias_dup.json");
+          const int dup_rc = run_bench_args(
+              {"vx", "bench", "--backend", "mock", "--set", two_sets, "--n", "1", "--max-tokens", "2", "--out", dup_out});
+          const std::string collide_set_out = "./set_a.json;" + vx::platform::path_to_utf8(tmp_dir / "alias_ok_c.json");
+          const int collide_rc = run_bench_args({"vx", "bench", "--backend", "mock", "--set", two_sets, "--n", "1",
+                                                 "--max-tokens", "2", "--out", collide_set_out});
+          fs::current_path(prev_cwd, ec);
+          check(ok_rc == 0, "vx bench multi-set succeeds when --out paths are distinct");
+          check(dup_rc != 0, "vx bench rejects relative and absolute --out aliases to the same file");
+          check(collide_rc != 0, "vx bench rejects relative --out alias colliding with absolute --set input file");
+        }
+      }
+    }
+
+    check(run_bench_args({"vx", "bench", "--backend", "mock", "--n", "1", "--reps", "1", "--max-tokens", "6", "--out",
+                          vx::platform::path_to_utf8(rep_no_inv)}) == 0,
+          "vx bench --backend mock without --check-invariance succeeds");
+    {
+      std::ifstream f(rep_no_inv);
+      const json jr = json::parse(f);
+      check(jr["invariance_checked"] == false && jr["invariance_comparisons"] == 0 &&
+                jr["invariance_mismatches"].is_null(),
+            "non-invariance bench report records invariance_checked=false and null mismatches");
+      const auto& tids = jr["runs"][0]["requests"][0]["sample_token_ids"];
+      check(tids.is_array() && tids.size() == 6, "bench report emits sample_token_ids array");
+    }
+
+    check(run_bench_args({"vx", "bench", "--backend", "mock", "--n", "1,2", "--reps", "1", "--max-tokens", "6",
+                          "--check-invariance", "--out", vx::platform::path_to_utf8(rep_with_inv)}) == 0,
+          "vx bench --backend mock --check-invariance succeeds");
+    {
+      std::ifstream f(rep_with_inv);
+      const json jr = json::parse(f);
+      check(jr["invariance_checked"] == true && jr["invariance_comparisons"] == 3 && jr["invariance_mismatches"] == 0,
+            "invariance bench report records exact comparison count (1+2=3) and 0 mismatches");
+    }
+
+    check(run_bench_args({"vx", "bench", "--backend", "mock", "--each-item", "--reps", "1", "--max-tokens", "5",
+                          "--out", vx::platform::path_to_utf8(rep_each)}) == 0,
+          "vx bench --backend mock --each-item succeeds");
+    {
+      std::ifstream f(rep_each);
+      const json jr = json::parse(f);
+      check(jr["invariance_checked"] == false && jr["invariance_comparisons"] == 0 &&
+                jr["invariance_mismatches"].is_null(),
+            "--each-item bench report records invariance_checked=false");
+      check(jr["runs"][0]["sample_token_ids"].is_array() && jr["runs"][0]["sample_token_ids"].size() == 5,
+            "--each-item bench report emits sample_token_ids on final rep");
+    }
+    fs::remove_all(tmp_dir, ec);
+  }
 }
 
 }  // namespace

@@ -190,6 +190,11 @@ using namespace vx::kern;
               fail("spec: PLE row id {} out of range [0, {})", row_pids[h], E->ple_table_rows);
             id_dst[h] = row_pids[h];
           }
+        } else if (controller_ple_rows == static_cast<size_t>(n) && controller_ple_stride == lay.ple_stride &&
+                   controller_ple_buf.size() >= static_cast<size_t>(n) * lay.ple_stride) {
+          if (i == 0) {
+            std::memcpy(h_in + lay.ple, controller_ple_buf.data(), static_cast<size_t>(n) * lay.ple_stride);
+          }
         } else {
           ple_ids(w.ngram, h_in + lay.ple + lay.ple_stride * i, pids, pdst);
         }
@@ -358,6 +363,61 @@ using namespace vx::kern;
     for (const auto& r : requests)
       controller_tree.requests.push_back({r.first, r.count, r.n_certain, rq(r.req).base_req});
     controller_window.track_data = &controller_tree;
+    // Pre-gather Host-RAM PLE rows ONCE in parallel across the TP-EP worker pool instead of 4x redundantly on every rank!
+    // Disabled when L1 pipeline window overlap (pw_overlap / in-flight pw_x / pw_q) is active so successor windows
+    // launched directly via pw_begin never observe a previous window's cached controller_ple_buf.
+    bool did_shared_ple = false;
+    if (pipeline && controller_stages.size() > 1 && !pw_overlap() && pw_x < 0 && pw_q.empty()) {
+      const size_t tb = pipeline->tp_begin();
+      Impl* s0 = (tb < controller_stages.size()) ? controller_stages[tb] : nullptr;
+      if (s0 && s0->E && s0->E->ple_layer >= 0 && s0->E->d_ple_tab == nullptr && !s0->E->ple_reader && s0->E->ple_tab != nullptr) {
+        const size_t nr = rows.size();
+        const size_t pstride = s0->lay.ple_stride;
+        controller_ple_buf.resize(nr * pstride);
+        const size_t nw = controller_stages.size() - tb;
+        if (nr >= 16 && nw > 1) {
+          pipeline->tp_run([&](size_t k) {
+            const size_t rank = k - tb;
+            const size_t r0 = (nr * rank) / nw;
+            const size_t r1 = (nr * (rank + 1)) / nw;
+            if (r0 >= r1) return;
+            std::vector<int64_t> loc_ids;
+            std::vector<uint8_t*> loc_dst;
+            loc_ids.reserve((r1 - r0) * static_cast<size_t>(s0->E->ple_rows));
+            loc_dst.reserve((r1 - r0) * static_cast<size_t>(s0->E->ple_rows));
+            for (size_t ri = r0; ri < r1; ++ri) {
+              s0->ple_ids(rows[ri].ngram, controller_ple_buf.data() + ri * pstride, loc_ids, loc_dst);
+            }
+            s0->E->ple_gather(loc_ids, loc_dst);
+          });
+        } else {
+          std::vector<int64_t> loc_ids;
+          std::vector<uint8_t*> loc_dst;
+          loc_ids.reserve(nr * static_cast<size_t>(s0->E->ple_rows));
+          loc_dst.reserve(nr * static_cast<size_t>(s0->E->ple_rows));
+          for (size_t ri = 0; ri < nr; ++ri) {
+            s0->ple_ids(rows[ri].ngram, controller_ple_buf.data() + ri * pstride, loc_ids, loc_dst);
+          }
+          s0->E->ple_gather(loc_ids, loc_dst);
+        }
+        for (size_t k = tb; k < controller_stages.size(); ++k) {
+          Impl* sk = controller_stages[k];
+          if (!sk || !sk->E || sk->E->ple_layer < 0 || sk->lay.ple_stride != pstride) continue;
+          if (sk != this) {
+            sk->controller_ple_buf.resize(nr * pstride);
+            std::memcpy(sk->controller_ple_buf.data(), controller_ple_buf.data(), nr * pstride);
+          }
+          sk->controller_ple_rows = nr;
+          sk->controller_ple_stride = pstride;
+        }
+        did_shared_ple = true;
+      }
+    }
+    if (!did_shared_ple && pipeline) {
+      for (auto* sk : controller_stages) {
+        if (sk) sk->controller_ple_rows = 0;
+      }
+    }
     if (ple_ahead_on()) {
       if (ple_engine()) {
         std::vector<int64_t> ids;
@@ -1876,6 +1936,11 @@ using namespace vx::kern;
     const auto start = std::chrono::steady_clock::now();
     gpu::StepOut out;
     if (pw_x >= 0) {  // the successor accepted at the last commit: its earlier stages ran, its last stage is running
+      if (pipeline) {
+        for (auto* sk : controller_stages) {
+          if (sk) sk->controller_ple_rows = 0;
+        }
+      }
       PwWin& x = pw_win[pw_x];
       if (x.fresh || !pw_same(x) || !x.begun[N - 1]) fail("l1: the window to verify is not the accepted successor");
       pw_end(pw_x, N - 1, &out);
@@ -1968,7 +2033,7 @@ using namespace vx::kern;
     main_last_R = R;
     main_logits_deferred = (E && E->tp_dense_active && vx_s7_opt_on() &&
         E->cfg.sel.mode != kern::Mode::Exact && !E->cfg.sel.require_batch_invariance &&
-        R <= 128 && gpu::s7track::tp_main_argmax_supported(*E));
+        R <= gpu::s7track::kTop1RowsCap && gpu::s7track::tp_main_argmax_supported(*E));
     if (out.next.size() != static_cast<size_t>(n_rows)) fail("spec: incomplete pipeline output");
     std::copy(out.next.begin(), out.next.end(), h_out);
     std::fill(h_pruned, h_pruned + R, 0);
@@ -2749,7 +2814,7 @@ using namespace vx::kern;
       main_last_R = R;
       main_logits_deferred = (E && E->tp_dense_active && vx_s7_opt_on() &&
           E->cfg.sel.mode != kern::Mode::Exact && !E->cfg.sel.require_batch_invariance &&
-          R <= 128 && gpu::s7track::tp_main_argmax_supported(*E));
+          R <= gpu::s7track::kTop1RowsCap && gpu::s7track::tp_main_argmax_supported(*E));
       if (result.next.size() != static_cast<size_t>(n_rows)) fail("spec: incomplete pipeline output");
       std::copy(result.next.begin(), result.next.end(), h_out);
       std::fill(h_pruned, h_pruned + R, 0);

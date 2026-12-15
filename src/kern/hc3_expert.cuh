@@ -1304,7 +1304,7 @@ inline constexpr int D2_ITEMS = 20, D2_RPW = 8, D2_RPB = 64;
 }
 
 // ---- ours: the cell -> group table and the window rows' q8_1 activations in one launch
-inline constexpr int kMaxCells = 1536;  // 6 passes of 256 (supports Flash-Next 10 experts/tok * 128 rows = 1280 cells)
+inline constexpr int kMaxCells = 5120;  // 20 passes of 256 (supports 512 rows * 8..10 experts/tok = 4096..5120 cells)
 struct Groups {
   int32_t n_groups, n_entries;
   unsigned long long grp_ptr[kMaxCells];
@@ -1312,7 +1312,7 @@ struct Groups {
   int32_t ent_tok[kMaxCells], ent_dst[kMaxCells];
   int32_t cell_ent[kMaxCells];  // tail fuse: cell t -> entry e (ent_dst[e] == t), -1 if inactive
   int32_t frp_cnt[512];
-  int32_t frp_loc[160];
+  int32_t frp_loc[kMaxCells];
   uint64_t frp_ptr[512];
   unsigned frp_done;
 };
@@ -1330,28 +1330,26 @@ struct Groups {
     return;
   }
   constexpr int kPasses = kMaxCells / 256;
-  __shared__ uint64_t p[kMaxCells];
   __shared__ int s_start[kMaxCells], s_gi[kMaxCells];
   __shared__ int nb[kMaxCells / 32], nc[kMaxCells / 32];
   const int tid = int(threadIdx.x), lane = tid & 31;
   const int n_rows = hdr->n_rows;
   const int c_lim = cells < kMaxCells ? (cells > 0 ? cells : 0) : kMaxCells;
-  for (int t = tid; t < c_lim; t += 256) {
-    p[t] = (t / n_used < n_rows) ? cell_ptr[t] : 0ull;  // 0: no cell / padding row / CPU lane
-  }
-  __syncthreads();
+  auto ld_p = [&](int idx) -> uint64_t {
+    return (idx / n_used < n_rows) ? __ldg(&cell_ptr[idx]) : 0ull;
+  };
   uint64_t me_p[kPasses];
   int k_p[kPasses], lead_p[kPasses];
   bool head_p[kPasses];
-#pragma unroll
+#pragma unroll 1
   for (int pass = 0; pass < kPasses; ++pass) {
     const int t = pass * 256 + tid, w = t >> 5;
-    const uint64_t me = (t < c_lim) ? p[t] : 0ull;
+    const uint64_t me = (t < c_lim) ? ld_p(t) : 0ull;
     int k = 0, cnt = 0, lead = t;
     if (me) {
-#pragma unroll 8
+#pragma unroll 4
       for (int c = 0; c < c_lim; ++c) {
-        const bool eq = (p[c] == me);
+        const bool eq = (ld_p(c) == me);
         k += (eq && c < t);
         cnt += eq;
         lead = (eq && c < lead) ? c : lead;
@@ -2129,7 +2127,7 @@ __global__ void __launch_bounds__(128, 4) fused_rp_v2_kernel(
   const int c_lim = cells < kMaxCells ? cells : kMaxCells;
   const int active_c = n_rows * K;
   for (int c = tid; c < c_lim; c += 128) {
-    const int le_id = (c < active_c && c < 160) ? __ldcg(&G->frp_loc[c]) : -1;
+    const int le_id = (c < active_c && c < kMaxCells) ? __ldcg(&G->frp_loc[c]) : -1;
     if (le_id >= 0) {
       const int e = atomicAdd(&s_off[le_id], 1);
       G->ent_tok[e] = c / K;
@@ -2150,7 +2148,7 @@ inline int fused_rp_gum(int gu_type, int down_type, const Dims& d, int cells, in
   }();
   const bool e_ok = (d.n_expert > 0 && d.n_expert <= 512 && (d.n_expert % 4) == 0);
   const bool k_ok = (d.n_used == 10 || d.n_used == 8);
-  if (!all_vram || !av_q8 || !e_ok || !k_ok || cells <= 0 || cells > 160) return 0;
+  if (!all_vram || !av_q8 || !e_ok || !k_ok || cells <= 0 || cells > kMaxCells) return 0;
   if (!serves(gu_type, d, cells, layer)) return 0;
   const Knobs& K = knobs();
   const int gsel = K.gu_set ? K.gu : 1;
@@ -2183,7 +2181,7 @@ inline void launch_fused_route_prep(
     bool two_limb = false, const uint8_t* shg_w = nullptr, int shg_type = T_F32, bool vtq_x = false) {
   const bool rot_x = fitq_x || vtq_x;
   const int cells = R * d.n_used;
-  if (R <= 0 || R > 16 || cells > 160 || ep_n <= 0 || ep_n > 512 || (d.n_used != 10 && d.n_used != 8))
+  if (R <= 0 || cells > kMaxCells || ep_n <= 0 || ep_n > 512 || (d.n_used != 10 && d.n_used != 8))
     vx::fail("hc3: launch_fused_route_prep out of range (R={}, cells={}, ep_n={}, K={})", R, cells, ep_n, d.n_used);
   const unsigned x_blks = rot_x
                               ? static_cast<unsigned>((static_cast<int64_t>(R) * (d.H / 128) + 3) / 4)
@@ -2361,13 +2359,6 @@ inline void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, co
     else
       h_q8_1_entries_kernel<<<sw_blocks, 256, 0, s>>>(hbuf, G->grp_start, &G->n_groups, G->ent_dst, d.ff, sc.hq);
   } else {
-#if defined(CX_ARCH_PACK_VOLTA)
-    if (gu_type == T_VTQ_T5 && fitq_sp_gu && rows >= 3 && rows <= 16 && L.n_ff == 512 &&
-        L.n_embd == 2048 && vtq_k::direct_mode(false)) {
-      vtq_k::launch_direct<false>(vtq_k::direct_mode(false), cells, s, G->grp_ptr, G->grp_start,
-          &G->n_groups, G->ent_tok, reinterpret_cast<const vtq_k::VtqAct128*>(sc.xq), L.up_off, sc.gate, sc.up);
-    } else
-#endif
     switch (gu_type) {
 #define X(T) case T: launch_gulop<T>(gum, nb, s, G, sc, L, K.guw, use_imma); break;
       X(12) X(16) X(17) X(18) X(21) X(22) X(23)
@@ -2398,6 +2389,15 @@ inline void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, co
     break;
       XFQG(T_FITQ_T2) XFQG(T_FITQ_T2P5) XFQG(T_FITQ_T3) XFQG(T_FITQ_T3P5) XFQG(T_FITQ_T4) XFQG(T_FITQ_T5)
 #undef XFQG
+#if defined(CX_ARCH_PACK_VOLTA)
+#define XVQG_DIRECT(T)                                                                                               \
+      else if ((L.n_embd % 128) == 0 && vtq_k::direct_mode(false))                                                   \
+        vtq_k::launch_direct<T, false>(vtq_k::direct_mode(false), cells, L.n_embd, L.n_ff, s, G->grp_ptr,            \
+                                       G->grp_start, &G->n_groups, G->ent_tok,                                       \
+                                       reinterpret_cast<const vtq_k::VtqAct128*>(sc.xq), L.up_off, sc.gate, sc.up);
+#else
+#define XVQG_DIRECT(T)
+#endif
 #define XVQG(T)                                                                                                      \
   case T:                                                                                                            \
     if (fitq_sp_gu && ((L.n_ff % 8) == 0)) {                                                                         \
@@ -2405,6 +2405,7 @@ inline void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, co
         vtq_k::vtq_hc3_gulop_sk4_r1_kernel<T><<<static_cast<unsigned>(3 * sms), 256, 0, s>>>(                        \
             G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok,                                                      \
             reinterpret_cast<const vtq_k::VtqAct128*>(sc.xq), L.up_off, L.n_ff, L.n_embd, sc.gate, sc.up);           \
+      XVQG_DIRECT(T)                                                                                                 \
       else                                                                                                           \
         vtq_k::vtq_hc3_gulop_qp_kernel<T><<<static_cast<unsigned>(3 * sms), 256, 0, s>>>(                            \
             G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok,                                                      \
@@ -2416,6 +2417,7 @@ inline void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, co
     break;
       XVQG(T_VTQ_T2) XVQG(T_VTQ_T2P5) XVQG(T_VTQ_T3) XVQG(T_VTQ_T3P5) XVQG(T_VTQ_T4) XVQG(T_VTQ_T5)
 #undef XVQG
+#undef XVQG_DIRECT
       default: vx::fail("hc3::launch: no gulop kernel for ggml type {}", gu_type);
     }
   }
@@ -2517,14 +2519,25 @@ inline void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, co
       vtq_k::vtq_hc3_swiglu_entries_kernel<<<sw_grid, 256, 0, s>>>(
           sc.gate, sc.up, G->grp_start, &G->n_groups, d.ff, reinterpret_cast<vtq_k::VtqAct128*>(sc.hq));
     }
+#if defined(CX_ARCH_PACK_VOLTA)
+    if (fitq_sp_dn && ((d.H % 8) == 0) && ((d.ff % 128) == 0) && vtq_k::direct_mode(true)) {
+      const int dm = vtq_k::direct_mode(true);
+      switch (down_type) {
+#define XVQD_DIR(T)                                                                                                  \
+  case T:                                                                                                            \
+    vtq_k::launch_direct<T, true>(dm, cells, L.n_embd, L.n_ff, s, G->grp_ptr, G->grp_start, &G->n_groups,            \
+                                  G->ent_dst, reinterpret_cast<const vtq_k::VtqAct128*>(sc.hq), L.down_off,          \
+                                  dbuf, nullptr);                                                                    \
+    break;
+        XVQD_DIR(T_VTQ_T2) XVQD_DIR(T_VTQ_T2P5) XVQD_DIR(T_VTQ_T3)
+        XVQD_DIR(T_VTQ_T3P5) XVQD_DIR(T_VTQ_T4) XVQD_DIR(T_VTQ_T5)
+#undef XVQD_DIR
+        default: break;
+      }
+    } else
+#endif
     if (fitq_sp_dn && ((d.H % 8) == 0) && d.ff == 512) {
       const dim3 vdn_grid(static_cast<unsigned>((d.H + 31) / 32), dn_gy);
-#if defined(CX_ARCH_PACK_VOLTA)
-      if (down_type == T_VTQ_T5 && rows >= 3 && rows <= 16 && L.n_embd == 2048 && vtq_k::direct_mode(true)) {
-        vtq_k::launch_direct<true>(vtq_k::direct_mode(true), cells, s, G->grp_ptr, G->grp_start,
-            &G->n_groups, G->ent_dst, reinterpret_cast<const vtq_k::VtqAct128*>(sc.hq), L.down_off, dbuf, nullptr);
-      } else
-#endif
       switch (down_type) {
 #define XVQD4(T)                                                                                                            \
   case T:                                                                                                                   \

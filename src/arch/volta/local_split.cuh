@@ -133,12 +133,14 @@ template <bool PACKED>
 inline bool try_local_split(const GemvArgs& a, int np, int splits, int slot, cudaStream_t st) {
   static const int enabled = [] {
     const char* v = std::getenv("VX_VTQ_LOCAL_SPLIT");
-    return v ? std::atoi(v) : 0;
+    return (v && *v) ? std::atoi(v) : 3;
   }();
-  if (!(enabled & (PACKED ? 1 : 2)) || splits != 4 || a.ncols % 512 || a.ncols < 512 ||
-      (PACKED && np < 4 && a.ncols % 1024) || a.total_rows <= 0 || (a.total_rows % 8)) return false;
+  if (!(enabled & (PACKED ? 1 : 2)) || splits != 4 || a.rows < 1 || a.rows > 4 * np ||
+      a.ncols % 512 || a.ncols < 512 || (PACKED && np < 4 && a.ncols % 1024) ||
+      a.total_rows <= 0 || (a.total_rows % 8)) return false;
   for (int i = 0; i < a.nseg; ++i)
-    if ((a.seg[i].rows % 8) || (a.seg[i].row_bytes % (PACKED ? 16 : 4))) return false;
+    if ((a.seg[i].rows % 8) || (a.seg[i].row_bytes % (PACKED ? 16 : 4)) ||
+        (reinterpret_cast<uintptr_t>(a.seg[i].w) & (PACKED ? 15u : 3u))) return false;
   const int grid = a.total_rows / 8;
   if (np == 4) local_split_q8_kernel<PACKED, 4><<<grid, 128, 0, st>>>(a, slot);
   else if (np == 2) local_split_q8_kernel<PACKED, 2><<<grid, 128, 0, st>>>(a, slot);
