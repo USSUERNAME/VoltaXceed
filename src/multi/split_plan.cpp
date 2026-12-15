@@ -1136,6 +1136,21 @@ void configure_startup_budget(PlanIn& in, const gguf::ModelFiles& mf, const mode
   in.startup_budget = std::move(budget);
 }
 
+void apply_stage_expert_vram_caps(PlanIn& in, const std::string& stage_vram_slash_list) {
+  const auto vram_caps = split_str(stage_vram_slash_list, '/');
+  const bool s3_track_override = in.startup_budget.has_value() && in.startup_budget->expert_vram_track_override;
+  for (size_t k = 0; k < vram_caps.size() && k < in.cards.size(); ++k) {
+    if (!vram_caps[k].empty()) {
+      const double cap = parse_double_strict(vram_caps[k], "--stage-expert-vram-gb");
+      if (cap > 1e6) fail("s7: invalid per-stage expert VRAM cap");
+      if (cap >= 0.0) {
+        if (k < in.tp_ep_expert_vram_caps_gb.size()) in.tp_ep_expert_vram_caps_gb[k] = cap;
+        if (!s3_track_override && k < in.expert_vram_caps_gb.size()) in.expert_vram_caps_gb[k] = cap;
+      }
+    }
+  }
+}
+
 PlanOut plan_split(const PlanIn& in, const std::vector<int>& order) {
   const uint64_t t0_ns = platform::now_ns();
   // 2-Pass Lexicographic Full-Load-First DP:
@@ -2658,15 +2673,7 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
     in.topo_pairs = mtopo.pairs;
     in.parallel_mode = req_pm;
     configure_startup_budget(in, mf, mb, o, &pc.base);
-    const auto vram_caps = split_str(get("stage-expert-vram-gb", ""), '/');
-    for (size_t k = 0; k < vram_caps.size() && k < in.cards.size(); ++k)
-      if (!vram_caps[k].empty()) {
-        const double cap = parse_double_strict(vram_caps[k], "--stage-expert-vram-gb");
-        if (cap > 1e6)
-          fail("s7: invalid per-stage expert VRAM cap");
-        if (k < in.tp_ep_expert_vram_caps_gb.size()) in.tp_ep_expert_vram_caps_gb[k] = cap;
-        if (!in.startup_budget->expert_vram_track_override) in.expert_vram_caps_gb[k] = cap;
-      }
+    apply_stage_expert_vram_caps(in, get("stage-expert-vram-gb", ""));
     if (spec_cfg) measure_spec_ranges(in, mf, mb, pc.base, *spec_cfg);
     const bool is_auto_stages =
         get("stages", "") == "auto" && cpus.empty() && lcpus.empty() && vram.empty() && stage_ram.empty();

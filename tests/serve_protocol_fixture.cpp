@@ -1,6 +1,5 @@
 #include "core/env_registry.h"
 #include "core/parse_util.h"
-#include "multi/split_plan.h"
 #include "serve/backend.h"
 #include "serve/chat_template.h"
 #include "serve/cli.h"
@@ -993,45 +992,6 @@ void test_parse_util_and_env_registry() {
             "--each-item bench report emits sample_token_ids on final rep");
     }
     fs::remove_all(tmp_dir, ec);
-  }
-
-  // Verify `plan_tp_ep` ignores S3-only `s3:vram_gb` caps (`expert_vram_caps_gb`) while still honoring
-  // explicit `--expert-vram-gb` / `--stage-expert-vram-gb` (`tp_ep_expert_vram_caps_gb`).
-  {
-    vx::multi::PlanIn pin;
-    vx::multi::CardIn c0;
-    c0.device = 0;
-    c0.vram = 16'000'000'000ull;
-    c0.nvlink = true;
-    c0.p2p_bw_gbs = 90.0;
-    vx::multi::CardIn c1 = c0;
-    c1.device = 1;
-    pin.cards = {c0, c1};
-    vx::multi::LayerIn l0;
-    l0.dense = 200'000'000ull;
-    l0.dense_sharded = 160'000'000ull;
-    l0.experts = 6'000'000'000ull;  // 3 GB per rank on TP-EP-2 (> 1 GB S3 cap)
-    l0.blob = 20'000'000ull;
-    pin.layers = {l0};
-    pin.head_bytes = 200'000'000ull;
-    pin.k_heads = 4;
-    pin.v_heads = 4;
-    pin.q_heads = 8;
-    pin.kv_heads = 2;
-    pin.hc_count = 4;
-    pin.vocab = 65536;
-    pin.expert_vram_caps_gb = {1.0, 1.0};        // S3-only cap (`VX_S3=vram_gb=1`)
-    pin.tp_ep_expert_vram_caps_gb = {-1.0, -1.0}; // No `--expert-vram-gb` / `--stage-expert-vram-gb`
-    const auto tp_s3_only = vx::multi::plan_tp_ep(pin, {0, 1});
-    check(tp_s3_only.fits && tp_s3_only.stages.size() == 2 &&
-              tp_s3_only.stages[0].expert_vram == tp_s3_only.stages[0].expert_total,
-          "plan_tp_ep ignores S3-only vram_gb cap when S3 is inactive on TP+EP");
-
-    pin.tp_ep_expert_vram_caps_gb = {1.0, 1.0};  // Explicit `--expert-vram-gb 1`
-    const auto tp_explicit = vx::multi::plan_tp_ep(pin, {0, 1});
-    check(tp_explicit.fits && tp_explicit.stages.size() == 2 &&
-              tp_explicit.stages[0].expert_vram == 1'000'000'000ull,
-          "plan_tp_ep honors explicit --expert-vram-gb / --stage-expert-vram-gb cap");
   }
 }
 

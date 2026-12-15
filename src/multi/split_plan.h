@@ -144,6 +144,8 @@ PlanIn plan_input(const gguf::ModelFiles& mf, const model::ModelBinding& mb, con
 // Existing host/CLI budgets -> existing classify/evaluate inputs. No subset enumeration or ranking here.
 void configure_startup_budget(PlanIn&, const gguf::ModelFiles&, const model::ModelBinding&,
                               const std::map<std::string, std::string>& options, const gpu::Config* base = nullptr);
+// Applies `/`-separated `--stage-expert-vram-gb` overrides (`>= 0` overrides per card; `< 0` inherits global cap).
+void apply_stage_expert_vram_caps(PlanIn& in, const std::string& stage_vram_slash_list);
 // The best split over the cards in this order (each card one stage, every card at least one layer; caps at NL stages if K > NL).
 PlanOut plan_split(const PlanIn& in, const std::vector<int>& order);
 // Replicated-dense + sharded-routed-expert TP+EP plan across `order` over layers [layer_begin, layer_end).
