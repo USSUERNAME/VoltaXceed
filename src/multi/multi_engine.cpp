@@ -286,7 +286,20 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
         if (cfg_.stages[k].spec_stage == cfg_.stages[j].spec_stage) fail("s7: stages {} and {} share S2 scratch", j, k);
     }
   }
-  const auto s3o = cfg_.base.track_opts.count("s3") ? parse_opts(cfg_.base.track_opts.at("s3")) : std::map<std::string, std::string>{};
+  const auto s3o = [&]() -> std::map<std::string, std::string> {
+    const auto env_opt = platform::env_utf8("VX_S3");
+    const std::string env_s = env_opt ? *env_opt : std::string();
+    std::string src;
+    if (const auto it = cfg_.base.track_opts.find("s3"); it != cfg_.base.track_opts.end()) {
+      if (!it->second.empty() && it->second[0] == '+')
+        src = (!env_s.empty() ? env_s + ";" : std::string()) + it->second.substr(1);
+      else
+        src = it->second;
+    } else if (!env_s.empty()) {
+      src = env_s;
+    }
+    return src.empty() ? std::map<std::string, std::string>{} : parse_opts(src);
+  }();
   // Reject invalid global per-layer top-k rows/stage partitions before any GPU probe or engine allocation.
   const auto topk_it = s3o.find("topk");
   const auto stage_topk = (all_tp_ep || topk_it == s3o.end())
