@@ -3,7 +3,7 @@
 
 > **Flagship Model**: `Qwen4-35B-A3B-KO` **`VTQ-5.1bpw`** (`100% ALL-VRAM` experts, `0 B` PCIe offload, `--max-tokens 256` fixed)  
 > **Single-Stream (`C = 1`) Peak (`VTQ-5.1bpw`)**: **`1,002.26 tok/s`** (`Median 1,002.20 tok/s`, 3/3 consecutive measured reps `[1,002.26, 1,001.15, 1,002.20] tok/s`, `E[τ] = 11.59`, `TTFT = 62.0 ms`)  
-> **100% Strict Lossless (`C = 1`, `--no-relax`, 1:1 `sample_token_ids` parity vs `--draft 0` target)**: **`886.28 tok/s`** (`EN Code`, `E[τ] = 8.32`) · **`872.72 tok/s`** (`KO Structured`, `E[τ] = 9.11`)  
+> **100% Strict Lossless (`C = 1`, `--no-relax`, 1:1 `sample_token_ids` parity vs `--draft 0` target)**: **`886.28 tok/s`** (`EN Code`, `E[τ] = 8.32`) · **`872.72 tok/s`** (`KO Structured`, `E[τ] = 9.11`)
 > **`T = 0.7` Strict Lossless Sampling (`C = 1`, `--no-relax`)**: **`804.50 tok/s`** (`KO Structured`, `E[τ] = 9.33`) · **`768.62 tok/s`** (`EN Structured`) · **`763.28 tok/s`** (`EN Code`)  
 > **Pure Prefill (`vx-prefill`, `4× V100 TP-EP-4`, `--opt-in pf_hi`)**: **`10,148.6 tok/s`** (`4K`, `0.404 s`) · **`8,699.7 tok/s`** (`16K`, `1.883 s`) · **`8,537.0 tok/s`** (`32K`, `3.838 s`, `H2D = 0 B`)
 

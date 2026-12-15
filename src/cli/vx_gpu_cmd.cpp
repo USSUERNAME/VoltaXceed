@@ -672,7 +672,7 @@ gpu::Config run_config(const Opt& o, size_t slots, size_t ctx_default) {
     if (c.sel.mode != kern::Mode::Default && dis != "none" && !c.sel.has_disable("*/dense2", false)) {
       c.sel.disable.emplace_back("*/dense2");
     }
-    if (has(o, "track-off")) c.tracks_off = split(get(o, "track-off"), ',');
+    if (has(o, "track-off")) c.tracks_off = cli::parse_track_off_csv(get(o, "track-off"));
     if (has(o, "track-opt") && !cli::trim_ascii(get(o, "track-opt")).empty()) {
       cli::parse_track_opts(get(o, "track-opt"), c.track_opts);
     }

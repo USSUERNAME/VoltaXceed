@@ -1107,30 +1107,7 @@ struct Engine::Impl {
   }
 
   std::map<std::string, std::string> parse_s3_opts() const {
-    std::map<std::string, std::string> m;
-    const auto it = cfg.track_opts.find("s3");
-    const auto env_opt = platform::env_utf8("VX_S3");
-    const std::string env_s = env_opt ? *env_opt : std::string();
-    std::string src;
-    if (it != cfg.track_opts.end()) {
-      if (!it->second.empty() && it->second[0] == '+')
-        src = (!env_s.empty() ? env_s + ";" : std::string()) + it->second.substr(1);
-      else
-        src = it->second;
-    } else if (!env_s.empty()) {
-      src = env_s;
-    }
-    if (src.empty()) return m;
-    std::stringstream ss(src);
-    std::string kv;
-    while (std::getline(ss, kv, ';')) {
-      const std::string_view t = cli::trim_ascii(kv);
-      if (t.empty()) continue;
-      const size_t q = t.find('=');
-      if (q == std::string_view::npos) m[std::string(t)] = "1";
-      else m[std::string(cli::trim_ascii(t.substr(0, q)))] = std::string(cli::trim_ascii(t.substr(q + 1)));
-    }
-    return m;
+    return cli::resolve_s3_opts_map(cfg.track_opts);
   }
 
   // ---- load -------------------------------------------------------------------------------------------------------
@@ -1194,11 +1171,9 @@ struct Engine::Impl {
       const bool s3_on = std::find(cfg.tracks_off.begin(), cfg.tracks_off.end(), "s3") == cfg.tracks_off.end();
       const auto options = parse_s3_opts();
       const auto r = options.find("repro");
-      const auto off_it = options.find("off");
-      const auto bm_it = options.find("builtin_moe");
-      const bool s3_skip = (off_it != options.end() && off_it->second != "0" && off_it->second != "false") ||
-                           (bm_it != options.end() && bm_it->second != "0" && bm_it->second != "false");
-      if (s3_on && !s3_skip && r != options.end() && r->second == "1") cfg.sel.require_batch_invariance = true;
+      if (s3_on && !cli::s3_opts_is_off(options) && r != options.end() && r->second == "1") {
+        cfg.sel.require_batch_invariance = true;
+      }
       double ram_gb = cfg.expert_ram_gb;
       if (const auto rg = options.find("ram_gb"); rg != options.end()) ram_gb = std::stod(rg->second);
       double vram_cap_gb = cfg.expert_vram_gb;
@@ -2474,11 +2449,7 @@ struct Engine::Impl {
     const char* no_s1_stg = std::getenv("VX_NO_S1_STAGING");
     const bool s3_active = std::find(cfg.tracks_off.begin(), cfg.tracks_off.end(), "s3") == cfg.tracks_off.end();
     const auto s3_opts = parse_s3_opts();
-    const auto s3_flag_on = [&](const char* k) {
-      const auto it = s3_opts.find(k);
-      return it != s3_opts.end() && it->second != "0" && it->second != "false";
-    };
-    const bool s3_skipped = s3_flag_on("off") || s3_flag_on("builtin_moe");
+    const bool s3_skipped = cli::s3_opts_is_off(s3_opts) || cli::s3_opts_is_builtin_moe(s3_opts);
     if (((!no_s1_stg || no_s1_stg[0] != '0') && s3_active && !s3_skipped) || cfg.ep_world > 1) {
       staging = nullptr;
       staging_bytes = 0;

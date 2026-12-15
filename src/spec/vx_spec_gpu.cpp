@@ -470,7 +470,7 @@ Setup setup(const Opt& o, size_t longest, int gen, int n_prompts) {
   c.sel.disable = kern::split_selection_csv(get(o, "disable", c.sel.mode == kern::Mode::Default ? "none" : "*/dense2"), "--disable");
   // S3's stage off by default when S1 check runs; in pure --no-s1 Default-mode runs, enable all tracks ("none") by default
   const std::string dflt_track_off = (has(o, "no-s1") && c.sel.mode == kern::Mode::Default && !c.sel.verify) ? "none" : "s3";
-  if (get(o, "track-off", dflt_track_off) != "none") c.tracks_off = split(get(o, "track-off", dflt_track_off), ',');
+  c.tracks_off = cli::parse_track_off_csv(get(o, "track-off", dflt_track_off));
   // --track-opt NAME:k=v;k=v (as vx run): e.g. s3:cpus=2-7 keeps S3's CPU lane on the cores this run was given
   if (has(o, "track-opt") && !cli::trim_ascii(get(o, "track-opt")).empty()) {
     cli::parse_track_opts(get(o, "track-opt"), c.track_opts);

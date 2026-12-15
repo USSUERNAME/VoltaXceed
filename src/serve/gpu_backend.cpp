@@ -429,7 +429,7 @@ class GpuBackend final : public Backend {
       if (!has_kv_opt && dis_fp16) c.kv_mode = KvMode::F32;
     }
     const std::string track_off = get(eff_opts, "track-off", "none");
-    if (track_off != "none" && !track_off.empty()) c.tracks_off = split(track_off, ',');
+    c.tracks_off = cli::parse_track_off_csv(track_off);
     kern::validate_selection_options(c.sel);
     kern::validate_lossy_env_gates(
         c.sel, c.prefill_allowed && std::find(c.tracks_off.begin(), c.tracks_off.end(), "s4") == c.tracks_off.end());

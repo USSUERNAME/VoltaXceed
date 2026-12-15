@@ -255,14 +255,8 @@ kern::Selection parse_selection(const Args& a) {
 
 bool cli_prefill_allowed(const Args& a) {
   if (a.get("no-prefill", "0") != "0") return false;
-  const std::string track_off = a.get("track-off", "none");
-  if (track_off != "none" && !track_off.empty()) {
-    std::stringstream ss(track_off);
-    std::string t;
-    while (std::getline(ss, t, ','))
-      if (t == "s4") return false;
-  }
-  return true;
+  const auto off = cli::parse_track_off_csv(a.get("track-off", "none"));
+  return std::find(off.begin(), off.end(), "s4") == off.end();
 }
 
 KvMode resolve_cli_kv_mode(const Args& a, std::string_view mode_str) {
@@ -2326,7 +2320,7 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
         cur_has_n = true;
       }
     }
-    if (!sp.empty()) a_set.opt["set"] = sp;
+    a_set.opt["set"] = sp;
     if (set_specs.size() > 1) std::printf("\n=== [Set %zu/%zu] %s ===\n", set_idx + 1, set_specs.size(), sp.c_str());
   }
   const auto items = load_set(a_set, m);

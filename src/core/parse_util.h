@@ -1,5 +1,6 @@
 #pragma once
 // Shared strict CLI argument parsing utilities used across vx, vx-serve, and vx-spec.
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstddef>
@@ -8,6 +9,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "core/error.h"
 #include "platform/platform.h"
@@ -88,8 +90,8 @@ inline double parse_strict_double(std::string_view raw, std::string_view label) 
 }
 
 // Parses '|'-separated `--track-opt NAME:key=value;...[|NAME2:...]` segments into `out`.
-// For repeated segments of the same track: a leading '+' appends onto the prior segment (`+k=v`),
-// whereas a segment without '+' replaces the prior segment (matching `vx run` last-segment-wins semantics).
+// Repeated segments for the same track name are concatenated with ';' while preserving a leading '+' env-merge prefix
+// from the first segment and stripping any inner '+' prefix on subsequent segments.
 inline void parse_track_opts(std::string_view raw, std::map<std::string, std::string>& out) {
   const std::string_view trimmed = trim_ascii(raw);
   if (trimmed.empty()) return;
@@ -107,82 +109,117 @@ inline void parse_track_opts(std::string_view raw, std::map<std::string, std::st
     if (name.empty()) fail("--track-opt {}: expected NAME:key=value;...", seg);
     const std::string body(trim_ascii(seg.substr(colon + 1)));
     auto it = out.find(name);
-    if (it == out.end()) {
+    if (it == out.end() || it->second.empty()) {
       out[name] = body;
-    } else if (!body.empty() && body[0] == '+') {
-      const std::string_view rest = trim_ascii(std::string_view(body).substr(1));
-      if (!rest.empty()) {
-        if (!it->second.empty() && it->second != "+") it->second += ";";
-        it->second.append(rest.data(), rest.size());
+    } else if (!body.empty()) {
+      const std::string_view app =
+          (body[0] == '+') ? trim_ascii(std::string_view(body).substr(1)) : std::string_view(body);
+      if (!app.empty()) {
+        if (it->second != "+") it->second += ";";
+        it->second.append(app.data(), app.size());
       }
-    } else {
-      it->second = body;
     }
     if (bar == std::string_view::npos) break;
     pos = bar + 1;
   }
 }
 
-// Evaluates whether S3 reproducibility (`repro=1`) is effectively active, matching `Engine::Impl::parse_s3_opts()`
-// and `vx run`'s `s3_repro_requested()` 1:1 (`--track-off s3`, `VX_S3` env, `+` merge prefix, bare keys, `off=1` /
-// `builtin_moe=1`, and `;`-separated last-value-wins precedence).
-inline bool track_opts_s3_repro(const std::map<std::string, std::string>& track_opts,
-                                std::string_view track_off_csv = "",
-                                std::optional<std::string_view> vx_s3_override = std::nullopt) {
-  const std::string_view toff = trim_ascii(track_off_csv);
-  if (!toff.empty() && toff != "none") {
-    size_t tp = 0;
-    while (tp <= toff.size()) {
-      const size_t tc = toff.find(',', tp);
-      const std::string_view item =
-          trim_ascii((tc == std::string_view::npos) ? toff.substr(tp) : toff.substr(tp, tc - tp));
-      if (item == "s3") return false;
-      if (tc == std::string_view::npos) break;
-      tp = tc + 1;
+// Normalizes a comma-separated `--track-off` list: trims ASCII whitespace per token and drops empty items / "none".
+inline std::vector<std::string> parse_track_off_csv(std::string_view raw) {
+  std::vector<std::string> out;
+  const std::string_view trimmed = trim_ascii(raw);
+  if (trimmed.empty() || trimmed == "none") return out;
+  size_t pos = 0;
+  while (pos <= trimmed.size()) {
+    const size_t comma = trimmed.find(',', pos);
+    const std::string_view item =
+        trim_ascii((comma == std::string_view::npos) ? trimmed.substr(pos) : trimmed.substr(pos, comma - pos));
+    if (!item.empty() && item != "none") {
+      out.emplace_back(item.data(), item.size());
     }
+    if (comma == std::string_view::npos) break;
+    pos = comma + 1;
   }
+  return out;
+}
 
+// Parses ';'-separated `key=value` (or bare `key` -> `"1"`) tokens with ASCII trimming and last-key-wins precedence.
+inline std::map<std::string, std::string> parse_semicolon_kv_map(std::string_view src) {
+  std::map<std::string, std::string> m;
+  size_t pos = 0;
+  while (pos <= src.size()) {
+    const size_t semi = src.find(';', pos);
+    const std::string_view kv =
+        trim_ascii((semi == std::string_view::npos) ? src.substr(pos) : src.substr(pos, semi - pos));
+    if (!kv.empty()) {
+      const size_t eq = kv.find('=');
+      if (eq == std::string_view::npos) {
+        m[std::string(kv)] = "1";
+      } else {
+        const std::string_view k = trim_ascii(kv.substr(0, eq));
+        const std::string_view v = trim_ascii(kv.substr(eq + 1));
+        if (!k.empty()) m[std::string(k)] = std::string(v);
+      }
+    }
+    if (semi == std::string_view::npos) break;
+    pos = semi + 1;
+  }
+  return m;
+}
+
+// Canonical S3 options resolver shared across CLI Selection builders, Engine::Impl, s3track, SpecEngine, and MultiEngine.
+inline std::map<std::string, std::string> resolve_s3_opts_map(
+    const std::map<std::string, std::string>& track_opts,
+    std::optional<std::string_view> vx_s3_override = std::nullopt) {
   std::string env_s;
   if (vx_s3_override.has_value()) {
     env_s.assign(vx_s3_override->data(), vx_s3_override->size());
   } else if (const auto env_opt = platform::env_utf8("VX_S3")) {
     env_s = *env_opt;
   }
-
   std::string src;
   const auto it = track_opts.find("s3");
   if (it != track_opts.end()) {
-    if (!it->second.empty() && it->second[0] == '+') {
-      src = (!env_s.empty() ? (env_s + ";") : std::string()) + it->second.substr(1);
+    const std::string_view body = trim_ascii(it->second);
+    if (!body.empty() && body[0] == '+') {
+      src = (!env_s.empty() ? (env_s + ";") : std::string());
+      src.append(body.data() + 1, body.size() - 1);
     } else {
-      src = it->second;
+      src.assign(body.data(), body.size());
     }
   } else if (!env_s.empty()) {
     src = env_s;
   }
-  if (src.empty()) return false;
+  if (src.empty()) return {};
+  return parse_semicolon_kv_map(src);
+}
 
-  std::string repro_val, off_val, builtin_val;
-  size_t pos = 0;
-  while (pos <= src.size()) {
-    const size_t semi = src.find(';', pos);
-    const std::string_view kv =
-        trim_ascii((semi == std::string_view::npos) ? std::string_view(src).substr(pos)
-                                                    : std::string_view(src).substr(pos, semi - pos));
-    if (!kv.empty()) {
-      const size_t eq = kv.find('=');
-      const std::string_view k = (eq == std::string_view::npos) ? kv : trim_ascii(kv.substr(0, eq));
-      const std::string_view v = (eq == std::string_view::npos) ? std::string_view("1") : trim_ascii(kv.substr(eq + 1));
-      if (k == "repro") repro_val.assign(v.data(), v.size());
-      else if (k == "off") off_val.assign(v.data(), v.size());
-      else if (k == "builtin_moe") builtin_val.assign(v.data(), v.size());
-    }
-    if (semi == std::string_view::npos) break;
-    pos = semi + 1;
-  }
-  const bool s3_skipped = (!off_val.empty() && off_val != "0" && off_val != "false") ||
-                          (!builtin_val.empty() && builtin_val != "0" && builtin_val != "false");
-  return !s3_skipped && repro_val == "1";
+inline bool s3_opts_flag_on(const std::map<std::string, std::string>& s3_opts, std::string_view key) {
+  const auto it = s3_opts.find(std::string(key));
+  if (it == s3_opts.end()) return false;
+  std::string lv(trim_ascii(it->second));
+  for (char& ch : lv) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  return !lv.empty() && lv != "0" && lv != "false" && lv != "off" && lv != "no";
+}
+
+inline bool s3_opts_is_off(const std::map<std::string, std::string>& s3_opts) {
+  return s3_opts_flag_on(s3_opts, "off");
+}
+
+inline bool s3_opts_is_builtin_moe(const std::map<std::string, std::string>& s3_opts) {
+  return s3_opts_flag_on(s3_opts, "builtin_moe");
+}
+
+// Evaluates whether S3 reproducibility (`repro=1`) is effectively active, matching `Engine::Impl` and `s3track` 1:1.
+inline bool track_opts_s3_repro(const std::map<std::string, std::string>& track_opts,
+                                std::string_view track_off_csv = "",
+                                std::optional<std::string_view> vx_s3_override = std::nullopt) {
+  const auto off_vec = parse_track_off_csv(track_off_csv);
+  if (std::find(off_vec.begin(), off_vec.end(), "s3") != off_vec.end()) return false;
+  const auto s3_opts = resolve_s3_opts_map(track_opts, vx_s3_override);
+  if (s3_opts_is_off(s3_opts)) return false;
+  const auto r = s3_opts.find("repro");
+  return r != s3_opts.end() && r->second == "1";
 }
 
 }  // namespace vx::cli

@@ -180,28 +180,7 @@ namespace s3track {
 
 // The track's options: `--track-opt s3:key=value;...` (S1's channel, Config::track_opts), else the VX_S3 environment.
 std::map<std::string, std::string> parse_opts(const Engine::Impl& eng) {
-  std::map<std::string, std::string> m;
-  const auto it = eng.cfg.track_opts.find("s3");
-  const auto env_opt = platform::env_utf8("VX_S3");
-  const std::string env_s = env_opt ? *env_opt : std::string();
-  std::string src;
-  if (it != eng.cfg.track_opts.end()) {
-    if (!it->second.empty() && it->second[0] == '+')
-      src = (!env_s.empty() ? env_s + ";" : std::string()) + it->second.substr(1);
-    else
-      src = it->second;
-  } else if (!env_s.empty()) {
-    src = env_s;
-  }
-  if (src.empty()) return m;
-  std::stringstream ss(src);
-  std::string kv;
-  while (std::getline(ss, kv, ';')) {
-    const size_t q = kv.find('=');
-    if (q == std::string::npos) m[kv] = "1";
-    else m[kv.substr(0, q)] = kv.substr(q + 1);
-  }
-  return m;
+  return cli::resolve_s3_opts_map(eng.cfg.track_opts);
 }
 
 // offload::note_pinned: experts other tracks keep resident (S2 MTP), for the load report
@@ -1904,7 +1883,7 @@ void unload(Engine::Impl& e) {
 
 std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
   const auto o = parse_opts(e);
-  if (o.count("off") && o.at("off") != "0" && o.at("off") != "false") return {};
+  if (cli::s3_opts_is_off(o)) return {};
   if (state_of(e)) fail("s3: engine already has a placed state (unload before placing again)");
   auto owned_state = std::make_unique<State>();
   State& s = *owned_state;
@@ -3179,7 +3158,7 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
   s.cfg.fitq_sp_allowed = (e.cfg.sel.mode != kern::Mode::Exact) && kern::fitq_k::fitq_sp_enabled() &&
                           !e.cfg.sel.has_disable("fitq_sp");
   s.stage = std::make_unique<offload::MoeStage>(s.cfg, std::move(lb), e.cfg.device);
-  s.builtin_moe = o.count("builtin_moe") != 0;
+  s.builtin_moe = cli::s3_opts_is_builtin_moe(o);
   s.preparation_note = std::move(cpu_note);
   return owned_state;
 }

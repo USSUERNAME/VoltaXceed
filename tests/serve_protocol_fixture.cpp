@@ -861,12 +861,19 @@ void test_parse_util_and_env_registry() {
           "non-'+' s3:cpus=0,2,4 replaces VX_S3=repro=1");
     check(!vx::serve::track_opt_requests_s3_repro("s3:+repro=0", "", "repro=1"),
           "s3:+repro=0 overrides VX_S3=repro=1");
-    check(!vx::serve::track_opt_requests_s3_repro("s3:+repro=1", "s3"),
-          "--track-off s3 disables S3 repro batch-invariance force");
+    check(!vx::serve::track_opt_requests_s3_repro("s3:+repro=1", "s5, s3"),
+          "--track-off 's5, s3' (with whitespace) disables S3 repro batch-invariance force");
+    {
+      const auto off_toks = vx::cli::parse_track_off_csv(" s5 , s3 , none , ");
+      check(off_toks.size() == 2 && off_toks[0] == "s5" && off_toks[1] == "s3",
+            "parse_track_off_csv trims whitespace and drops empty/none items");
+    }
     check(!vx::serve::track_opt_requests_s3_repro("s3:off=1;repro=1"),
           "s3:off=1 skips S3 and does not force batch invariance");
-    check(!vx::serve::track_opt_requests_s3_repro("s3:builtin_moe=1;repro=1"),
-          "s3:builtin_moe=1 skips S3 and does not force batch invariance");
+    check(vx::serve::track_opt_requests_s3_repro("s3:+repro=1; off=0", "", "off=1"),
+          "s3:+repro=1; off=0 trims whitespace and overrides VX_S3=off=1");
+    check(vx::serve::track_opt_requests_s3_repro("s3:builtin_moe=1;repro=1"),
+          "s3:builtin_moe=1 still runs S3 prepare_state and honors repro=1");
 
     // Multi-segment --track-opt parsing + relax default suppression when s3:repro=1 is in a non-first segment
     std::map<std::string, std::string> topts;
@@ -879,6 +886,11 @@ void test_parse_util_and_env_registry() {
       vx::cli::parse_track_opts("s3:+cpus=0-3|s3:+repro=1", rep_seg);
       check(vx::cli::track_opts_s3_repro(rep_seg, "", "tier=0"),
             "repeated s3:+...|s3:+repro=1 preserves leading '+' merge and repro=1");
+      std::map<std::string, std::string> concat_seg;
+      vx::cli::parse_track_opts("s3:cpus=0-3|s3:repro=1", concat_seg);
+      const auto resolved_concat = vx::cli::resolve_s3_opts_map(concat_seg, "");
+      check(resolved_concat.at("cpus") == "0-3" && resolved_concat.at("repro") == "1",
+            "repeated non-'+' s3 segments concatenate and preserve earlier keys");
     }
 
     float rr = -1.0f, rp = -9.0f;
@@ -904,27 +916,42 @@ void test_parse_util_and_env_registry() {
           "vx bench rejects --each-item combined with --check-invariance");
 
     namespace fs = std::filesystem;
-    const fs::path tmp_dir = fs::temp_directory_path() / "vx_serve_fixture_bench_test";
+    const fs::path tmp_dir =
+        fs::temp_directory_path() / ("vx_serve_fixture_bench_" + std::to_string(vx::platform::now_ns()));
     std::error_code ec;
     fs::create_directories(tmp_dir, ec);
     const fs::path rep_no_inv = tmp_dir / "no_inv.json";
     const fs::path rep_with_inv = tmp_dir / "with_inv.json";
     const fs::path rep_each = tmp_dir / "each_item.json";
-    fs::remove(rep_no_inv, ec);
-    fs::remove(rep_with_inv, ec);
-    fs::remove(rep_each, ec);
 
-    // Relative vs absolute duplicate `--out` alias detection on a non-existent file
+    // Relative vs absolute duplicate `--out` alias detection on a non-existent file (and `--set` collision check)
     {
+      const fs::path set_a = tmp_dir / "set_a.json";
+      const fs::path set_b = tmp_dir / "set_b.json";
+      {
+        std::ofstream fa(set_a);
+        fa << R"([{"id":"p1","kind":"en","p":"hello"}])";
+        std::ofstream fb(set_b);
+        fb << R"([{"id":"p2","kind":"code","p":"world"}])";
+      }
+      const std::string two_sets = set_a.string() + ";" + set_b.string();
       const fs::path prev_cwd = fs::current_path(ec);
       if (!ec) {
         fs::current_path(tmp_dir, ec);
         if (!ec) {
+          const std::string distinct_out = "./alias_ok_a.json;" + (tmp_dir / "alias_ok_b.json").string();
+          const int ok_rc = run_bench_args(
+              {"vx", "bench", "--backend", "mock", "--set", two_sets, "--n", "1", "--max-tokens", "2", "--out", distinct_out});
           const std::string dup_out = "./alias_dup.json;" + (tmp_dir / "alias_dup.json").string();
           const int dup_rc = run_bench_args(
-              {"vx", "bench", "--backend", "mock", "--set", ";", "--n", "1", "--max-tokens", "4", "--out", dup_out});
+              {"vx", "bench", "--backend", "mock", "--set", two_sets, "--n", "1", "--max-tokens", "2", "--out", dup_out});
+          const std::string collide_set_out = "./set_a.json;" + (tmp_dir / "alias_ok_c.json").string();
+          const int collide_rc = run_bench_args({"vx", "bench", "--backend", "mock", "--set", two_sets, "--n", "1",
+                                                 "--max-tokens", "2", "--out", collide_set_out});
           fs::current_path(prev_cwd, ec);
+          check(ok_rc == 0, "vx bench multi-set succeeds when --out paths are distinct");
           check(dup_rc != 0, "vx bench rejects relative and absolute --out aliases to the same file");
+          check(collide_rc != 0, "vx bench rejects relative --out alias colliding with absolute --set input file");
         }
       }
     }

@@ -1032,7 +1032,7 @@ void configure_startup_budget(PlanIn& in, const gguf::ModelFiles& mf, const mode
     if (options.count("disable") && dis != "none") cfg.sel.disable = kern::split_selection_csv(dis, "--disable");
     if (const auto it = options.find("track-opt"); it != options.end() && !cli::trim_ascii(it->second).empty())
       cli::parse_track_opts(it->second, cfg.track_opts);
-    if (options.count("track-off")) cfg.tracks_off = split_str(get("track-off", ""), ',');
+    if (options.count("track-off")) cfg.tracks_off = cli::parse_track_off_csv(get("track-off", ""));
   }
   kern::validate_selection_options(cfg.sel);
   if (options.count("kv")) {
@@ -1044,13 +1044,11 @@ void configure_startup_budget(PlanIn& in, const gguf::ModelFiles& mf, const mode
     }
   }
   if (in.kv_mode.has_value() && !cfg.kv_mode.has_value()) cfg.kv_mode = in.kv_mode;
-  std::map<std::string, std::string> s3;
-  if (cfg.track_opts.count("s3"))
-    for (const auto& text : split_str(cfg.track_opts.at("s3"), ';')) {
-      if (text.empty()) continue;
-      const size_t equals = text.find('=');
-      s3[text.substr(0, equals)] = equals == std::string::npos ? "1" : text.substr(equals + 1);
-    }
+  const bool s3_in_tracks_off = std::find(cfg.tracks_off.begin(), cfg.tracks_off.end(), "s3") != cfg.tracks_off.end();
+  std::map<std::string, std::string> s3 =
+      s3_in_tracks_off ? std::map<std::string, std::string>{} : cli::resolve_s3_opts_map(cfg.track_opts);
+  const bool s3_off = cli::s3_opts_is_off(s3);
+  if (s3_off) s3.clear();
   const double vram_gb = s3.count("vram_gb") ? parse_double_strict(s3.at("vram_gb"), "s3:vram_gb") : cfg.expert_vram_gb;
   const double ram_gb = s3.count("ram_gb") ? parse_double_strict(s3.at("ram_gb"), "s3:ram_gb") : cfg.expert_ram_gb;
   auto valid_gb = [](double value) {
@@ -1120,8 +1118,7 @@ void configure_startup_budget(PlanIn& in, const gguf::ModelFiles& mf, const mode
   budget.ple_row_cache = cfg.ple_direct;
   budget.ple_ram = cfg.ple_direct ? std::min(budget.ledger.ple_table, static_cast<uint64_t>(cfg.ple_cache_gb * 1e9)) : 0;
   const std::string tier = s3.count("tier") ? s3.at("tier") : "auto";
-  const bool s3_off = s3.count("off") && s3.at("off") != "0" && s3.at("off") != "false";
-  const bool s3_enabled = !s3_off && std::find(cfg.tracks_off.begin(), cfg.tracks_off.end(), "s3") == cfg.tracks_off.end();
+  const bool s3_enabled = !s3_off && !s3_in_tracks_off;
   budget.expert_ssd_supported = s3_enabled && tier != "0";
   const auto stage_ram = explicit_stage_ram(options, in.cards.size());
   budget.runtime_options_supported = tier != "1" || ram_gb >= 0 || !stage_ram.empty();

@@ -250,7 +250,7 @@ gpu::Config engine_config(const Opt& o, size_t longest, size_t n_prompts) {
     c.sel.opt_in.push_back("pf_hi");  // hi-only activations: the lossy candidate asked for by name
   }
   c.allow_hdd = has(o, "allow-hdd") && get(o, "allow-hdd", "1") != "0";
-  if (has(o, "track-off")) c.tracks_off = split(get(o, "track-off"), ',');  // disable registered engine tracks by name (e.g., s3)
+  if (has(o, "track-off")) c.tracks_off = cli::parse_track_off_csv(get(o, "track-off"));  // disable registered engine tracks by name (e.g., s3)
   if (has(o, "track-opt") && !cli::trim_ascii(get(o, "track-opt")).empty()) {  // "s3:off=1;cpus=0-7|..." as vx run
     cli::parse_track_opts(get(o, "track-opt"), c.track_opts);
   }

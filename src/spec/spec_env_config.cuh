@@ -2165,23 +2165,8 @@ struct SpecEngine::Impl {
     wlist = dalloc<exec::WorkDesc>(C);
     wlist_hdr = dalloc<exec::WorkList>(1);
     const bool s3_active = std::find(cfg.tracks_off.begin(), cfg.tracks_off.end(), "s3") == cfg.tracks_off.end();
-    const bool s3_skipped = [&] {
-      const auto env_s3 = platform::env_utf8("VX_S3");
-      const std::string s3_str = (cfg.track_opts.count("s3") ? cfg.track_opts.at("s3") + ";" : std::string()) +
-                                 (env_s3 ? *env_s3 : std::string());
-      std::stringstream ss(s3_str);
-      std::string kv;
-      while (std::getline(ss, kv, ';')) {
-        const size_t b = kv.find_first_not_of(" \t\r\n");
-        if (b == std::string::npos) continue;
-        const size_t e = kv.find_last_not_of(" \t\r\n");
-        std::string tok = kv.substr(b, e - b + 1);
-        for (char& ch : tok)
-          if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
-        if (tok == "off" || tok == "off=1" || tok == "off=true" || tok == "off=on" || tok == "off=yes") return true;
-      }
-      return false;
-    }();
+    const auto s3_opts = cli::resolve_s3_opts_map(cfg.track_opts);
+    const bool s3_skipped = cli::s3_opts_is_off(s3_opts) || cli::s3_opts_is_builtin_moe(s3_opts);
     staging = dalloc<uint8_t>(((vx_s7_opt_on() && s3_active && !s3_skipped) || cfg.ep_world > 1) ? 256 : slot_bytes * static_cast<size_t>(sc.staging_slots));
     pstats = dalloc<sd::PlanStats>(stats_layer_cap);
   }
