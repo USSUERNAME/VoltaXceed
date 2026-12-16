@@ -35,13 +35,13 @@ flowchart LR
 3. **3-Tier Moving Market (`src/mem/`, `src/offload/`, `src/tier/`)**:
    - Prices every remaining VRAM byte, pinned host RAM slot, and SSD page using a single currency: **critical-path link time saved per verification window**, with clean zero-writeback eviction (`VX_S3_ZERO_WRITEBACK=1`), popularity-sorted low-RAM static exclusive placement (`VX_S3_STATIC_EXCL`, default `auto`, `=1` forces on).
    - Dynamically promotes, evicts, and prefetches cold experts across VRAM, NUMA-pinned RAM, and SSD (`ARC` RAM market by default, with `S3-FIFO` available via `VX_S3_FIFO=1`, protected by window-lease contracts; lock-free parallel slab unpacking, adjacent slab coalescing, Linux `io_uring`, runtime `libcufile.so` GDS, multi-NVMe striping, and Linux `pread` fallback when `io_uring` is restricted) while splitting cache misses between on-demand PCIe pulls and NUMA-local host CPU worker queues (`AVX2` default on Linux `x86_64` with direct SIMD decoders for `IQ2..IQ4`/`NL3`/`NL4`/`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`/`BF16`/`F16`, plus opt-in `AVX-VNNI`/`AVX-512` via `VX_CPU_ISA`) with continuous window cost modeling (`AutoWinModel`), startup micro-trials (`VX_STARTUP_TRIAL`, default `auto` loads cached trial winners; `=1` runs live micro-trial), and online drift replanning (`VX_ONLINE_REPLAN`).
-4. **Speculative MTP Tree Decoding, Optional `4+1` DFlash2/DMTP & Chunked Prefill (`src/spec/`, `src/prefill/`)**:
-   - **Chunked Prefill**: Processes long prompts in cache-friendly chunks using native Volta (`sm_70`) `mma.m8n8k4` Tensor Core GEMMs (`VTQ` Direct-`HMMA.884`, `T64` shared-unpack + dynamic-`NB` MoE kernels, and runtime `libcublas` dense GEMMs) across all 44 supported GGUF formats from `IQ1_S`/`VTQ_T2`/`FITQ_T2`/`NL3` up to `Q8_0`/`BF16`, chunked Tensor Core GDN recurrent prefill (`pf_gdn_gch6`), 128K split-select QSA indexing, single-pass `R > 8` dense prefill, and optional 5-layer (`L5/15/25/35/45`) HC-mean tap capture during S4 prefill (`VX_DFLASH2_S4_PREFILL=1`), lending idle prefill workspace back to the VRAM market across both single-GPU and `PP` stages (`ws_lend`).
-   - **Speculative MTP Tree & Optional Auxiliary Drafter (`DFlash2` / `DMTP`)**: Generates a multi-token candidate tree using the 1-layer MTP drafter, token recycling, and prose N-gram caches, then verifies all tree nodes in a single batched forward window (`R` rows) so every weight read is amortized across multiple candidate tokens. When an auxiliary GPU is attached (`VX_DFLASH2_MODEL`), VoltaXceed auto-detects either a 5-layer DFlash2 Block-16 hybrid drafter (`4+1` Layer-45 Early-Tap Streaming) or a `T1`-conditioned **DMTP** parallel continuation drafter (supporting multi-slot GPU-batched drafting at `N=1..2`, automatic zero-overhead Native MTP fallback at `N >= 4` via `VX_DMTP_BATCH_MIN_CAP`, and per-slot KV contiguity tracking across Radix Prefix Cache / snapshot restores), applying strict lossless target verification in `--no-relax` / `exact` / `reproducible` / sampled / grammar-constrained runs and quality-gated relaxed greedy acceptance (`relax`, `R=0.30, prose=0.10`) in unshaped `default` greedy runs.
+4. **Speculative MTP Tree Decoding, Optional `4+1`/`4+2` DFlash2/DMTP & Chunked Prefill (`src/spec/`, `src/prefill/`)**:
+   - **Chunked Prefill**: Processes long prompts in cache-friendly chunks using native Volta (`sm_70`) `mma.m8n8k4` Tensor Core kernels across all 44 supported GGUF formats from `IQ1_S`/`VTQ_T2`/`FITQ_T2`/`NL3` up to `Q8_0`/`BF16`: zero-spill 4-way SMEM weight-sharing & fused `Gate+Up+SiLU` Direct-`VTQ` `HMMA.884` MoE prefill (`arch_pf_gemm_hook.cuh`), SMEM-staged coalesced 128B-line `VTQ` dequantizer (`tpep_pf_ops.cu`), `T64` shared-unpack + dynamic-`NB` MoE kernels, runtime `libcublas` dense/MoE GEMMs with exception-safe 256 MiB idle-VRAM FP16 dense/HC weight caching (`>= 4.0 GiB` headroom), Volta `HMMA.884` multi-query causal FlashAttention-2 (`pf_flash_attn_volta.cuh`, `pos < 2048`), 2-stage column-decoupled parallel WY chunked GDN recurrence (`pf_gdn_wy2_volta.cuh`, alongside `pf_gdn_gch6`), 128K split-select QSA indexing, single-pass `R > 8` dense prefill, and optional 5-layer (`L5/15/25/35/45`) tap capture during S4 prefill (`VX_DFLASH2_S4_PREFILL=1`), lending idle prefill workspace back to the VRAM market across both single-GPU and `PP` stages (`ws_lend`, deferred in parallel across `PP` stages).
+   - **Speculative MTP Tree & Optional Auxiliary Drafter (`DFlash2` / `DMTP`)**: Generates a multi-token candidate tree using the 1-layer MTP drafter (including `chain7` on `1× V100` `VR` and `chain6` on `2× V100` `PP-2` when all cold experts reside in pinned DDR4 RAM), token recycling, and prose N-gram caches, then verifies all tree nodes in a single batched forward window (`R` rows) so every weight read is amortized across multiple candidate tokens. When one or two auxiliary GPUs are attached (`VX_DFLASH2_MODEL`, optional `VX_DFLASH2_DEVICE2`), VoltaXceed auto-detects either a 5-layer DFlash2 Block-16 hybrid drafter (`4+1` Early-Tap Streaming / `4+2` dual-drafter solo lookahead) or a `T1`-conditioned **DMTP** parallel continuation drafter (supporting multi-slot GPU-batched drafting, automatic zero-overhead Native MTP fallback via `VX_DMTP_BATCH_MIN_CAP`, and per-slot KV contiguity tracking across Radix Prefix Cache / snapshot restores), applying strict lossless target verification in `--no-relax` / `exact` / `reproducible` / sampled / grammar-constrained runs and quality-gated relaxed greedy acceptance (`relax`, `R=0.30, prose=0.10`) in unshaped `default` greedy runs.
 5. **Multi-GPU Pipeline & TP/EP Runtime (`src/multi/`)**:
-   - Executes stage-local CUDA graphs (`vx::multi::Stage` + `vx::gpu::Engine`) organized as an ordered sequence of `StageGroup`s (`PP` size `1` or `TP+EP` size `W ∈ {2, 4, 8}`, each with its own `TpLaunchPool`, separate `pp_in_host_link` / `pp_out` inter-group `s7` forward handoff, and group-level L1 wavefront overlap), connected by native-atomic P2P or True-NUMA (`mmap + mbind + cudaHostRegister`) double-buffered host staging when non-NVLink / strict IOMMU applies: pipelining concurrent micro-batches across heterogeneous GPUs (`PP`, including zero-flag async 2-lane concurrent serving via `VX_PP_LANES` and variable-bpw tightest-stage prefill/OOM guards), executing full-VRAM `TP+EP` over NVLink LL8/PUSH P2P or Pure-PCIe Multi-SM Zero-Bounce AllReduce + 4-thread NUMA-local `HostL3Reducer` + Full-Duplex Skip-Own DMA S4 prefill (with MTP and multi-slot serving), or chaining multiple groups via `Hybrid` (`Dual TP-4 -> TP-4`, `Dual TP-4 -> TP-2`, `1PP + Dual TP-2 -> TP-2`, `PP + TP-4`, `TP-4 -> PP`) with full Tensor Core S4 chunked prefill (`run_hch_prefill_hybrid`), double-buffered NUMA-pinned inter-group broadcast, and zero deferred S4 workspace reservation.
+   - Executes stage-local CUDA graphs (`vx::multi::Stage` + `vx::gpu::Engine`) organized as an ordered sequence of `StageGroup`s (`PP` size `1` or `TP+EP` size `W ∈ {2, 4, 8}`, each with its own `TpLaunchPool`, separate `pp_in_host_link` / `pp_out` inter-group `s7` forward handoff, and group-level L1 wavefront overlap), connected by native-atomic P2P or True-NUMA (`mmap + mbind + cudaHostRegister`) double-buffered host staging when non-NVLink / strict IOMMU applies: pipelining concurrent micro-batches across heterogeneous GPUs (`PP`, including `8256`/`4128` `s7` pass alignment + block-scaled `FP16` host wire in `pf_hyper_f16s_wire.h` + persistent NUMA-pinned `h_stage[0..1]`, async 2-lane concurrent serving via `VX_PP_LANES`, and variable-bpw tightest-stage prefill/OOM guards), executing full-VRAM `TP+EP` over NVLink `3-peer` / `RSAG` `LL16` P2P or Pure-PCIe 4-stream `16`-peer-CTA Host-Mailbox AllReduce + Sequence-Parallel (`SP`) `TP-EP` prefill collectives over block-scaled `INT8`/`FP16` wires (with MTP and multi-slot serving), or chaining multiple groups via `Hybrid` (`Dual TP-4 -> TP-4`, `Dual TP-4 -> TP-2`, `1PP + Dual TP-2 -> TP-2`, `PP + TP-4`, `TP-4 -> PP`) with full Tensor Core S4 chunked prefill (`run_hch_prefill_hybrid`), double-buffered NUMA-pinned inter-group broadcast, and zero deferred S4 workspace reservation.
 6. **Serving Scheduler & HTTP API (`src/serve/`)**:
-   - Schedules concurrent decoding slots and hitless interleaved prefill chunks (`VX_PREFILL_INTERLEAVE=1`) under explicit KV/GDN state budgets, manages a dynamic reference-counted 64-token **Physical KV Page Pool (`VX_PAGED_KV=1`)** and Copy-on-Write **Radix Prefix Cache (`VX_RADIX_CACHE=1`)** across single-GPU, `PP`, `TP+EP`, and `Hybrid` modes (saving attention KV pages, recurrent GDN states, and synchronized multi-rank terminal MTP snapshots, with opt-in IEEE `fp16` GDN state compression enabled via `--opt-in gdn-fp16` in non-reproducible `default` mode; `VX_GDN_STATE_FP16=1` requires `--opt-in gdn-fp16` and `VX_GDN_STATE_FP16=0` forces it off), enables default-on quality-gated relaxed greedy acceptance (`relax`, `R=0.30, prose=0.10`) in unshaped `default` greedy decoding (automatically disabled when `temperature > 0`, structured output / grammar is active, or in `exact` / `reproducible` modes; opt out via `--no-relax`, `VX_DEFAULT_RELAX=0`, or per-request `"vx_relax": 0`), and exposes OpenAI/control (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/v1/status`, `/health`, `/v1/cancel`, `/v1/sleep`, `/v1/wake`, `/tokenize`, `/detokenize`) and Ollama (`/api/chat`, `/api/generate`, `/api/tags`, `/api/version`, `/api/ps`, `/api/show`) endpoints with streaming SSE and tool calling.
+   - Schedules concurrent decoding slots and hitless interleaved prefill chunks (`VX_PREFILL_INTERLEAVE=1`) under explicit KV/GDN state budgets, manages a dynamic reference-counted 64-token **Physical KV Page Pool (`VX_PAGED_KV=1`)**, Copy-on-Write **Radix Prefix Cache (`VX_RADIX_CACHE=1`)** (saving attention KV pages, recurrent GDN states, and synchronized multi-rank terminal MTP snapshots, with opt-in IEEE `fp16` GDN state compression via `--opt-in gdn-fp16`), and word-level `uint64_t` GPU/AVX2 **Grammar Bitmask Caching** (`src/serve/grammar.cpp`) for structured JSON Schema / GBNF decoding, enables default-on quality-gated relaxed greedy acceptance (`relax`, `R=0.30, prose=0.10`) in unshaped `default` greedy decoding (automatically disabled when `temperature > 0`, structured output / grammar is active, or in `exact` / `reproducible` modes; opt out via `--no-relax`, `VX_DEFAULT_RELAX=0`, or per-request `"vx_relax": 0`), and exposes OpenAI/control (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/v1/status`, `/health`, `/v1/cancel`, `/v1/sleep`, `/v1/wake`, `/tokenize`, `/detokenize`) and Ollama (`/api/chat`, `/api/generate`, `/api/tags`, `/api/version`, `/api/ps`, `/api/show`) endpoints with streaming SSE and tool calling.
 
 ---
 
@@ -85,7 +85,7 @@ flowchart TD
 ### 3. Hardware Adaptation & Kernel Registry
 
 #### Architecture-Aware Policies (`src/gpu/arch_policy.cuh` & `src/plan/hw_profile.h`)
-- **Volta `sm_70` Architecture Pack (`src/arch/volta/` & `src/gpu/arch_policy.cuh`)**: Compiles exclusively to native `sm_70` SASS by default (`CX_ARCH_PACK=volta`, `CX_CUDA_ARCH=70-real`, CUDA 12.8/12.9) and activates Volta-specific `mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32` Tensor Core kernels (`hc_tc_volta.cuh`, `l1x_tc2_volta.cuh`, `arch_tc2_table.cuh`, `arch_pf_gemm_hook.cuh`), 96 KB shared-memory LUT staging, `__dp4a` INT8 dot-products, and `recommended_pull_ctas(sm_count)`.
+- **Volta `sm_70` Architecture Pack (`src/arch/volta/` & `src/gpu/arch_policy.cuh`)**: Compiles exclusively to native `sm_70` SASS by default (`CX_ARCH_PACK=volta`, `CX_CUDA_ARCH=70-real`, CUDA 12.8/12.9) and activates Volta-specific `mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32` Tensor Core kernels (`hc_tc_volta.cuh`, `l1x_tc2_volta.cuh`, `arch_tc2_table.cuh`, `arch_pf_gemm_hook.cuh`, `pf_flash_attn_volta.cuh`, `pf_gdn_wy2_volta.cuh`), 96 KB shared-memory LUT staging, `__dp4a` INT8 dot-products, and `recommended_pull_ctas(sm_count)`.
 - **Unified Capacity & Bandwidth Predicates (`src/plan/hw_profile.h`)**: Scales default serving slots/contexts, prefill workspaces, expert staging buffers, and link scheduler concurrency (`g2_async`, `defer_after`, `pull_async`) across 12 GB Titan V, 16 GB Tesla V100-SXM2/PCIe, 32 GB Tesla V100-SXM2/PCIe, narrow-riser PCIe setups, and multi-GPU NVLink / Pure-PCIe Volta servers.
 
 #### Self-Selecting Kernel Registry (`src/kern/registry.h`)
@@ -143,13 +143,15 @@ VoltaXceed/
 │   │   │   ├── arch_pf_gemm_hook.cuh  # Default prefill GEMM hook stubs
 │   │   │   ├── arch_registry_hook.cpp # Default registry hook stubs
 │   │   │   └── arch_tc2_table.cuh     # Default TC2 winner table stubs
-│   │   └── volta/                     # Hand-tuned NVIDIA Volta (`sm_70`) Tensor Core & T64 prefill pack
+│   │   └── volta/                     # Hand-tuned NVIDIA Volta (`sm_70`) Tensor Core, FlashAttention-2, WY GDN & T64/4-way VTQ prefill pack
 │   │       ├── arch_pack.cmake        # Volta pack sources & `sm_70` build wiring
 │   │       ├── hc_tc_volta.cuh        # `mma.sync.aligned.m8n8k4` FP16 Tensor Core HC / dense GEMV
 │   │       ├── l1x_tc2_volta.cuh      # Volta multi-row L1X decode TC2 kernels (Q6_K/Q4_K/Q5_K + coalesced Q8_0 & BF16 22-bit TC @ launch R∈[9,16])
 │   │       ├── arch_decode_hooks.cuh  # Volta decode HC-TC / router / L1X hooks
 │   │       ├── arch_tc2_table.cuh     # Static per-shape Volta decode TC2 winner table
-│   │       ├── arch_pf_gemm_hook.cuh  # Volta `T64` shared-unpack MoE prefill (`IQ2..IQ4`, `Q2_0/Q5_0/Q6_K/Q8_0`, `MXFP4/NVFP4`, `BF16/F16`, `NL3/NL4`)
+│   │       ├── arch_pf_gemm_hook.cuh  # Volta `T64` shared-unpack MoE prefill + zero-spill 4-way & fused `Gate+Up+SiLU` Direct-`VTQ` `HMMA.884` kernels (`VTQ_T2..T5`, `FITQ`, `IQ2..IQ4`, `Q2_0/Q5_0/Q6_K/Q8_0`, `MXFP4/NVFP4`, `BF16/F16`, `NL3/NL4`)
+│   │       ├── pf_flash_attn_volta.cuh # Volta `HMMA.884` multi-query-row GQA causal FlashAttention-2 prefill (`pos < 2048`)
+│   │       ├── pf_gdn_wy2_volta.cuh   # Volta 2-stage column-decoupled parallel WY chunked GDN prefill recurrence
 │   │       └── arch_registry_hook.cpp # Volta arch-pack identity (`pack_name() -> "volta"`) & registry extension hook
 │   ├── platform/                      # OS abstraction, NUMA/CPU affinity, file I/O, RAM probing
 │   │   ├── platform.h                 # Cross-platform memory, threading, high-res timer, and file APIs
@@ -310,8 +312,9 @@ VoltaXceed/
 │   │   ├── prefill.cmake              # CMake source list for chunked prefill
 │   │   ├── engine_track.cuh           # Chunked prefill track integration, workspace lending, PP / TP+EP / Hybrid S4 drivers
 │   │   ├── prefill.h                  # Chunked prefill configuration and metrics
-│   │   ├── pf_engine.cuh              # Device-side grouped expert GEMM, multi-rank PfPipe, and chunked attention execution
-│   │   ├── tpep_cublas.cuh / tpep_pf_ops.h / tpep_pf_ops.cu # Runtime dlopen cuBLAS dense prefill GEMM & TP+EP prefill ops
+│   │   ├── pf_engine.cuh              # Device-side grouped expert GEMM, multi-rank PfPipe, fused VTQ dispatch & chunked attention execution
+│   │   ├── pf_hyper_f16s_wire.h       # Block-scaled FP16 (`PfHyperF16sBlk128`) host-link wire encoding for `PP` & `SP` prefill transfers
+│   │   ├── tpep_cublas.cuh / tpep_pf_ops.h / tpep_pf_ops.cu # Runtime dlopen cuBLAS dense/MoE GEMM, idle-VRAM FP16 weight cache, SMEM-staged coalesced 128B VTQ dequant & `SP` TP+EP prefill collectives
 │   │   ├── host_plan.h                # Host-side chunk routing histogram & bulk expert staging planner
 │   │   └── vx_pf_main.cpp             # Standalone prefill benchmark driver
 │   ├── multi/                         # Multi-GPU Layer-Split Pipeline Parallelism
@@ -334,7 +337,7 @@ VoltaXceed/
 │   │   ├── ollama.h / .cpp            # Ollama `/api/generate`, `/api/chat`, & `/api/tags` handler
 │   │   ├── tokenizer.h / .cpp         # GGUF BPE tokenizer (UTF-8 byte fallback, special tokens, vocabulary lookup)
 │   │   ├── chat_template.h / .cpp     # ChatML / Qwen3 tool-use & thinking prompt formatter
-│   │   ├── grammar.h / .cpp           # JSON schema & structured output constraint state machine
+│   │   ├── grammar.h / .cpp           # JSON schema & GBNF constraint state machine with word-level `uint64_t` GPU/AVX2 bitmask caching
 │   │   ├── sha256.h / .cpp            # SHA-256 implementation for prefix cache keys and shard receipts
 │   │   ├── notice.h / .cpp            # Startup hardware & configuration diagnostic banner printer
 │   │   ├── cli.h / .cpp               # Command-line parser and interactive `vx chat` REPL
@@ -361,15 +364,15 @@ VoltaXceed/
 
 In the interest of engineering transparency, VoltaXceed's current codebase carries measurable structural complexity that we track as ongoing maintenance debt:
 
-- **Current Scale (`src/`)**: `254` C/C++/CUDA source and header files totaling **`195,334` lines of code**.
+- **Current Scale (`src/`)**: `257` C/C++/CUDA source and header files totaling **`202,308` lines of code**.
 - **Large Header-Only CUDA Translation Modules (`>= 200 KB`)**: Because Track hooks (`src/gpu/tracks.cuh`) compile into a unified single-TU CUDA image (`src/gpu/engine.cu`) to preserve inlining across CUDA graph capture boundaries, six `.cuh` files currently exceed `200 KB`:
-  - `src/spec/dflash2_engine.cuh` (`339.4 KB`)
-  - `src/spec/spec_step_runtime.cuh` (`308.7 KB`)
-  - `src/multi/engine_track.cuh` (`292.5 KB`)
+  - `src/spec/dflash2_engine.cuh` (`387.5 KB`)
+  - `src/spec/spec_step_runtime.cuh` (`316.5 KB`)
+  - `src/multi/engine_track.cuh` (`303.3 KB`)
+  - `src/prefill/pf_engine.cuh` (`279.1 KB`)
   - `src/gpu/engine_impl.cuh` (`272.8 KB`)
-  - `src/prefill/pf_engine.cuh` (`262.3 KB`)
   - `src/offload/engine_track.cuh` (`216.2 KB`)
-- **Environment Variable Surface**: Source files currently reference **`556` unique `VX_*` string literals**, combining the **`69` officially supported public variables** registered in `src/core/env_registry.h` (`vx::kPublicEnvVars`, lockstep-verified against [CLI_AND_ENV.md](CLI_AND_ENV.md) in CI by `vx-plan-fixture` PASS 27 and inspectable via `vx env`) with internal ablation, micro-benchmark, and diagnostic toggles accumulated during kernel bring-up. All user-facing configuration toggles are registered in `kPublicEnvVars` and documented in [CLI_AND_ENV.md](CLI_AND_ENV.md).
+- **Environment Variable Surface**: Source files currently reference **`569` unique `VX_*` string literals**, combining the **`69` officially supported public variables** registered in `src/core/env_registry.h` (`vx::kPublicEnvVars`, lockstep-verified against [CLI_AND_ENV.md](CLI_AND_ENV.md) in CI by `vx-plan-fixture` PASS 27 and inspectable via `vx env`) with internal ablation, micro-benchmark, and diagnostic toggles accumulated during kernel bring-up. All user-facing configuration toggles are registered in `kPublicEnvVars` and documented in [CLI_AND_ENV.md](CLI_AND_ENV.md).
 - **Planned Modularization Steps** (incremental, post-PR so kernel regressions can be isolated per PR):
   1. Split `pf_engine.cuh` and `spec_step_runtime.cuh` host orchestration paths into separate `.cpp`/`.cu` translation units while keeping only hot `__global__` launch wrappers in `.cuh` headers.
   2. Consolidate internal diagnostic/ablation `VX_*` lookups into a single typed `DevOverrides` struct behind an explicit debug/profile flag and retire obsolete knobs whose defaults have been proven across multiple releases.
@@ -408,13 +411,13 @@ flowchart LR
 3. **3계층 이동 시장 (`src/mem/`, `src/offload/`, `src/tier/`)**:
    - 남은 모든 VRAM 바이트, 고정(Pinned) 호스트 RAM 슬롯, SSD 페이지의 가치를 **검증 창(Window)당 아끼는 임계 경로 링크 시간**이라는 단일 통화로 매기며, 무역기록 클린 퇴거(`VX_S3_ZERO_WRITEBACK=1`), 인기도 정렬 기반 저RAM 정적 배타 배치(`VX_S3_STATIC_EXCL`, 기본값 `auto`, `=1`은 강제 활성)를 지원합니다.
    - 기본 `ARC` RAM 캐시 시장(`VX_S3_FIFO=1` 설정 시 `S3-FIFO` 옵트인)과 창 임대(Window Lease) 계약을 통해 VRAM, NUMA 고정 RAM, SSD 사이에서 전문가를 동적으로 승격·교체·사전 인출(Prefetch)하며(무잠금 병렬 슬랩 언패킹, 인접 읽기 병합, Linux `io_uring`, 런타임 `libcufile.so` GDS, 다중 NVMe 스트라이핑, `io_uring` 제한 시 멀티워커 `pread` 자동 폴백), 캐시 미스를 온디맨드 PCIe 전송과 NUMA 노드 로컬 CPU 작업 큐(Linux `x86_64` 기본 `AVX2` — `IQ2..IQ4`/`NL3`/`NL4`/`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`/`BF16`/`F16` 직접 SIMD 디코더, `VX_CPU_ISA` 옵트인 `AVX-VNNI`/`AVX-512`)로 연속 창 비용 모델(`AutoWinModel`), 기동 마이크로 트라이얼(`VX_STARTUP_TRIAL`, 기본값 `auto`는 캐시된 승자 적재, `=1`은 라이브 마이크로 트라이얼 실행), 온라인 드리프트 재계획(`VX_ONLINE_REPLAN`)에 따라 분담합니다.
-4. **투기적 MTP 트리 디코딩, 선택형 `4+1` DFlash2/DMTP 및 청크 프리필 (`src/spec/`, `src/prefill/`)**:
-   - **청크 프리필**: 44종 GGUF 가중치 형식 전체(`IQ1_S`/`VTQ_T2`/`FITQ_T2`/`NL3` ~ `Q8_0`/`BF16`)에 대한 네이티브 Volta(`sm_70`) `mma.m8n8k4` 텐서 코어 GEMM(`VTQ` Direct-`HMMA.884`, `T64` 공유 언팩·동적 `NB` MoE 커널 및 런타임 `libcublas` 밀집 GEMM), GDN 청크 텐서 코어 순환 프리필(`pf_gdn_gch6`), 128K 분할 선택 QSA 인덱싱, 단일 패스 `R > 8` 밀집 프리필, 그리고 S4 프리필 중 5-레이어(`L5/15/25/35/45`) HC-평균 탭 추출(`VX_DFLASH2_S4_PREFILL=1`)로 긴 프롬프트를 처리하며, 프리필이 쉬는 동안에는 단일 GPU 및 `PP` 다중 스테이지 전반에서 프리필 작업 공간을 VRAM 이동 시장에 대여(`ws_lend`)합니다.
-   - **투기적 MTP 트리 및 선택형 보조 드래프터 (`DFlash2` / `DMTP`)**: 1레이어 MTP 드래프터, 토큰 재활용(Token Recycling), 산문 N-gram 캐시를 결합해 후보 토큰 트리를 생성하고, 단일 배치 검증 창(`R`개 행)으로 한 번에 검증하여 가중치 읽기 비용을 여러 후보 토큰에 걸쳐 상각합니다. 보조 GPU(`VX_DFLASH2_MODEL`)가 연결되면 5-레이어 DFlash2 Block-16 하이브리드 드래프터(`4+1` Layer-45 Early-Tap Streaming) 또는 `T1` 조건부 **DMTP** 병렬 연속 드래프터를 자동 감지하며(`N=1..2` 멀티슬롯 GPU 배치 드래프팅, `N >= 4` 구간 `VX_DMTP_BATCH_MIN_CAP` 기반 무오버헤드 Native MTP 자동 폴백, Radix Prefix Cache·스냅샷 복원 시 슬롯별 KV 연속성 무결성 추적 포함), 엄격 모드(`--no-relax`·`exact`·`reproducible`·확률 샘플링·문법 강제)에서는 수학적 무손실 타깃 검증을, 무제약 그리디 `default` 모드에서는 품질 게이트 완화 수락(`relax`, `R=0.30, prose=0.10`) 타깃 검증을 적용합니다.
+4. **투기적 MTP 트리 디코딩, 선택형 `4+1`/`4+2` DFlash2/DMTP 및 청크 프리필 (`src/spec/`, `src/prefill/`)**:
+   - **청크 프리필**: 44종 GGUF 가중치 형식 전체(`IQ1_S`/`VTQ_T2`/`FITQ_T2`/`NL3` ~ `Q8_0`/`BF16`)에 대한 네이티브 Volta(`sm_70`) `mma.m8n8k4` 텐서 코어 커널 — 제로-스필 4-way SMEM 가중치 공유 및 융합 `Gate+Up+SiLU` Direct-`VTQ` `HMMA.884` MoE 프리필(`arch_pf_gemm_hook.cuh`), SMEM 스테이징 128B 코얼레스드 `VTQ` 디퀀타이저(`tpep_pf_ops.cu`), `T64` 공유 언팩·동적 `NB` MoE 커널, 예외 안전 256 MiB 유휴 VRAM FP16 밀집/HC `cuBLAS` 가중치 캐시(`>= 4.0 GiB` 여유 공간), Volta `HMMA.884` 다중 쿼리 인과 FlashAttention-2(`pf_flash_attn_volta.cuh`, `pos < 2048`), 2-스테이지 열-분리 병렬 WY 청크 GDN 점화(`pf_gdn_wy2_volta.cuh` 및 `pf_gdn_gch6`), 128K 분할 선택 QSA 인덱싱, 단일 패스 `R > 8` 밀집 프리필, S4 프리필 중 5-레이어(`L5/15/25/35/45`) 탭 추출(`VX_DFLASH2_S4_PREFILL=1`) — 로 긴 프롬프트를 처리하며, 프리필이 쉬는 동안에는 단일 GPU 및 `PP` 다중 스테이지 전반에서 프리필 작업 공간을 VRAM 이동 시장에 병렬 대여(`ws_lend`)합니다.
+   - **투기적 MTP 트리 및 선택형 보조 드래프터 (`DFlash2` / `DMTP`)**: 1레이어 MTP 드래프터(모든 비-상주 전문가가 고정 DDR4 RAM에 적재된 경우 `1× V100` `VR` `chain7` 및 `2× V100` `PP-2` `chain6` 해금 포함), 토큰 재활용(Token Recycling), 산문 N-gram 캐시를 결합해 후보 토큰 트리를 생성하고, 단일 배치 검증 창(`R`개 행)으로 한 번에 검증하여 가중치 읽기 비용을 여러 후보 토큰에 걸쳐 상각합니다. 보조 GPU(`VX_DFLASH2_MODEL`, 선택적 `VX_DFLASH2_DEVICE2`)가 연결되면 5-레이어 DFlash2 Block-16 하이브리드 드래프터(`4+1` Early-Tap Streaming / `4+2` 듀얼 드래프터 솔로 룩어헤드) 또는 `T1` 조건부 **DMTP** 병렬 연속 드래프터를 자동 감지하며(멀티슬롯 GPU 배치 드래프팅, `VX_DMTP_BATCH_MIN_CAP` 기반 무오버헤드 Native MTP 자동 폴백, Radix Prefix Cache·스냅샷 복원 시 슬롯별 KV 연속성 무결성 추적 포함), 엄격 모드(`--no-relax`·`exact`·`reproducible`·확률 샘플링·문법 강제)에서는 수학적 무손실 타깃 검증을, 무제약 그리디 `default` 모드에서는 품질 게이트 완화 수락(`relax`, `R=0.30, prose=0.10`) 타깃 검증을 적용합니다.
 5. **다중 GPU 파이프라인 및 TP/EP 런타임 (`src/multi/`)**:
-   - 각 스테이지의 로컬 CUDA 그래프(`vx::multi::Stage` + `vx::gpu::Engine`)를 정렬된 `StageGroup` 시퀀스(`PP` 크기 `1` 또는 `TP+EP` 크기 `W ∈ {2, 4, 8}`, 그룹별 `TpLaunchPool`, 분리된 `pp_in_host_link` / `pp_out` 그룹 간 `s7` 순전파 인계 및 그룹 단위 L1 웨이브프런트 중첩)로 조직하고 네이티브 아토믹 P2P 또는 비-NVLink·엄격 IOMMU 보호용 True-NUMA(`mmap + mbind + cudaHostRegister`) 더블버퍼 호스트 스테이징으로 연결하여, 이기종 다중 GPU 파이프라인(`PP`, 무플래그 비동기 2-레인 동시 서빙 `VX_PP_LANES` 및 가변 비트폭 최밀 스테이지 프리필·OOM 가드 포함), NVLink LL8/PUSH P2P 또는 순수 PCIe Multi-SM Zero-Bounce AllReduce + 4스레드 NUMA-로컬 `HostL3Reducer` + Full-Duplex Skip-Own DMA S4 프리필 기반 전량 VRAM `TP+EP`(MTP 및 다중 슬롯 서빙 포함), 또는 다중 그룹 `Hybrid`(`Dual TP-4 -> TP-4`, `Dual TP-4 -> TP-2`, `1PP + Dual TP-2 -> TP-2`, `PP + TP-4`, `TP-4 -> PP`)를 이중 버퍼 NUMA 고정 호스트 브로드캐스트 및 지연 S4 예약 0바이트 기반 풀 텐서 코어 S4 청크드 프리필(`run_hch_prefill_hybrid`)과 함께 실행합니다.
+   - 각 스테이지의 로컬 CUDA 그래프(`vx::multi::Stage` + `vx::gpu::Engine`)를 정렬된 `StageGroup` 시퀀스(`PP` 크기 `1` 또는 `TP+EP` 크기 `W ∈ {2, 4, 8}`, 그룹별 `TpLaunchPool`, 분리된 `pp_in_host_link` / `pp_out` 그룹 간 `s7` 순전파 인계 및 그룹 단위 L1 웨이브프런트 중첩)로 조직하고 네이티브 아토믹 P2P 또는 비-NVLink·엄격 IOMMU 보호용 True-NUMA(`mmap + mbind + cudaHostRegister`) 더블버퍼 호스트 스테이징으로 연결하여, 이기종 다중 GPU 파이프라인(`PP`, `8256`/`4128` `s7` 패스 정렬 + `pf_hyper_f16s_wire.h` 블록 스케일 `FP16` 호스트 와이어 + 영속 NUMA 고정 `h_stage[0..1]`, 비동기 2-레인 동시 서빙 `VX_PP_LANES` 및 가변 비트폭 최밀 스테이지 프리필·OOM 가드 포함), NVLink `3-peer`/`RSAG` `LL16` P2P 또는 순수 PCIe 4-스트림 `16`-CTA 호스트 메일박스 AllReduce + 블록 스케일 `INT8`/`FP16` 시퀀스 병렬(`SP`) `TP-EP` 프리필 집합통신 기반 전량 VRAM `TP+EP`(MTP 및 다중 슬롯 서빙 포함), 또는 다중 그룹 `Hybrid`(`Dual TP-4 -> TP-4`, `Dual TP-4 -> TP-2`, `1PP + Dual TP-2 -> TP-2`, `PP + TP-4`, `TP-4 -> PP`)를 이중 버퍼 NUMA 고정 호스트 브로드캐스트 및 지연 S4 예약 0바이트 기반 풀 텐서 코어 S4 청크드 프리필(`run_hch_prefill_hybrid`)과 함께 실행합니다.
 6. **서빙 스케줄러 및 HTTP API (`src/serve/`)**:
-   - 명시적인 KV/GDN 상태 예산 아래 다중 디코딩 슬롯과 무중단 인터리빙 프리필 청크(`VX_PREFILL_INTERLEAVE=1`)를 스케줄링하며, 단일 GPU·`PP`·`TP+EP`·`Hybrid` 전 모드에서 동적 참조 카운팅 64토큰 **물리 KV 페이지 풀(`VX_PAGED_KV=1`)** 및 Copy-on-Write **기수 프리픽스 캐시(`VX_RADIX_CACHE=1`)**(어텐션 KV 페이지, 순환 GDN 상태, 다중 랭크 종단 MTP 스냅샷 동기 복원, 비-재현 `default` 모드에서 `--opt-in gdn-fp16`으로 IEEE `fp16` 상태 압축 활성화, `VX_GDN_STATE_FP16=1` 단독 지정은 거부되며 `VX_GDN_STATE_FP16=0`으로 강제 해제 가능)를 제공하고, 비제약 그리디 `default` 디코딩 시 품질 검증을 통과한 완화 그리디 수락(`relax`, `R=0.30, prose=0.10`)을 기본 활성화하며(`temperature > 0`, 구조화 출력·문법 활성 시, 또는 `exact` / `reproducible` 모드에서는 자동 OFF; `--no-relax`, `VX_DEFAULT_RELAX=0`, 또는 요청별 `"vx_relax": 0`으로 해제), OpenAI·제어(`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/v1/status`, `/health`, `/v1/cancel`, `/v1/sleep`, `/v1/wake`, `/tokenize`, `/detokenize`) 및 Ollama(`/api/chat`, `/api/generate`, `/api/tags`, `/api/version`, `/api/ps`, `/api/show`) 호환 API를 노출합니다.
+   - 명시적인 KV/GDN 상태 예산 아래 다중 디코딩 슬롯과 무중단 인터리빙 프리필 청크(`VX_PREFILL_INTERLEAVE=1`)를 스케줄링하며, 단일 GPU·`PP`·`TP+EP`·`Hybrid` 전 모드에서 동적 참조 카운팅 64토큰 **물리 KV 페이지 풀(`VX_PAGED_KV=1`)**, Copy-on-Write **기수 프리픽스 캐시(`VX_RADIX_CACHE=1`)**(어텐션 KV 페이지, 순환 GDN 상태, 다중 랭크 종단 MTP 스냅샷 동기 복원, 비-재현 `default` 모드 `--opt-in gdn-fp16` 지원), 그리고 정형 JSON Schema / GBNF 디코딩을 가속하는 워드 단위 `uint64_t` GPU/AVX2 **문법 비트마스크 캐싱**(`src/serve/grammar.cpp`)을 제공하고, 비제약 그리디 `default` 디코딩 시 품질 검증을 통과한 완화 그리디 수락(`relax`, `R=0.30, prose=0.10`)을 기본 활성화하며(`temperature > 0`, 구조화 출력·문법 활성 시, 또는 `exact` / `reproducible` 모드에서는 자동 OFF; `--no-relax`, `VX_DEFAULT_RELAX=0`, 또는 요청별 `"vx_relax": 0`으로 해제), OpenAI·제어(`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/v1/status`, `/health`, `/v1/cancel`, `/v1/sleep`, `/v1/wake`, `/tokenize`, `/detokenize`) 및 Ollama(`/api/chat`, `/api/generate`, `/api/tags`, `/api/version`, `/api/ps`, `/api/show`) 호환 API를 노출합니다.
 
 ---
 
@@ -458,11 +461,11 @@ flowchart TD
 ### 3. 하드웨어 적응형 정책 및 커널 등록부
 
 #### 아키텍처 인지형 정책 (`src/gpu/arch_policy.cuh` & `src/plan/hw_profile.h`)
-- **Volta `sm_70` 아키텍처 팩 (`src/arch/volta/` 및 `src/gpu/arch_policy.cuh`)**: 기본값으로 네이티브 `sm_70` SASS 전용 빌드(`CX_ARCH_PACK=volta`, `CX_CUDA_ARCH=70-real`, CUDA 12.8/12.9)를 수행하며 Volta 전용 `mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32` 텐서 코어 커널(`hc_tc_volta.cuh`, `l1x_tc2_volta.cuh`, `arch_tc2_table.cuh`, `arch_pf_gemm_hook.cuh`), 96 KB 공유 메모리 LUT 스테이징, `__dp4a` INT8 내적, `recommended_pull_ctas(sm_count)`를 활성화합니다.
+- **Volta `sm_70` 아키텍처 팩 (`src/arch/volta/` 및 `src/gpu/arch_policy.cuh`)**: 기본값으로 네이티브 `sm_70` SASS 전용 빌드(`CX_ARCH_PACK=volta`, `CX_CUDA_ARCH=70-real`, CUDA 12.8/12.9)를 수행하며 Volta 전용 `mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32` 텐서 코어 커널(`hc_tc_volta.cuh`, `l1x_tc2_volta.cuh`, `arch_tc2_table.cuh`, `arch_pf_gemm_hook.cuh`, `pf_flash_attn_volta.cuh`, `pf_gdn_wy2_volta.cuh`), 96 KB 공유 메모리 LUT 스테이징, `__dp4a` INT8 내적, `recommended_pull_ctas(sm_count)`를 활성화합니다.
 - **통합 하드웨어 용량·대역폭 판정 (`src/plan/hw_profile.h`)**: 12 GB Titan V, 16 GB Tesla V100-SXM2/PCIe, 32 GB Tesla V100-SXM2/PCIe, 협대역 PCIe 라이저 및 다중 GPU NVLink·순수 PCIe Volta 서버까지 감지된 VRAM과 PCIe 대역폭에 맞춰 기본 서빙 슬롯·문맥 길이, 프리필 작업 공간, 전문가 스테이징 버퍼, 링크 스케줄러 비동기 옵션(`g2_async`, `defer_after`, `pull_async`)을 조정합니다.
 
 #### 자기 선택형 커널 등록부 (`src/kern/registry.h`)
-- 모든 양자화 GEMV/GEMM, 어텐션, GDN, 전문가 커널 및 오프로딩 정책 항목은 연산 이름(`op`), 구현 계열(`impl`), 가중치 양자화 형식(`F32`, `F16`, `BF16`, `Q1_0`, `Q2_0`, `Q4_0..Q8_1`, `Q2_K..Q8_K`, `IQ1_S`, `IQ1_M`, `IQ2_XXS..IQ4_XS`, `TQ1_0`, `TQ2_0`, `MXFP4`, `NVFP4`, `VX_NVFP4`, `VX_NVFP3`, GGUF 네이티브 `FITQ_T2..FITQ_T5` 타입 `58..63` 등 38종), 행 버킷 구간(`r_min`, `r_max`), 대상 아키텍처(`CardMatch{cc_major, cc_minor}`), 정밀도 등급(`Precision::Exact`, `Lossy`, `Unverified`)을 담은 `vx::kern::Entry`를 `vx::kern::Registry`에 등록합니다.
+- 모든 양자화 GEMV/GEMM, 어텐션, GDN, 전문가 커널 및 오프로딩 정책 항목은 연산 이름(`op`), 구현 계열(`impl`), 가중치 양자화 형식(`F32`, `F16`, `BF16`, `Q1_0`, `Q2_0`, `Q4_0..Q8_1`, `Q2_K..Q8_K`, `IQ1_S`, `IQ1_M`, `IQ2_XXS..IQ4_XS`, `TQ1_0`, `TQ2_0`, `MXFP4`, `NVFP4`, `VX_NVFP4`, `VX_NVFP3`, GGUF 네이티브 `FITQ_T2..FITQ_T5` 타입 `58..63`, GGUF 네이티브 `VTQ_T2..VTQ_T5` 타입 `64..69` 등 총 44종), 행 버킷 구간(`r_min`, `r_max`), 대상 아키텍처(`CardMatch{cc_major, cc_minor}`), 정밀도 등급(`Precision::Exact`, `Lossy`, `Unverified`)을 담은 `vx::kern::Entry`를 `vx::kern::Registry`에 등록합니다.
 - `--mode exact`(또는 `VX_STRICT_VERIFIED=1`)에서는 `sm_70` 종단간 참조 교사 강제(TF) $\text{KL} \le 0.001$ 검증을 통과한 `(op, format)` 조합(`gemv` 10종, `pf_gemm_hilo` 14종 GGUF + `NL3_32`/`NL3_8` 및 `_L4` 3종, `expert_gate_up` 9종, `expert_down` 3종[`IQ4_NL`, `Q2_0`, `Q8_0`], `AVX2` 전용 CPU `gu` 9종 / `down` 3종)의 `Precision::Exact` 커널만 선택되며(`--verify` 지정 시 예외), `--mode default` 및 `--mode reproducible`에서는 2단계 선택기가 검증된 커널을 우선 고른 뒤 종단 모델 KL 미측정 연산·형식 조합에 한해 `vx gpu-kcheck` 검증을 마친 호환 커널(`kcheck_compat = true`)로 안전하게 폴백합니다.
 
 ---
@@ -514,13 +517,15 @@ VoltaXceed/
 │   │   │   ├── arch_pf_gemm_hook.cuh  # 기본 프리필 GEMM 훅 스텁
 │   │   │   ├── arch_registry_hook.cpp # 기본 커널 등록부 훅 스텁
 │   │   │   └── arch_tc2_table.cuh     # 기본 TC2 승자표 스텁
-│   │   └── volta/                     # 수작업 최적화 NVIDIA Volta (`sm_70`) 텐서 코어 및 `T64` 프리필 팩
+│   │   └── volta/                     # 수작업 최적화 NVIDIA Volta (`sm_70`) 텐서 코어, FlashAttention-2, WY GDN 및 `T64`/4-way VTQ 프리필 팩
 │   │       ├── arch_pack.cmake        # Volta 팩 소스 및 `sm_70` 빌드 연결
 │   │       ├── hc_tc_volta.cuh        # `mma.sync.aligned.m8n8k4` FP16 텐서 코어 HC / 밀집 GEMV
 │   │       ├── l1x_tc2_volta.cuh      # Volta 다중 행 L1X 디코드 TC2 커널 (Q6_K/Q4_K/Q5_K + 병합 Q8_0·BF16 22비트 TC @ 런치 R∈[9,16])
 │   │       ├── arch_decode_hooks.cuh  # Volta 디코드 HC-TC / 라우터 / L1X 훅
 │   │       ├── arch_tc2_table.cuh     # 정적 형상별 Volta 디코드 TC2 승자표
-│   │       ├── arch_pf_gemm_hook.cuh  # Volta `T64` 공유 언팩 MoE 프리필 (`IQ2..IQ4`, `Q2_0/Q5_0/Q6_K/Q8_0`, `MXFP4/NVFP4`, `BF16/F16`, `NL3/NL4`)
+│   │       ├── arch_pf_gemm_hook.cuh  # Volta `T64` 공유 언팩 MoE 프리필 + 제로-스필 4-way/융합 `Gate+Up+SiLU` Direct-`VTQ` `HMMA.884` 커널 (`VTQ_T2..T5`, `FITQ`, `IQ2..IQ4`, `Q2_0/Q5_0/Q6_K/Q8_0`, `MXFP4/NVFP4`, `BF16/F16`, `NL3/NL4`)
+│   │       ├── pf_flash_attn_volta.cuh # Volta `HMMA.884` 다중 쿼리 GQA 인과 FlashAttention-2 프리필 (`pos < 2048`)
+│   │       ├── pf_gdn_wy2_volta.cuh   # Volta 2-스테이지 열-분리 병렬 WY 청크 GDN 프리필 점화 커널
 │   │       └── arch_registry_hook.cpp # Volta 아키텍처 팩 식별(`pack_name() -> "volta"`) 및 등록부 확장 훅
 │   ├── platform/                      # OS 추상화, NUMA/CPU 친화도, 파일 I/O, RAM 탐색
 │   │   ├── platform.h                 # 크로스 플랫폼 메모리, 스레딩, 고해상도 타이머 및 파일 API
@@ -584,6 +589,7 @@ VoltaXceed/
 │   │   ├── expert_lane_layout.h       # 배치 불변(Batch-Invariant) 전문가 커널을 위한 워프/레인 분할 기하 구조
 │   │   ├── qsa_fast.cuh               # 양자화 희소 어텐션(QSA) 및 라이트닝 인덱서 커널
 │   │   ├── kv_q8.cuh                  # 양자화 KV 캐시 읽기/쓰기 커널
+│   │   ├── vtq_direct.cuh / vtq_kernels.cuh # Volta `sm_70` 8x128 Quadpair Direct-HMMA.884 레지스터 코드북 VTQ_T2..T5 MoE·프리필 커널
 │   │   ├── fitq_kernels.cuh           # 무스필 Volta `sm_70` FITQ-128 FWHT + SMEM LUT + `dp4a` 밀집 및 HC3 MoE 커널 (`ff=512 nb4`)
 │   │   ├── fitq_smem_dec.cuh          # 디코드·`T64` 프리필 공용 32비트 정렬 공유메모리 FITQ-128 블록/스케일 디코더
 │   │   ├── nl3_shfl_lut.cuh           # 워프 셔플 LUT 역양자화 (`__shfl_sync` 코드북 조회)
@@ -661,7 +667,8 @@ VoltaXceed/
 │   │   ├── dsampler.h / dsampler_dev.cuh / dsampler_gpu.h / .cuh # 디바이스 상주 드래프트 및 검증 샘플러
 │   │   ├── drafter_file.h / .cpp      # MTP 드래프터 GGUF 가중치 로더 및 검증기
 │   │   ├── draft_vocab.h              # 축소된 드래프트 어휘 매핑 테이블
-│   │   ├── dflash2_bridge.h / dflash2_engine.cuh / dflash2_cuda.cu / dflash2_stub.cpp # 선택형 4+1 DFlash2 및 T1 조건부 DMTP 드래프터
+│   │   ├── lang_guard.h / .cpp        # 프롬프트 인지형 비-한/영 스크립트 금지 마스크 (`--lang-guard off|auto|force`, `--ban-mask`)
+│   │   ├── dflash2_bridge.h / dflash2_engine.cuh / dflash2_cuda.cu / dflash2_stub.cpp # 선택형 4+1/4+2 DFlash2 및 T1 조건부 DMTP 드래프터
 │   │   ├── side_drafter.cuh           # 보조 사이드 GPU 드래프터 스트리밍 조율
 │   │   ├── suffix_drafter.h           # 온라인 접미사 트리 정밀 연속 드래프터
 │   │   ├── token_recycling.h          # 인접 행렬 토큰 재활용 (오버헤드 없는 드래프트 분기 백업)
@@ -679,8 +686,9 @@ VoltaXceed/
 │   │   ├── prefill.cmake              # 청크 프리필 CMake 소스 목록
 │   │   ├── engine_track.cuh           # 청크 프리필 트랙 통합, 작업 공간 대여, PP / TP+EP / Hybrid S4 드라이버
 │   │   ├── prefill.h                  # 청크 프리필 설정 및 측정 지표
-│   │   ├── pf_engine.cuh              # 디바이스 측 그룹화 전문가 GEMM, 다중 랭크 PfPipe 및 청크 어텐션 실행
-│   │   ├── tpep_cublas.cuh / tpep_pf_ops.h / tpep_pf_ops.cu # 런타임 dlopen cuBLAS 밀집 프리필 GEMM 및 TP+EP 프리필 연산
+│   │   ├── pf_engine.cuh              # 디바이스 측 그룹화 전문가 GEMM, 다중 랭크 PfPipe, 융합 VTQ 디스패치 및 청크 어텐션 실행
+│   │   ├── pf_hyper_f16s_wire.h       # `PP`·`SP` 프리필 전송용 블록 스케일 FP16 (`PfHyperF16sBlk128`) 호스트 와이어 인코딩
+│   │   ├── tpep_cublas.cuh / tpep_pf_ops.h / tpep_pf_ops.cu # 런타임 dlopen cuBLAS 밀집/MoE GEMM, 유휴 VRAM FP16 가중치 캐시, SMEM 스테이징 128B 코얼레스드 VTQ 디퀀트 및 `SP` TP+EP 프리필 집합통신
 │   │   ├── host_plan.h                # 호스트 측 청크 라우팅 히스토그램 및 대량 전문가 스테이징 계획기
 │   │   └── vx_pf_main.cpp             # 독립 실행형 프리필 벤치마크 드라이버
 │   ├── multi/                         # 다중 GPU 레이어 분할 파이프라인 병렬화
@@ -703,7 +711,7 @@ VoltaXceed/
 │   │   ├── ollama.h / .cpp            # Ollama `/api/generate`, `/api/chat`, & `/api/tags` 핸들러
 │   │   ├── tokenizer.h / .cpp         # GGUF BPE 토크나이저 (UTF-8 바이트 폴백, 특수 토큰, 어휘 조회)
 │   │   ├── chat_template.h / .cpp     # ChatML / Qwen3 도구 호출 및 추론(<think>) 프롬프트 포매터
-│   │   ├── grammar.h / .cpp           # JSON 스키마 및 구조화 출력 제약 상태 머신
+│   │   ├── grammar.h / .cpp           # 워드 단위 `uint64_t` GPU/AVX2 비트마스크 캐싱을 지원하는 JSON 스키마·GBNF 제약 상태 머신
 │   │   ├── sha256.h / .cpp            # 프리픽스 캐시 키 및 샤드 영수증용 SHA-256 구현체
 │   │   ├── notice.h / .cpp            # 기동 시 하드웨어 및 설정 진단 배너 출력기
 │   │   ├── cli.h / .cpp               # 명령줄 파서 및 대화형 `vx chat` REPL
@@ -730,9 +738,9 @@ VoltaXceed/
 
 유지보수 투명성을 위해 현재 코드베이스가 안고 있는 구조적 부채를 수치로 명시하고 단계적 해소 계획을 추적합니다:
 
-- **현재 규모 (`src/`)**: C/C++/CUDA 소스·헤더 `254`개 파일, 총 **`195,334`줄**.
-- **200 KB 이상 대형 `.cuh` 헤더 (`6`개)**: CUDA 그래프 캡처 경계 전반에서 인라이닝을 유지하기 위해 `src/gpu/tracks.cuh`를 `src/gpu/engine.cu` 단일 번역 단위(TU)로 통합 컴파일해 온 결과, 6개 `.cuh` 파일이 200 KB를 넘습니다(`dflash2_engine.cuh` `339.4 KB`, `spec_step_runtime.cuh` `308.7 KB`, `multi/engine_track.cuh` `292.5 KB`, `engine_impl.cuh` `272.8 KB`, `pf_engine.cuh` `262.3 KB`, `offload/engine_track.cuh` `216.2 KB`).
-- **`VX_*` 환경 변수 표면**: 소스 전체에 **`556`개의 고유 `VX_*` 문자열 리터럴**이 존재하며, 이 중 사용자 공개 설정 변수는 `src/core/env_registry.h`(`vx::kPublicEnvVars`)에 등록된 **공식 `69`종**(`vx-plan-fixture` PASS 27이 [CLI_AND_ENV.md](CLI_AND_ENV.md) 문서화 정합성을 CI에서 자동 검증하며 `vx env`로 조회 가능)이고 나머지는 커널 개발·어블레이션·진단용 내부 노브입니다.
+- **현재 규모 (`src/`)**: C/C++/CUDA 소스·헤더 `257`개 파일, 총 **`202,308`줄**.
+- **200 KB 이상 대형 `.cuh` 헤더 (`6`개)**: CUDA 그래프 캡처 경계 전반에서 인라이닝을 유지하기 위해 `src/gpu/tracks.cuh`를 `src/gpu/engine.cu` 단일 번역 단위(TU)로 통합 컴파일해 온 결과, 6개 `.cuh` 파일이 200 KB를 넘습니다(`dflash2_engine.cuh` `387.5 KB`, `spec_step_runtime.cuh` `316.5 KB`, `multi/engine_track.cuh` `303.3 KB`, `pf_engine.cuh` `279.1 KB`, `engine_impl.cuh` `272.8 KB`, `offload/engine_track.cuh` `216.2 KB`).
+- **`VX_*` 환경 변수 표면**: 소스 전체에 **`569`개의 고유 `VX_*` 문자열 리터럴**이 존재하며, 이 중 사용자 공개 설정 변수는 `src/core/env_registry.h`(`vx::kPublicEnvVars`)에 등록된 **공식 `69`종**(`vx-plan-fixture` PASS 27이 [CLI_AND_ENV.md](CLI_AND_ENV.md) 문서화 정합성을 CI에서 자동 검증하며 `vx env`로 조회 가능)이고 나머지는 커널 개발·어블레이션·진단용 내부 노브입니다.
 - **단계적 모듈화 로드맵** (성능 회귀 격리를 위해 기능 PR과 분리해 순차 진행):
   1. `pf_engine.cuh`·`spec_step_runtime.cuh`의 호스트 오케스트레이션 코드를 별도 `.cpp`/`.cu` TU로 분리하고 핫 커널 래퍼만 `.cuh`에 남김.
   2. 내부 진단/어블레이션 `VX_*` 파싱을 단일 타입 구조체(`DevOverrides`)로 통합하고 검증 완료된 구형 실험 노브를 단계적으로 제거.
