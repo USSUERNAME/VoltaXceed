@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 namespace vx::gpu {
 
@@ -46,21 +47,22 @@ inline void pf_pack_hyper_i8s_host(const float* src, void* dst, int rows, int hc
             }
         }
 
-        float dn;
-        float inv;
+        // Keep the scale representable even for subnormals. At FLT_MAX the
+        // rounded quotient can decode to infinity when multiplied by 127.
+        float dn = 0.0f;
         if (amax > 0.0f) {
-            dn = amax / 127.0f;
-            inv = 127.0f / amax;
-        } else {
-            dn = 0.0f;
-            inv = 0.0f;
+            dn = std::max(amax / 127.0f, std::numeric_limits<float>::denorm_min());
+            if (static_cast<double>(dn) * 127.0 > std::numeric_limits<float>::max()) {
+                dn = std::nextafter(dn, 0.0f);
+            }
         }
-
+        // A float reciprocal can overflow even for normal inputs near 1e-37.
+        const double inv = dn > 0.0f ? 1.0 / dn : 0.0;
         dst_blocks[bi].dn = dn;
 
         for (int i = 0; i < 128; ++i) {
-            float x = std::isfinite(blk_src[i]) ? blk_src[i] * inv : 0.0f;
-            int q = static_cast<int>(std::lrintf(x));
+            const double x = std::isfinite(blk_src[i]) ? blk_src[i] * inv : 0.0f;
+            int q = static_cast<int>(std::lrint(x));
             q = std::clamp(q, -127, 127);
             dst_blocks[bi].qs[i] = static_cast<int8_t>(q);
         }
