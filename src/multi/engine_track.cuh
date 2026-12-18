@@ -4604,7 +4604,6 @@ inline std::unordered_map<void*, size_t>& numa_mmap_sizes() {
   return tbl;
 }
 
-
 static inline int query_gpu_numa_node(int gpu_dev) {
 #if defined(__linux__)
   if (gpu_dev < 0) return -1;
@@ -4613,13 +4612,14 @@ static inline int query_gpu_numa_node(int gpu_dev) {
   for (char* q = bdf; *q; ++q) if (*q >= 'A' && *q <= 'F') *q = static_cast<char>(*q - 'A' + 'a');
   int node = -1;
   std::ifstream nf(std::string("/sys/bus/pci/devices/") + bdf + "/numa_node");
-  if (nf) nf >> node;
+  if (!(nf >> node)) return -1;
   return node >= 0 ? node : -1;
 #else
   (void)gpu_dev;
   return -1;
 #endif
 }
+
 static inline cudaError_t numa_pinned_alloc(void** out, size_t bytes, int gpu_dev) {
   *out = nullptr;
   if (bytes == 0) return cudaSuccess;
@@ -4630,15 +4630,7 @@ static inline cudaError_t numa_pinned_alloc(void** out, size_t bytes, int gpu_de
   const size_t aligned = (bytes + psz - 1ull) & ~(psz - 1ull);
   void* p = mmap(nullptr, aligned, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (p != MAP_FAILED) {
-    int node = -1;
-    if (gpu_dev >= 0) {
-      char bdf[32] = {};
-      if (cudaDeviceGetPCIBusId(bdf, sizeof(bdf), gpu_dev) == cudaSuccess) {
-        for (char* q = bdf; *q; ++q) if (*q >= 'A' && *q <= 'F') *q = static_cast<char>(*q - 'A' + 'a');
-        std::ifstream nf(std::string("/sys/bus/pci/devices/") + bdf + "/numa_node");
-        if (nf) nf >> node;
-      }
-    }
+    const int node = query_gpu_numa_node(gpu_dev);
     if (node >= 0 && node < 64) {
       unsigned long nodemask = (1UL << static_cast<unsigned>(node));
       // MPOL_BIND=2, MPOL_PREFERRED=1; MPOL_MF_STRICT(1)|MPOL_MF_MOVE(2)=3

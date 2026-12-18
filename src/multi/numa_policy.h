@@ -24,7 +24,7 @@ inline int pick_majority_numa_node(const std::vector<StageNumaInfo>& stages) noe
     // Collect valid numa nodes and their counts, preserving first-occurrence order for tie-breaking.
     // We use a simple O(N^2) approach to avoid heap allocation.
     // For each unique valid numa_node, count occurrences and track the first index it appears.
-    
+
     int best_node = -1;
     int best_count = 0;
     int best_first_index = -1;
