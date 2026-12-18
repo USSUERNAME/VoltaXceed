@@ -3761,6 +3761,564 @@ void test_pr48_r5_exact_prompt_reuse_only_for_pf_far() {
   }
 }
 
+std::string to_gpt2_byte_alphabet(std::string_view raw) {
+  std::array<uint32_t, 256> alpha{};
+  uint32_t extra = 0;
+  for (uint32_t b = 0; b < 256; ++b) {
+    const bool printable = (b >= 0x21 && b <= 0x7E) || (b >= 0xA1 && b <= 0xAC) || (b >= 0xAE);
+    alpha[b] = printable ? b : (256u + extra++);
+  }
+  std::string out;
+  for (unsigned char ch : raw) {
+    const uint32_t cp = alpha[ch];
+    if (cp < 0x80) {
+      out.push_back(static_cast<char>(cp));
+    } else {
+      out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+      out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+  }
+  return out;
+}
+
+vx::serve::VocabData make_mistral_test_vocab(const std::string& pre, const std::string& tmpl, bool add_bos = true) {
+  vx::serve::VocabData vd;
+  vd.model = "gpt2";
+  vd.pre = pre;
+  vd.add_bos = add_bos;
+  for (uint32_t b = 0; b < 256; ++b) {
+    const char ch = static_cast<char>(b);
+    vd.tokens.push_back(to_gpt2_byte_alphabet(std::string_view(&ch, 1)));
+    vd.types.push_back(vx::serve::kTokNormal);
+  }
+  auto add_norm = [&](std::string_view raw) -> int32_t {
+    const int32_t id = static_cast<int32_t>(vd.tokens.size());
+    vd.tokens.push_back(to_gpt2_byte_alphabet(raw));
+    vd.types.push_back(vx::serve::kTokNormal);
+    return id;
+  };
+  auto add_sp = [&](const char* txt, vx::serve::TokenType tp) -> int32_t {
+    const int32_t id = static_cast<int32_t>(vd.tokens.size());
+    vd.tokens.emplace_back(txt);
+    vd.types.push_back(tp);
+    return id;
+  };
+  // Whole normal tokens (matched directly via ignore_merges with empty merges list)
+  (void)add_norm("Hello");
+  (void)add_norm(" world");
+  (void)add_norm("123");
+  (void)add_norm("456");
+  (void)add_norm("789");
+  (void)add_norm("\xEC\x84\x9C\xEC\x9A\xB8\xEC\x8B\x9C");  // "서울시"
+  vd.bos = add_sp("<s>", vx::serve::kTokControl);
+  vd.eos = add_sp("</s>", vx::serve::kTokControl);
+  (void)add_sp("[INST]", vx::serve::kTokControl);
+  (void)add_sp("[/INST]", vx::serve::kTokControl);
+  (void)add_sp("[SYSTEM_PROMPT]", vx::serve::kTokControl);
+  (void)add_sp("[/SYSTEM_PROMPT]", vx::serve::kTokControl);
+  (void)add_sp("[THINK]", vx::serve::kTokControl);
+  (void)add_sp("[/THINK]", vx::serve::kTokControl);
+  (void)add_sp("[TOOL_CALLS]", vx::serve::kTokControl);
+  (void)add_sp("[CALL_ID]", vx::serve::kTokControl);
+  (void)add_sp("[ARGS]", vx::serve::kTokControl);
+  (void)add_sp("[TOOL_RESULTS]", vx::serve::kTokControl);
+  (void)add_sp("[/TOOL_RESULTS]", vx::serve::kTokControl);
+  vd.chat_template = tmpl;
+  return vd;
+}
+
+void test_mistral5_tekken_and_serve_protocol() {
+  using vs = std::vector<std::string>;
+  // 1) Tekken v15 (tekken-num3 & tekken) pre-split, ignore_merges, special tokens
+  {
+    vx::serve::Tokenizer tok3(make_mistral_test_vocab("tekken-num3", "", true));
+    check(tok3.pre_split("HTTPRequest") == vs{"HTTPRequest"}, "tekken-num3: HTTPRequest stays one piece");
+    check(tok3.pre_split("camelCase") == vs{"camel", "Case"}, "tekken-num3: camelCase splits before Upper");
+    check(tok3.pre_split("HTTP") == vs{"HTTP"}, "tekken-num3: ALLCAPS via Alt 2");
+    check(tok3.pre_split(" HTTPRequest") == vs{" HTTPRequest"}, "tekken-num3: leading space + HTTPRequest");
+    check(tok3.pre_split("!ABC") == vs{"!ABC"}, "tekken-num3: leading punct + ALLCAPS via Alt 2");
+    check(tok3.pre_split("aB") == vs{"a", "B"}, "tekken-num3: lower then upper");
+    check(tok3.pre_split("\xEC\x84\x9C\xEC\x9A\xB8\xEC\x8B\x9C") == vs{"\xEC\x84\x9C\xEC\x9A\xB8\xEC\x8B\x9C"},
+          "tekken-num3: Hangul Lo run stays together");
+    check(tok3.pre_split("\xEC\x84\x9C" "A") == vs{"\xEC\x84\x9C", "A"},
+          "tekken-num3: Lo followed by Lu backtracks U* cleanly");
+    check(tok3.pre_split("Stra\xC3\x9F" "e") == vs{"Stra\xC3\x9F" "e"},
+          "tekken-num3: German ß (kExtraLower) stays in word");
+    check(tok3.pre_split("1") == vs{"1"}, "tekken-num3: 1 digit");
+    check(tok3.pre_split("12") == vs{"12"}, "tekken-num3: 2 digits");
+    check(tok3.pre_split("123") == vs{"123"}, "tekken-num3: 3 digits");
+    check(tok3.pre_split("1234") == vs{"1", "234"}, "tekken-num3: 4 digits right-aligned");
+    check(tok3.pre_split("12345") == vs{"12", "345"}, "tekken-num3: 5 digits right-aligned");
+    check(tok3.pre_split("123456") == vs{"123", "456"}, "tekken-num3: 6 digits right-aligned");
+    check(tok3.pre_split("1234567") == vs{"1", "234", "567"}, "tekken-num3: 7 digits right-aligned");
+    check(tok3.pre_split("1234567890") == vs{"1", "234", "567", "890"}, "tekken-num3: 10 digits right-aligned");
+    check(tok3.pre_split(" /foo") == vs{" /", "foo"}, "tekken-num3: leading space + slash + word");
+    check(tok3.pre_split("://\n") == vs{"://\n"}, "tekken-num3: punct + trailing newline");
+    check(tok3.pre_split("!\n//\n") == vs{"!\n//\n"}, "tekken-num3: punct + mixed newline/slash tail");
+
+    // tekken (num3 == false) splits digits individually
+    vx::serve::Tokenizer tok1(make_mistral_test_vocab("tekken", "", true));
+    check(tok1.pre_split("1234567") == vs{"1", "2", "3", "4", "5", "6", "7"},
+          "tekken: single-digit splitting when num3=false");
+
+    // ignore_merges matches whole normal tokens directly without BPE merge table
+    const auto ids_hw = tok3.encode("Hello world", false);
+    check(ids_hw.size() == 2 && tok3.decode(ids_hw) == "Hello world",
+          "tekken-num3: ignore_merges matches whole normal tokens directly");
+    const auto ids_ko = tok3.encode("\xEC\x84\x9C\xEC\x9A\xB8\xEC\x8B\x9C", false);
+    check(ids_ko.size() == 1 && tok3.decode(ids_ko) == "\xEC\x84\x9C\xEC\x9A\xB8\xEC\x8B\x9C",
+          "tekken-num3: ignore_merges matches whole UTF-8 Hangul normal token");
+
+    // Special tokens match as single IDs when parse_special=true
+    const auto ids_sp = tok3.encode("<s>[INST]Hello[/INST][THINK][TOOL_CALLS]", true);
+    check(ids_sp.size() == 6 && ids_sp[0] == tok3.find("<s>") && ids_sp[1] == tok3.find("[INST]") &&
+              ids_sp[3] == tok3.find("[/INST]") && ids_sp[4] == tok3.find("[THINK]") &&
+              ids_sp[5] == tok3.find("[TOOL_CALLS]"),
+          "tekken-num3: Mistral v15 control tokens encode to exact special ids");
+  }
+
+  // 1b) P1-10: Tekken without tokenizer.ggml.merges runs exact rank-based BPE (lower normal token ID merges first)
+  {
+    auto make_rank_vocab = [](std::initializer_list<std::pair<std::string, vx::serve::TokenType>> lead_specials,
+                              std::initializer_list<std::string> extra_normal) {
+      vx::serve::VocabData vd;
+      vd.model = "gpt2";
+      vd.pre = "tekken-num3";
+      vd.add_bos = false;
+      for (const auto& [txt, tp] : lead_specials) {
+        vd.tokens.push_back(txt);
+        vd.types.push_back(tp);
+      }
+      for (uint32_t b = 0; b < 256; ++b) {
+        const char ch = static_cast<char>(b);
+        vd.tokens.push_back(to_gpt2_byte_alphabet(std::string_view(&ch, 1)));
+        vd.types.push_back(vx::serve::kTokNormal);
+      }
+      for (const auto& raw : extra_normal) {
+        vd.tokens.push_back(to_gpt2_byte_alphabet(raw));
+        vd.types.push_back(vx::serve::kTokNormal);
+      }
+      return vd;
+    };
+
+    // Whole-piece match & partial merge: "abc" -> [id("ab"), byte('c')] when "ab" exists and "abc"/"bc" do not
+    {
+      vx::serve::Tokenizer tr(make_rank_vocab({}, {"whole", "ab"}));
+      const int32_t id_whole = tr.find(to_gpt2_byte_alphabet("whole"));
+      const int32_t id_ab = tr.find(to_gpt2_byte_alphabet("ab"));
+      const int32_t id_c = tr.find(to_gpt2_byte_alphabet("c"));
+      check(tr.encode("whole", false) == std::vector<int32_t>{id_whole},
+            "P1-10 tekken rank-BPE: whole-piece match");
+      const auto ids_abc = tr.encode("abc", false);
+      check(ids_abc == std::vector<int32_t>({id_ab, id_c}) && tr.decode(ids_abc) == "abc",
+            "P1-10 tekken rank-BPE: partial merge abc -> [ab, c] instead of raw bytes");
+    }
+
+    // Rank priority: ab rank < bc rank vs bc rank < ab rank
+    {
+      vx::serve::Tokenizer tr_ab(make_rank_vocab({}, {"ab", "bc"}));
+      const auto ids_ab = tr_ab.encode("abc", false);
+      check(ids_ab == std::vector<int32_t>({tr_ab.find("ab"), tr_ab.find("c")}) && tr_ab.decode(ids_ab) == "abc",
+            "P1-10 tekken rank-BPE: lower rank ab merges before bc");
+
+      vx::serve::Tokenizer tr_bc(make_rank_vocab({}, {"bc", "ab"}));
+      const auto ids_bc = tr_bc.encode("abc", false);
+      check(ids_bc == std::vector<int32_t>({tr_bc.find("a"), tr_bc.find("bc")}) && tr_bc.decode(ids_bc) == "abc",
+            "P1-10 tekken rank-BPE: lower rank bc merges before ab");
+
+      // Tie-breaking by leftmost position & chained merges on "abab" and "abcd"
+      vx::serve::Tokenizer tr_chain(make_rank_vocab({}, {"ab", "cd", "bc"}));
+      const auto ids_abab = tr_chain.encode("abab", false);
+      check(ids_abab == std::vector<int32_t>({tr_chain.find("ab"), tr_chain.find("ab")}),
+            "P1-10 tekken rank-BPE: leftmost tie-breaking merges ab+ab");
+      const auto ids_abcd = tr_chain.encode("abcd", false);
+      check(ids_abcd == std::vector<int32_t>({tr_chain.find("ab"), tr_chain.find("cd")}),
+            "P1-10 tekken rank-BPE: rank order ab < cd < bc yields [ab, cd]");
+    }
+
+    // Multi-byte UTF-8 partial merge (Hangul 3-byte chars & Latin 2-byte UTF-8)
+    {
+      const std::string kSeoul = "\xEC\x84\x9C\xEC\x9A\xB8";                     // "서울" (6 bytes)
+      const std::string kSi = "\xEC\x8B\x9C";                                    // "시" (3 bytes)
+      const std::string kSeoulFull = "\xEC\x84\x9C\xEC\x9A\xB8\xED\x8A\xB9\xEB\xB3\x84\xEC\x8B\x9C";  // "서울특별시" (15 bytes)
+      const std::string kEacute = "\xC3\xA9";                                    // "é" (2 bytes)
+      // Include intermediate byte pairs required to assemble multi-byte tokens bottom-up in Tiktoken/Tekken BPE
+      vx::serve::Tokenizer tr_utf8(make_rank_vocab(
+          {},
+          {
+              std::string("\xEC\x84"), std::string("\xEC\x84\x9C"),
+              std::string("\xEC\x9A"), std::string("\xEC\x9A\xB8"),
+              kSeoul,
+              std::string("\xEC\x8B"), kSi,
+              "ca", "caf", kEacute,
+          }));
+      const int32_t id_seoul = tr_utf8.find(to_gpt2_byte_alphabet(kSeoul));
+      const int32_t id_si = tr_utf8.find(to_gpt2_byte_alphabet(kSi));
+      const auto ids_ko = tr_utf8.encode(kSeoulFull, false);
+      check(ids_ko.size() == 8 && ids_ko.front() == id_seoul && ids_ko.back() == id_si &&
+                tr_utf8.decode(ids_ko) == kSeoulFull,
+            "P1-10 tekken rank-BPE: multi-byte UTF-8 Hangul partial merge");
+      const auto ids_cafe = tr_utf8.encode(std::string("caf") + kEacute, false);
+      check(ids_cafe == std::vector<int32_t>({tr_utf8.find(to_gpt2_byte_alphabet("caf")),
+                                              tr_utf8.find(to_gpt2_byte_alphabet(kEacute))}) &&
+                tr_utf8.decode(ids_cafe) == std::string("caf") + kEacute,
+            "P1-10 tekken rank-BPE: multi-byte UTF-8 cafe partial merge");
+    }
+
+    // Control tokens at low IDs (like Tekken v15 [0..999]) must NOT be merged as normal BPE pieces
+    {
+      vx::serve::Tokenizer tr_ctrl(make_rank_vocab({{"xy", vx::serve::kTokControl}}, {"yz"}));
+      const auto ids_xyz = tr_ctrl.encode("xyz", false);
+      const int32_t id_ctrl_xy = tr_ctrl.find("xy");
+      const int32_t id_x = tr_ctrl.find("x");
+      const int32_t id_yz = tr_ctrl.find("yz");
+      check(id_ctrl_xy == 0 && ids_xyz == std::vector<int32_t>({id_x, id_yz}) && tr_ctrl.decode(ids_xyz) == "xyz",
+            "P1-10 tekken rank-BPE: low-ID control token is never merged during normal BPE");
+    }
+
+    // Long piece (> 64 bytes) exercises the O(n log n) heap rank-BPE path identically to scan
+    {
+      vx::serve::Tokenizer tr_heap(make_rank_vocab({}, {"ab", "abab"}));
+      std::string long_w;
+      for (int i = 0; i < 45; ++i) long_w += "ab";  // 90 bytes > kScanMax (64)
+      const auto ids_long = tr_heap.encode(long_w, false);
+      const int32_t id_ab = tr_heap.find("ab");
+      const int32_t id_abab = tr_heap.find("abab");
+      std::vector<int32_t> expected(22, id_abab);
+      expected.push_back(id_ab);
+      check(ids_long == expected && tr_heap.decode(ids_long) == long_w,
+            "P1-10 tekken rank-BPE: heap path (>64 bytes) matches exact lowest-rank leftmost merges");
+    }
+  }
+
+  // 2) Mistral v15 ChatTemplate + add_bos (no double-BOS) + [THINK] + multi-call [TOOL_CALLS] (non-stream & stream) + GBNF
+  static constexpr const char* kMistralTmpl =
+      "{{- bos_token }}"
+      "{% for message in messages %}"
+      "{% if message['role'] == 'system' %}[SYSTEM_PROMPT]{{ message['content'] }}[/SYSTEM_PROMPT]"
+      "{% elif message['role'] == 'user' %}[INST]{{ message['content'] }}[/INST]"
+      "{% elif message['role'] == 'assistant' %}{{ message['content'] }}{{ eos_token }}"
+      "{% endif %}"
+      "{% endfor %}";
+  vx::serve::Tokenizer tok(make_mistral_test_vocab("tekken-num3", kMistralTmpl, true));
+  vx::serve::ChatTemplate tmpl(kMistralTmpl, "<s>", "</s>");
+  auto trie = make_trie(tok);
+
+  // Capture prompt tokens submitted to backend to verify single-BOS invariant
+  struct PromptCaptureBackend final : vx::serve::Backend {
+    ScriptedBackend inner;
+    std::vector<int32_t> last_prompt;
+    explicit PromptCaptureBackend(int32_t nv, int32_t eos_id) : inner(nv, eos_id) {}
+    const vx::serve::BackendInfo& info() const override { return inner.info(); }
+    int open() override { return inner.open(); }
+    void close(int slot) override { inner.close(slot); }
+    int position(int slot) const override { return inner.position(slot); }
+    void prefill(std::vector<vx::serve::PrefillItem>& items) override {
+      if (!items.empty()) last_prompt = items[0].tokens;
+      inner.prefill(items);
+    }
+    void decode(std::vector<vx::serve::DecodeItem>& items) override { inner.decode(items); }
+    vx::serve::BackendStats stats() const override { return inner.stats(); }
+  };
+
+  PromptCaptureBackend backend(tok.n_vocab(), tok.data().eos);
+  vx::serve::SchedConfig sc;
+  sc.park_slots = 0;
+  sc.max_snapshots = 0;
+  vx::serve::Scheduler sched(backend, sc);
+  vx::serve::ApiConfig ac;
+  ac.model_id = "mistral5-nano-95b";
+  ac.thinking_default = true;
+  ac.reuse = false;
+  ac.share_system_prompt = false;
+  ac.temperature = 0.f;
+  vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+  const json tools = json::array({
+      json{{"type", "function"},
+           {"function", {{"name", "fn"}, {"parameters", {{"type", "object"}, {"properties", {{"x", {{"type", "integer"}}}}}}}}}},
+      json{{"type", "function"},
+           {"function", {{"name", "fn2"}, {"parameters", {{"type", "object"}, {"properties", {{"y", {{"type", "integer"}}}}}}}}}},
+  });
+
+  // 2a) Non-streaming: [THINK]...[/THINK] + content + multi-call [TOOL_CALLS] with and without [CALL_ID] + single BOS check
+  {
+    const std::string reply_text =
+        "[THINK]plan step[/THINK]Calling tools."
+        "[TOOL_CALLS]fn[CALL_ID]abc[ARGS]{\"x\":1}"
+        "[TOOL_CALLS]fn2[ARGS]{\"y\":2}";
+    auto seq = tok.encode(reply_text, true);
+    seq.push_back(tok.data().eos);
+    backend.inner.set_script(seq);
+
+    const std::string req = json{
+        {"model", "mistral5-nano-95b"},
+        {"messages", json::array({json{{"role", "user"}, {"content", "Hello"}}})},
+        {"tools", tools},
+        {"temperature", 0},
+        {"stream", false},
+    }.dump();
+    auto res = api.chat(req);
+    check(res.reply.status == 200, "mistral5 chat status 200");
+    // Single BOS: template emits <s> and add_bos must NOT double-prepend <s>
+    check(backend.last_prompt.size() >= 2 && backend.last_prompt[0] == tok.data().bos &&
+              backend.last_prompt[1] != tok.data().bos,
+          "mistral5 chat: no double-BOS when template emits bos_token");
+    const json j = json::parse(res.reply.body);
+    const json& ch0 = j["choices"][0];
+    check(ch0["finish_reason"] == "tool_calls", "mistral5 chat: finish_reason == tool_calls");
+    check(ch0["message"]["reasoning_content"] == "plan step", "mistral5 chat: [THINK] extracted to reasoning_content");
+    check(ch0["message"]["content"] == "Calling tools.", "mistral5 chat: content extracted cleanly");
+    check(ch0["message"]["tool_calls"].is_array() && ch0["message"]["tool_calls"].size() == 2,
+          "mistral5 chat: 2 consecutive [TOOL_CALLS] parsed");
+    check(ch0["message"]["tool_calls"][0]["id"] == "abc" &&
+              ch0["message"]["tool_calls"][0]["function"]["name"] == "fn" &&
+              ch0["message"]["tool_calls"][0]["function"]["arguments"] == "{\"x\":1}",
+          "mistral5 chat: first tool call preserves [CALL_ID] and JSON args");
+    check(ch0["message"]["tool_calls"][1]["id"].get<std::string>().rfind("call_", 0) == 0 &&
+              ch0["message"]["tool_calls"][1]["function"]["name"] == "fn2" &&
+              ch0["message"]["tool_calls"][1]["function"]["arguments"] == "{\"y\":2}",
+          "mistral5 chat: second tool call without [CALL_ID] gets generated id and JSON args");
+  }
+
+  // 2b) Streaming: incremental [THINK], content, and nested/escaped multi-call [TOOL_CALLS] deltas
+  {
+    const std::string reply_text =
+        "[THINK]stream think[/THINK]"
+        "[TOOL_CALLS]fn[CALL_ID]cid99[ARGS]{\"msg\":\"a } \\\" [TOOL_CALLS] b\",\"x\":1}"
+        "[TOOL_CALLS]fn2[ARGS]{\"y\":2}";
+    auto seq = tok.encode(reply_text, true);
+    seq.push_back(tok.data().eos);
+    backend.inner.set_script(seq);
+
+    const std::string req = json{
+        {"model", "mistral5-nano-95b"},
+        {"messages", json::array({json{{"role", "user"}, {"content", "Hello"}}})},
+        {"tools", tools},
+        {"temperature", 0},
+        {"stream", true},
+    }.dump();
+    auto res = api.chat(req);
+    check(res.stream != nullptr, "mistral5 streaming chat opens EventQueue");
+    std::string acc_reason, acc_content;
+    std::vector<std::string> tc_ids(2), tc_names(2), tc_args(2);
+    int arg_delta_events = 0;
+    std::string fin_reason;
+    for (;;) {
+      std::string ev;
+      bool timed_out = false;
+      if (!res.stream->pop(ev, 5000, timed_out)) break;
+      if (ev == "[DONE]") break;
+      const json cj = json::parse(ev);
+      if (!cj.contains("choices") || cj["choices"].empty()) continue;
+      const json& c0 = cj["choices"][0];
+      if (c0.contains("finish_reason") && c0["finish_reason"].is_string()) fin_reason = c0["finish_reason"].get<std::string>();
+      const json& d = c0["delta"];
+      if (d.contains("reasoning_content") && d["reasoning_content"].is_string()) acc_reason += d["reasoning_content"].get<std::string>();
+      if (d.contains("content") && d["content"].is_string()) acc_content += d["content"].get<std::string>();
+      if (d.contains("tool_calls") && d["tool_calls"].is_array()) {
+        for (const auto& tcd : d["tool_calls"]) {
+          const int idx = tcd["index"].get<int>();
+          check(idx == 0 || idx == 1, "mistral5 stream: tool call index in range");
+          if (tcd.contains("id") && tcd["id"].is_string()) tc_ids[static_cast<size_t>(idx)] = tcd["id"].get<std::string>();
+          if (tcd.contains("function") && tcd["function"].is_object()) {
+            const auto& f = tcd["function"];
+            if (f.contains("name") && f["name"].is_string()) tc_names[static_cast<size_t>(idx)] = f["name"].get<std::string>();
+            if (f.contains("arguments") && f["arguments"].is_string()) {
+              const std::string ad = f["arguments"].get<std::string>();
+              if (!ad.empty()) {
+                ++arg_delta_events;
+                tc_args[static_cast<size_t>(idx)] += ad;
+              }
+            }
+          }
+        }
+      }
+    }
+    check(acc_reason == "stream think", "mistral5 stream: reasoning_content reconstructed");
+    check(acc_content.empty(), "mistral5 stream: no spurious whitespace content around tool calls");
+    check(fin_reason == "tool_calls", "mistral5 stream: finish_reason == tool_calls");
+    check(arg_delta_events > 2, "mistral5 stream: JSON arguments streamed incrementally across multiple deltas");
+    check(tc_ids[0] == "cid99" && tc_names[0] == "fn" &&
+              tc_args[0] == "{\"msg\":\"a } \\\" [TOOL_CALLS] b\",\"x\":1}",
+          "mistral5 stream: call 0 escaped braces/quotes reconstructed intact");
+    check(tc_ids[1].rfind("call_", 0) == 0 && tc_names[1] == "fn2" && tc_args[1] == "{\"y\":2}",
+          "mistral5 stream: call 1 reconstructed intact");
+  }
+
+  // 2c) Raw /v1/completions prepends BOS when add_bos=true, and still rejects empty prompt with 400
+  {
+    auto seq = tok.encode(" world", false);
+    seq.push_back(tok.data().eos);
+    backend.inner.set_script(seq);
+    auto r_cmpl = api.completions(json{{"model", "mistral5-nano-95b"}, {"prompt", "Hello"}, {"temperature", 0}}.dump());
+    check(r_cmpl.reply.status == 200, "mistral5 completions status 200");
+    check(backend.last_prompt.size() == 2 && backend.last_prompt[0] == tok.data().bos &&
+              backend.last_prompt[1] == tok.find("Hello"),
+          "mistral5 completions: add_bos prepends single BOS on raw string prompt");
+    auto r_empty = api.completions(json{{"model", "mistral5-nano-95b"}, {"prompt", ""}, {"temperature", 0}}.dump());
+    check(r_empty.reply.status == 400, "mistral5 completions: empty string prompt still rejected with 400");
+  }
+
+  // 2d) Template-prefilled [THINK] after [/INST] vs earlier-turn [THINK]
+  {
+    static constexpr const char* kPrefillThinkTmpl =
+        "{% for message in messages %}"
+        "{% if message['role'] == 'user' %}[INST]{{ message['content'] }}[/INST]"
+        "{% elif message['role'] == 'assistant' %}[THINK]old[/THINK]{{ message['content'] }}</s>"
+        "{% endif %}"
+        "{% endfor %}[THINK]";
+    vx::serve::ChatTemplate pt(kPrefillThinkTmpl, "<s>", "</s>");
+    vx::serve::Api api_pt(sched, tok, &pt, trie, ac);
+    auto seq = tok.encode("prefilled thought[/THINK]Final", true);
+    seq.push_back(tok.data().eos);
+    backend.inner.set_script(seq);
+    auto res = api_pt.chat(json{
+        {"model", "mistral5-nano-95b"},
+        {"messages", json::array({json{{"role", "user"}, {"content", "Hello"}}})},
+        {"temperature", 0},
+    }.dump());
+    check(res.reply.status == 200, "mistral5 prefilled [THINK] status 200");
+    // Template didn't emit <s> -> maybe_prepend_bos adds BOS
+    check(!backend.last_prompt.empty() && backend.last_prompt[0] == tok.data().bos,
+          "mistral5 chat without template bos_token still gets single BOS via add_bos");
+    const json j = json::parse(res.reply.body);
+    check(j["choices"][0]["message"]["reasoning_content"] == "prefilled thought" &&
+              j["choices"][0]["message"]["content"] == "Final",
+          "mistral5 prefilled [THINK] after [/INST] splits reasoning/content");
+  }
+
+  // 2e) Mistral v15 tool_gbnf validation (parallel=true and single function only="fn", parallel=false)
+  {
+    const std::string g_par = api.render_tool_gbnf(tools.dump(), "", true);
+    check(grammar_accepts_text(tok, trie, g_par, "[TOOL_CALLS]fn[CALL_ID]abc[ARGS]{\"x\":1}[TOOL_CALLS]fn2[ARGS]{\"y\":2}"),
+          "mistral5 tool_gbnf(parallel=true): accepts multi-call with and without [CALL_ID]");
+    check(!grammar_accepts_text(tok, trie, g_par, "[TOOL_CALLS]fn[ARGS]{\"a\":[1,true,null,\"ok\"]}"),
+          "mistral5 tool_gbnf(parallel=true): rejects undeclared property for schema-constrained fn");
+    check(!grammar_accepts_text(tok, trie, g_par, "[TOOL_CALLS]fn[ARGS]{\"x\":\"wrong\"}"),
+          "mistral5 tool_gbnf(parallel=true): rejects wrong property type for fn");
+    check(!grammar_accepts_text(tok, trie, g_par, "[TOOL_CALLS]undeclared[ARGS]{\"x\":1}"),
+          "mistral5 tool_gbnf(parallel=true): rejects undeclared function name");
+    check(!grammar_accepts_text(tok, trie, g_par, "[TOOL_CALLS]fn[ARGS]{bad}"),
+          "mistral5 tool_gbnf(parallel=true): rejects malformed JSON args");
+
+    // Unconstrained object schema (no declared properties) still accepts rich arbitrary JSON objects
+    const json any_tools = json::array({
+        json{{"type", "function"}, {"function", {{"name", "fn_any"}, {"parameters", {{"type", "object"}}}}}},
+    });
+    const std::string g_any = api.render_tool_gbnf(any_tools.dump(), "", true);
+    check(grammar_accepts_text(tok, trie, g_any, "[TOOL_CALLS]fn_any[ARGS]{\"a\":[1,true,null,\"ok\"]}"),
+          "mistral5 tool_gbnf: unconstrained object schema accepts rich JSON args");
+
+    const std::string g_one = api.render_tool_gbnf(tools.dump(), "fn", false);
+    check(grammar_accepts_text(tok, trie, g_one, "[TOOL_CALLS]fn[CALL_ID]cid_1[ARGS]{\"x\":1}"),
+          "mistral5 tool_gbnf(only=fn, parallel=false): accepts fn");
+    check(!grammar_accepts_text(tok, trie, g_one, "[TOOL_CALLS]fn2[ARGS]{\"y\":2}"),
+          "mistral5 tool_gbnf(only=fn, parallel=false): rejects other function");
+    check(!grammar_accepts_text(tok, trie, g_one, "[TOOL_CALLS]fn[ARGS]{\"x\":1}[TOOL_CALLS]fn[ARGS]{\"x\":2}"),
+          "mistral5 tool_gbnf(only=fn, parallel=false): rejects second call when parallel=false");
+  }
+
+  // 2f) P1-12: Mistral forced tool calling enforces declared parameters JSON Schema & strict:true validation
+  {
+    const json strict_tools = json::array({
+        json{{"type", "function"},
+             {"function",
+              {{"name", "fn"},
+               {"strict", true},
+               {"parameters",
+                {{"type", "object"},
+                 {"properties", {{"x", {{"type", "integer"}}}}},
+                 {"required", json::array({"x"})},
+                 {"additionalProperties", false}}}}}},
+    });
+    const std::string g_strict = api.render_tool_gbnf(strict_tools.dump(), "", true);
+    check(!grammar_accepts_text(tok, trie, g_strict, "[TOOL_CALLS]fn[ARGS]{}"),
+          "P1-12 mistral5 strict tool_gbnf: rejects missing required field x");
+    check(!grammar_accepts_text(tok, trie, g_strict, "[TOOL_CALLS]fn[ARGS]{\"x\":\"wrong\"}"),
+          "P1-12 mistral5 strict tool_gbnf: rejects string for integer field x");
+    check(grammar_accepts_text(tok, trie, g_strict, "[TOOL_CALLS]fn[ARGS]{\"x\":42}"),
+          "P1-12 mistral5 strict tool_gbnf: accepts valid integer x=42");
+
+    // Full api.chat with tool_choice="required" + strict:true succeeds on valid args
+    {
+      auto seq = tok.encode("[TOOL_CALLS]fn[ARGS]{\"x\":42}", true);
+      seq.push_back(tok.data().eos);
+      backend.inner.set_script(seq);
+      auto res = api.chat(json{
+          {"model", "mistral5-nano-95b"},
+          {"messages", json::array({json{{"role", "user"}, {"content", "Hello"}}})},
+          {"tools", strict_tools},
+          {"tool_choice", "required"},
+          {"temperature", 0},
+          {"enable_thinking", false},
+      }.dump());
+      check(res.reply.status == 200, "P1-12 mistral5 strict required tool_choice chat returns 200");
+      const json j = json::parse(res.reply.body);
+      check(j["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] == "{\"x\":42}",
+            "P1-12 mistral5 strict required tool_choice returns exact schema-valid arguments");
+    }
+
+    // Two functions with colliding local #/$defs/Item names must stay isolated via per-function rule prefixing
+    {
+      const json ref_tools = json::array({
+          json{{"type", "function"},
+               {"function",
+                {{"name", "fn_int"},
+                 {"strict", true},
+                 {"parameters",
+                  {{"type", "object"},
+                   {"$defs", {{"Item", {{"type", "integer"}}}}},
+                   {"properties", {{"v", {{"$ref", "#/$defs/Item"}}}}},
+                   {"required", json::array({"v"})},
+                   {"additionalProperties", false}}}}}},
+          json{{"type", "function"},
+               {"function",
+                {{"name", "fn_str"},
+                 {"strict", true},
+                 {"parameters",
+                  {{"type", "object"},
+                   {"$defs", {{"Item", {{"type", "string"}}}}},
+                   {"properties", {{"v", {{"$ref", "#/$defs/Item"}}}}},
+                   {"required", json::array({"v"})},
+                   {"additionalProperties", false}}}}}},
+      });
+      const std::string g_refs = api.render_tool_gbnf(ref_tools.dump(), "", true);
+      check(grammar_accepts_text(tok, trie, g_refs, "[TOOL_CALLS]fn_int[ARGS]{\"v\":7}[TOOL_CALLS]fn_str[ARGS]{\"v\":\"hi\"}"),
+            "P1-12 mistral5 tool_gbnf: isolated per-function $defs/$ref schemas accept matching types");
+      check(!grammar_accepts_text(tok, trie, g_refs, "[TOOL_CALLS]fn_int[ARGS]{\"v\":\"hi\"}"),
+            "P1-12 mistral5 tool_gbnf: fn_int rejects string even when fn_str defines $defs/Item as string");
+      check(!grammar_accepts_text(tok, trie, g_refs, "[TOOL_CALLS]fn_str[ARGS]{\"v\":7}"),
+            "P1-12 mistral5 tool_gbnf: fn_str rejects integer even when fn_int defines $defs/Item as integer");
+    }
+
+    // strict:true with unsupported JSON Schema keyword must fail cleanly with HTTP 400 at request validation time
+    {
+      const json bad_strict_tools = json::array({
+          json{{"type", "function"},
+               {"function",
+                {{"name", "bad_fn"},
+                 {"strict", true},
+                 {"parameters", {{"type", "object"}, {"not", {{"type", "string"}}}}}}}},
+      });
+      for (const char* tc : {"required", "auto"}) {
+        auto res = api.chat(json{
+            {"model", "mistral5-nano-95b"},
+            {"messages", json::array({json{{"role", "user"}, {"content", "Hello"}}})},
+            {"tools", bad_strict_tools},
+            {"tool_choice", tc},
+            {"temperature", 0},
+        }.dump());
+        const std::string msg =
+            std::string("P1-12 mistral5 strict unsupported schema rejected with 400 under tool_choice=") + tc;
+        check(res.reply.status == 400, msg.c_str());
+      }
+    }
+  }
+
+  sched.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -3788,6 +4346,7 @@ int main() {
   test_pr48_r3_lora_post_mutation_throw_and_fault_latch();
   test_pr48_r4_prefix_compat_hash_chunk_max();
   test_pr48_r5_exact_prompt_reuse_only_for_pf_far();
+  test_mistral5_tekken_and_serve_protocol();
   std::cout << "serve_protocol_fixture: " << g_checks << " checks passed\n";
   return 0;
 }
