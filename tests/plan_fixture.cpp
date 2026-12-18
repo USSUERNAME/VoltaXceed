@@ -28,6 +28,7 @@
 #include "multi/split_plan.h"
 #include "prefill/host_plan.h"
 #include "prefill/pf_hyper_f16s_wire.h"
+#include "prefill/pf_hyper_i8s_wire.h"
 #include "ref/ref_model.h"
 #include "serve/cli.h"
 #include "serve/grammar.h"
@@ -7282,6 +7283,16 @@ int main(int argc, char** argv) {
       }
     }
 #endif
+
+        for (int i = 3; i < rows * hch; ++i) {
+            float err = std::fabs(edge_input[i] - out_edge[i]);
+            if (err > max_err_edge) max_err_edge = err;
+        }
+        check(max_err_edge < 0.06f, "Finite values in edge case should be accurate");
+
+        std::puts("PASS 64 PfHyperI8sBlk128 block-128 INT8+scale wire format, partition invariance, and edge cases verified");
+    }
+}
 
     std::puts("ALL_PLAN_FIXTURE_PASS: host ledger, planner, registry, and configuration checks verified");
     return 0;
