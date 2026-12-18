@@ -55,16 +55,13 @@ constexpr int kPfMaxGroups = 64;  // groups per sub-chunk
 // kernels: a prefill row and a decode row are different paths, each checked against the reference on its own.
 constexpr int kPfRmax = 1 << 24;
 static bool pf_hi_default_on() {
-  const char* s = std::getenv("VX_PF_HI_DEFAULT");
-  return s && *s && std::atoi(s) > 0;
+  return resolve_pf_far_env().hi_default_on;
 }
 static bool pf_far_default_on() {
-  const char* s = std::getenv("VX_PF_FAR");
-  return s && *s && std::atoi(s) > 0;
+  return resolve_pf_far_env().far_default_on;
 }
 static int pf_lastdead_env() {
-  const char* s = std::getenv("VX_PF_LASTDEAD");
-  return (s && *s) ? (std::atoi(s) != 0 ? 1 : 0) : -1;
+  return resolve_pf_far_env().lastdead_env;
 }
 void register_prefill(Registry& reg) {
   kern::register_s4_prefill_entries(reg, kPfRmax, pf_far_default_on(), pf_hi_default_on());
@@ -785,9 +782,10 @@ struct Prefiller::Impl {
     }
   }
 
-  // QSA attention on tensor cores: fp16 or int8 KV, head dim 256, GQA group in {12, 8, 6, 4, 2} (pf_qsa_attn_tc_kernel)
+  // QSA attention on tensor cores: fp16, int8, q4, k16v8, or k8v4 KV, head dim 256, GQA group in {12, 8, 6, 4, 2}
   bool attn_tc() const {
-    const bool supported = (I.P.kv_mode == KvMode::F16 || I.P.kv_mode == KvMode::Int8);
+    const bool supported = (I.P.kv_mode == KvMode::F16 || I.P.kv_mode == KvMode::Int8 || I.P.kv_mode == KvMode::Q4 ||
+                            I.P.kv_mode == KvMode::K16V8 || I.P.kv_mode == KvMode::K8V4);
     const int qg = D.q_heads / std::max(1, D.kv_heads);
     const bool qg_ok = (D.q_heads == D.kv_heads * qg) && (qg == 12 || qg == 8 || qg == 6 || qg == 4 || qg == 2);
     return cfg.attn_tc && attn_tc_ok && supported && I.cfg.card.cc_major >= 7 &&
@@ -808,8 +806,10 @@ struct Prefiller::Impl {
   void check_registry() {
     if (!I.reg.find("pf_moe_fx", kAnyFormat, 1, I.cfg.card, Selection{Mode::Default, {}, true, {}})) register_prefill(I.reg);
     const uint32_t kv_fmt = kv_format_of(I.P.kv_mode);
-    attn_tc_ok = (I.P.kv_mode == KvMode::F16 || I.P.kv_mode == KvMode::Int8) &&
-                 I.reg.find("pf_qsa_attn_tc", kv_fmt, 2048, I.cfg.card, I.cfg.sel) != nullptr;
+    const Selection kv_sel = effective_selection_for_kv(I.cfg);
+    attn_tc_ok = (I.P.kv_mode == KvMode::F16 || I.P.kv_mode == KvMode::Int8 || I.P.kv_mode == KvMode::Q4 ||
+                  I.P.kv_mode == KvMode::K16V8 || I.P.kv_mode == KvMode::K8V4) &&
+                 I.reg.find("pf_qsa_attn_tc", kv_fmt, 2048, I.cfg.card, kv_sel) != nullptr;
     const Entry* e_gch = I.P.n_gdn > 0 ? I.reg.find("pf_gdn_gch", kAnyFormat, 2048, I.cfg.card, I.cfg.sel) : nullptr;
     gdn_gch_ok = e_gch != nullptr;
     const bool use_hilo = eff_hilo();
@@ -831,7 +831,7 @@ struct Prefiller::Impl {
     std::sort(need.begin(), need.end());
     need.erase(std::unique(need.begin(), need.end()), need.end());
     std::string missing;
-    Selection sel = I.cfg.sel;
+    Selection sel = effective_selection_for_kv(I.cfg);
     for (auto& f : sel.opt_in) {
       if (f == "pf-hi") f = "pf_hi";
       else if (f == "pf-far") f = "pf_far";
@@ -1186,8 +1186,8 @@ struct Prefiller::Impl {
                                    : ((I.tp_dense_active && !I.last_stage) ? static_cast<size_t>(I.head.nrows)
                                                                            : static_cast<size_t>(D.vocab));
     logits = alloc<float>(static_cast<size_t>(cfg.logit_rows) * logits_cols);
-    am_v = alloc<float>(static_cast<size_t>(cfg.logit_rows) * Engine::Impl::kArgmaxParts);
-    am_i = alloc<int32_t>(static_cast<size_t>(cfg.logit_rows) * Engine::Impl::kArgmaxParts);
+    am_v = alloc<float>(static_cast<size_t>(cfg.logit_rows) * Engine::Impl::kFallbackArgmaxParts);
+    am_i = alloc<int32_t>(static_cast<size_t>(cfg.logit_rows) * Engine::Impl::kFallbackArgmaxParts);
     d_next = alloc<int32_t>(cfg.logit_rows);
     VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&h_next), cfg.logit_rows * sizeof(int32_t), cudaHostAllocDefault));
     max_stamps = (static_cast<int>(I.L.size()) * nsub_max * kStampsPerSub + 16) * 64;  // up to 64 passes
@@ -1226,9 +1226,7 @@ struct Prefiller::Impl {
   bool eff_hilo() const {
     if (!cfg.hilo) return false;
     if (I.cfg.card.cc_major < 7 && I.cfg.sel.mode == Mode::Default && !I.cfg.sel.require_batch_invariance) {
-      const char* s = std::getenv("VX_PF_SM61_HILO");
-      const bool sm61_hilo = !s || !*s || std::atoi(s) != 0;
-      if (!sm61_hilo) return false;
+      if (!pf_sm61_hilo_env_on()) return false;
     }
     return true;
   }
@@ -1290,14 +1288,24 @@ struct Prefiller::Impl {
     return a;
   }
   void gemm(const W& w, const PrepBuf& pb, int n, float* y, int ldy, int epi = EPI_NONE) {
+    const bool has_lora = (w.lora_slot >= 0 && pb.raw_x != nullptr);
     PfGemmArgs a = args(w, pb);
     a.n_tok = n;
     a.y = y;
     a.ldy = ldy;
-    a.epi = epi;
+    a.epi = has_lora ? EPI_NONE : epi;
     const dim3 grid(static_cast<unsigned>((w.nrows + kPfRows - 1) / kPfRows), static_cast<unsigned>((n + kPfTok - 1) / kPfTok));
-    if (w.hc_q8s || w.dense_q8s) { pf_launch_hc_q8s(a, w.hc_q8s && (w.nrows > w.ncols), grid, cs); return; }
-    pf_launch(w.type, a, grid, cs);
+    if (w.hc_q8s || w.dense_q8s) {
+      pf_launch_hc_q8s(a, w.hc_q8s && (w.nrows > w.ncols), grid, cs);
+    } else {
+      pf_launch(w.type, a, grid, cs);
+    }
+    if (has_lora) {
+      I.apply_lora_on_stream(w.lora_slot, pb.raw_x, static_cast<int>(pb.raw_ldx), y, ldy, n, cs);
+      if (epi != EPI_NONE) {
+        I.apply_deferred_epi_on_stream(nullptr, y, w.nrows, ldy, n, epi, cs);
+      }
+    }
   }
   // 7 stamps per (layer, sub-chunk): start | PLE | HC attn | attention + inject | HC ffn + router + plan | experts |
   // shared + combine
@@ -1321,6 +1329,7 @@ struct Prefiller::Impl {
   };
 
   bool can_hc_f16_io(const HcW& h, int n) const {
+    if (h.up.lora_slot >= 0 || h.down.lora_slot >= 0 || (h.has_inject && h.inject.lora_slot >= 0)) return false;
     if (pf_repro_or_exact() || eff_hilo() || dbg || n < 16 || (D.H & 3) != 0 || (D.HCH & 31) != 0) return false;
     if (pa_hch_cap > 0 && n > pa_hch_cap) return false;
     if (!h.down.hc_q8s || !h.up.hc_q8s || (h.up.ncols & 7) != 0) return false;
@@ -2022,12 +2031,10 @@ struct Prefiller::Impl {
     const bool far_allowed = I.cfg.sel.mode == Mode::Default && !I.cfg.sel.require_batch_invariance && !dbg &&
                              cfg_far_topk_sel != 0 &&
                              I.reg.find("pf_moe_far", kAnyFormat, 2048, I.cfg.card, I.cfg.sel) != nullptr;
-    const char* s_far_keep = std::getenv("VX_PF_FAR_KEEP");
-    const int env_far_keep = (s_far_keep && *s_far_keep) ? std::atoi(s_far_keep) : -1;
-    const char* s_far_head = std::getenv("VX_PF_FAR_HEAD");
-    const int env_far_head = (s_far_head && *s_far_head) ? std::atoi(s_far_head) : -1;
-    const char* s_far_keep2 = std::getenv("VX_PF_FAR_KEEP2");
-    const int env_far_keep2 = (s_far_keep2 && *s_far_keep2) ? std::atoi(s_far_keep2) : -1;
+    const PfFarEnvConfig far_env = resolve_pf_far_env();
+    const int env_far_keep = far_env.keep;
+    const int env_far_head = far_env.head;
+    const int env_far_keep2 = far_env.keep2;
     for (int r0 = 0; r0 < R.rows; r0 += R.SR) {
       Sub sb;
       sb.r0 = r0;
@@ -2038,9 +2045,11 @@ struct Prefiller::Impl {
         const int a = std::max(R.piece_first[k], r0), b = std::min(R.piece_first[k] + ps[k].n, r0 + sb.n);
         if (a >= b) continue;
         const auto& rq = (*R.reqs)[ps[k].ri];
-        const int rtoks = static_cast<int>(rq.tokens.size());
-        const int t_start = ps[k].t0 + (a - R.piece_first[k]);
-        const int t_end = ps[k].t0 + (b - R.piece_first[k]);
+        const int chunk_toks = static_cast<int>(rq.tokens.size());
+        const int rtoks = (rq.total_prompt_tokens > 0) ? rq.total_prompt_tokens : chunk_toks;
+        const int t_off = (rq.total_prompt_tokens > 0 && rq.prompt_token_offset >= 0) ? rq.prompt_token_offset : 0;
+        const int t_start = t_off + ps[k].t0 + (a - R.piece_first[k]);
+        const int t_end = t_off + ps[k].t0 + (b - R.piece_first[k]);
         const int far_keep = far_allowed
                                  ? (cfg_far_near >= 0 ? cfg_far_near
                                                       : (env_far_keep >= 0 ? env_far_keep : (rtoks > 4608 ? 4096 : 0)))
@@ -2427,7 +2436,8 @@ struct Prefiller::Impl {
           PfGemmArgs a_out = args(w_proj, PA);
           a_out.n_tok = n;
           a_out.ldy = D.H;
-          if (!pf_dense_gemm_f16_out(I.cfg.device, w_proj.type, w_proj.dense_q8s, a_out,
+          if (w_proj.lora_slot >= 0 ||
+              !pf_dense_gemm_f16_out(I.cfg.device, w_proj.type, w_proj.dense_q8s, a_out,
                                      reinterpret_cast<__half*>(ybuf_ar[ar_slot]), cs)) {
             gemm(w_proj, PA, n, mixed, D.H);
             pf_tpep_pack_ybuf(mixed, ybuf_ar[ar_slot], D.H, n, true, cs);
@@ -2448,6 +2458,7 @@ struct Prefiller::Impl {
         gemm(w.qkv, PA, n, qkvb, D.conv_dim);
         gemm(w.z, PA, n, zb, D.v_heads * D.vd);
         const bool ab_f32_pair = !pf_repro_or_exact() && !eff_hilo() &&
+                                 w.alpha.lora_slot < 0 && w.beta.lora_slot < 0 &&
                                  w.alpha.type == T_F32 && w.beta.type == T_F32 &&
                                  !w.alpha.dense_q8s && !w.beta.dense_q8s &&
                                  w.alpha.nrows == D.v_heads && w.beta.nrows == D.v_heads;
@@ -2575,7 +2586,7 @@ struct Prefiller::Impl {
         const size_t w_out_e = static_cast<size_t>(w.out.nrows) * static_cast<size_t>(w.out.ncols);
         const bool w_out_sup = w.out.dense_q8s || pf_tpep_cublas_fmt_supported(w.out.type);
         const bool skip_ob2_f32 =
-            ob2_fused_xhi && !eff_hilo() && !dbg && w_out_sup &&
+            ob2_fused_xhi && !eff_hilo() && !dbg && w_out_sup && w.out.lora_slot < 0 &&
             !pf_tpep_device_shared(I.cfg.device) &&
             ((tpep && I.cfg.card.cc_major >= 7) || pf_fast_sm70()) &&
             pf_tpep_can_skip_prep_dense(I.cfg.device, false, n, D.v_heads * D.vd, w_out_e, true, cs);
@@ -2623,8 +2634,7 @@ struct Prefiller::Impl {
                             I.reg.find("pf_moe_far", kAnyFormat, 2048, I.cfg.card, I.cfg.sel) != nullptr;
         int far_ix_blocks = 0;
         if (far_ok) {
-          const char* s_ix = std::getenv("VX_PF_FAR_IX_BLOCKS");
-          const int env_far_ix = (s_ix && *s_ix) ? std::atoi(s_ix) : -1;
+          const int env_far_ix = resolve_pf_far_env().ix_blocks;
           far_ix_blocks = env_far_ix >= 0 ? env_far_ix : 128;
         }
         Dims D_qsa = D;
@@ -2780,16 +2790,11 @@ struct Prefiller::Impl {
                             I.reg.find("pf_moe_far", kAnyFormat, 2048, I.cfg.card, I.cfg.sel) != nullptr;
       int far_topk = 0, far_topk2 = 0, far_renorm = 0, near_l28_topk = 0;
       if (def_mode) {
-        const char* s_tk = std::getenv("VX_PF_FAR_TOPK");
-        const int env_far_topk = (s_tk && *s_tk) ? std::atoi(s_tk) : -1;
-        const char* s_tk2 = std::getenv("VX_PF_FAR_TOPK2");
-        const int env_far_topk2 = (s_tk2 && *s_tk2) ? std::atoi(s_tk2) : -1;
-        const char* s_rn = std::getenv("VX_PF_FAR_RENORM");
-        far_renorm = (s_rn && *s_rn) ? std::atoi(s_rn) : 0;
-        const char* s_nl = std::getenv("VX_PF_NEAR_L28_TOPK");
-        near_l28_topk = (s_nl && *s_nl) ? std::atoi(s_nl) : 0;
-        far_topk = cfg_far_topk >= 0 ? cfg_far_topk : (env_far_topk >= 0 ? env_far_topk : 4);
-        far_topk2 = cfg_far_topk >= 0 ? cfg_far_topk : (env_far_topk2 >= 0 ? env_far_topk2 : 4);
+        const PfFarEnvConfig far_env = resolve_pf_far_env();
+        far_renorm = far_env.renorm;
+        near_l28_topk = far_env.near_l28_topk;
+        far_topk = cfg_far_topk >= 0 ? cfg_far_topk : (far_env.topk >= 0 ? far_env.topk : 4);
+        far_topk2 = cfg_far_topk >= 0 ? cfg_far_topk : (far_env.topk2 >= 0 ? far_env.topk2 : 4);
       }
       int k_keep = D.n_used;
       if (sb.very_far && far_topk2 > 0 && far_topk2 < D.n_used) k_keep = far_topk2;
@@ -2961,7 +2966,7 @@ struct Prefiller::Impl {
         const size_t w_dsh_e = static_cast<size_t>(w.down_sh.nrows) * static_cast<size_t>(w.down_sh.ncols);
         const bool w_dsh_sup = w.down_sh.dense_q8s || pf_tpep_cublas_fmt_supported(w.down_sh.type);
         const bool skip_hs_f32 =
-            hs_fused_xhi && !eff_hilo() && !dbg && w_dsh_sup &&
+            hs_fused_xhi && !eff_hilo() && !dbg && w_dsh_sup && w.down_sh.lora_slot < 0 &&
             !pf_tpep_device_shared(I.cfg.device) &&
             ((tpep && I.cfg.card.cc_major >= 7) || pf_fast_sm70()) &&
             pf_tpep_can_skip_prep_dense(I.cfg.device, false, n_f, fs, w_dsh_e, true, cs);
@@ -3636,8 +3641,8 @@ struct Prefiller::Impl {
       }
       if (I.valid_vocab > 0 && I.valid_vocab < D.vocab)
         mask_padded_logits_kernel<<<dim3(8, n), 256, 0, cs>>>(hl, logits, D.vocab, 0, I.valid_vocab);
-      argmax_partial_kernel<<<dim3(Engine::Impl::kArgmaxParts, n), 256, 0, cs>>>(hl, logits, D.vocab, am_v, am_i);
-      argmax_final_kernel<<<n, 32, 0, cs>>>(hl, am_v, am_i, Engine::Impl::kArgmaxParts, d_next);
+      argmax_partial_kernel<<<dim3(Engine::Impl::kFallbackArgmaxParts, n), 256, 0, cs>>>(hl, logits, D.vocab, am_v, am_i);
+      argmax_final_kernel<<<n, 32, 0, cs>>>(hl, am_v, am_i, Engine::Impl::kFallbackArgmaxParts, d_next);
       VX_CK(cudaGetLastError());
       VX_CK(cudaMemcpyAsync(h_next, d_next, n * sizeof(int32_t), cudaMemcpyDeviceToHost, cs));
       if (bi == 0) pass_sync_check();
@@ -3875,6 +3880,7 @@ struct Prefiller::Impl {
     }
     if (placement_owner) placement_owner->hold(false);  // same engine owner as acquisition
     placement_held = false;
+    if (placement_owner && !route_host.empty()) placement_owner->warm_from_prefill(route_host);
     if (!defer_ws_lend) ws_lend_now();  // idle until the next run_begin
     static const bool prewake_cpu = [] {
       const char* s = std::getenv("VX_PF_PREWAKE_CPU");
@@ -4878,36 +4884,13 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
   // invariance: same bits), VX_PF_TIMES = 1 a 'prefill times' line per run, 2 + in-stream phase stamps (cfg.timing)
   const char* env_chunk = std::getenv("VX_PF_CHUNK");
   const char* env_times = std::getenv("VX_PF_TIMES");
-  const char* env_hi = std::getenv("VX_PF_HI");
   const int times_level = env_times ? std::atoi(env_times) : 0;
   const bool explicit_chunk = env_chunk && std::atoi(env_chunk) > 0;
   if (explicit_chunk) cfg.chunk = std::atoi(env_chunk);
   else if (e.cfg.track_opts.count("s7") && e.cfg.sel.mode == Mode::Default && !e.cfg.sel.require_batch_invariance)
     cfg.chunk = 8192;
-  const auto& opt = e.cfg.sel.opt_in;
-  const auto& dis = e.cfg.sel.disable;
   const bool allow_lossy_pf = e.cfg.sel.mode == Mode::Default && !e.cfg.sel.require_batch_invariance;
-  const bool pf_hi_opted =
-      allow_lossy_pf &&
-      (std::find(opt.begin(), opt.end(), "pf_hi") != opt.end() ||
-       std::find(opt.begin(), opt.end(), "pf-hi") != opt.end()) &&
-      std::find(dis.begin(), dis.end(), "pf_hi") == dis.end() &&
-      std::find(dis.begin(), dis.end(), "pf-hi") == dis.end() &&
-      std::find(dis.begin(), dis.end(), "all") == dis.end() &&
-      std::find(dis.begin(), dis.end(), "*") == dis.end();
-  const char* env_hilo = std::getenv("VX_PF_HILO");
-  const bool env_req_hi = (env_hilo && *env_hilo && std::atoi(env_hilo) == 0) ||
-                          (env_hi && *env_hi && std::atoi(env_hi) != 0) ||
-                          pf_hi_default_on();
-  if (env_req_hi && !pf_hi_opted) {
-    fail("prefill: VX_PF_HI=1 / VX_PF_HILO=0 / VX_PF_HI_DEFAULT=1 is lossy and requires Default mode (non-reproducible) and --opt-in pf_hi");
-  }
-  if (env_hilo && *env_hilo)
-    cfg.hilo = std::atoi(env_hilo) != 0;
-  else if (env_hi && *env_hi)
-    cfg.hilo = std::atoi(env_hi) == 0;
-  else if (pf_hi_opted)
-    cfg.hilo = false;
+  cfg.hilo = pf_resolve_hilo(e.cfg.sel, /*throw_on_invalid=*/true);
   cfg.timing = times_level >= 2;
   double stage_layer_max = -1;
   if (e.n_ram == 0 && !source) {
@@ -4919,7 +4902,7 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
   const bool explicit_bufs = env_bufs && (std::atoi(env_bufs) == 1 || std::atoi(env_bufs) == 2);
   if (explicit_bufs) {
     cfg.bufs = std::atoi(env_bufs);
-  } else if (pf_host::pf_should_auto_1buf(stage_layer_max, e.cfg.card.vram)) {
+  } else if (e.cfg.auto_prefill_bufs == 1 || pf_host::pf_should_auto_1buf(stage_layer_max, e.cfg.card.vram)) {
     cfg.bufs = 1;
   }
   const bool tpep_stage = e.tp_dense_active || e.cfg.ep_world > 1;
@@ -4982,11 +4965,12 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
       }
       const double eff_link_gbs = std::max(1.0, e.link_gbs > 0.0 ? e.link_gbs : 8.0);
       const double link_s_per_pass = non_vram_bytes / (eff_link_gbs * 1e9);
+      const bool d2_tap = e.last_stage && ::vx::spec::dflash2::enabled() && !::vx::spec::dflash2::tap_dump_enabled();
       auto ws_fn = [&](int c, int s) {
         PfConfig tc = cfg;
         tc.chunk = c;
         tc.sub = s;
-        return pf_host::pf_workspace_bytes(e.mb, tc, e.cfg.max_context, e.cfg.max_requests, stage_layer_max);
+        return pf_host::pf_workspace_bytes(e.mb, tc, e.cfg.max_context, e.cfg.max_requests, stage_layer_max, d2_tap);
       };
       const int min_s = std::min(512, max_c);
       if (ws_fn(min_s, min_s) <= reserve_budget_b) {
@@ -4995,7 +4979,10 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
         cfg.sub = picked.sub;
         // Cover 4K+template prompts (e.g. 4120 tokens) in 1 sub-chunk and 8256-token PP passes in 2 even sub-chunks
         // (4128 + 4128 instead of 4096 + 4096 + 64) when budget permits (~13 MB extra scratch).
-        if (cfg.sub == 4096 && cfg.chunk >= 4128 && ws_fn(cfg.chunk, 4128) <= reserve_budget_b) {
+        if (cfg.sub == 4096 && cfg.chunk == 4096 && max_c >= 4128 && ws_fn(4128, 4128) <= reserve_budget_b) {
+          cfg.chunk = 4128;
+          cfg.sub = 4128;
+        } else if (cfg.sub == 4096 && cfg.chunk >= 4128 && ws_fn(cfg.chunk, 4128) <= reserve_budget_b) {
           cfg.sub = 4128;
         }
         if (stream_layers == 0 && e.cfg.track_opts.count("s7")) {
@@ -5210,8 +5197,9 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
   const int min_c = (tpep_stage || e.prefill_reserve_bytes == 0) ? 128 : kPfMinChunk;
   const bool offload_shrink_sub_first = !tpep_stage && (e.n_ram > 0 || source != nullptr);
   if (!tpep_stage) {
+    const bool d2_tap = e.last_stage && ::vx::spec::dflash2::enabled() && !::vx::spec::dflash2::tap_dump_enabled();
     while (has_live_budget &&
-           pf_host::pf_workspace_bytes(e.mb, cfg, e.cfg.max_context, e.cfg.max_requests, stage_layer_max) > reserve_budget_b) {
+           pf_host::pf_workspace_bytes(e.mb, cfg, e.cfg.max_context, e.cfg.max_requests, stage_layer_max, d2_tap) > reserve_budget_b) {
       if (!pf_smaller_workspace(cfg, e.cfg.max_context, min_c, offload_shrink_sub_first)) break;
       cfg.sub = std::min(cfg.sub, cfg.chunk);
     }
@@ -5398,14 +5386,19 @@ PfSize pick_chunk_sub(double budget_bytes, double link_s_per_pass, int stream_la
   for (const auto& [s0, f] : subs) {
     const int s = std::min(s0, max_rows);
     if (s <= 0 || ws_bytes(s, s) > budget_bytes) continue;
-    const int step = std::min(s, 1024);
-    int lo = std::max(1, s / step), hi = std::max(lo, (max_rows + step - 1) / step);  // chunk = min(step x k, max_rows)
-    while (lo < hi) {
-      const int mid = (lo + hi + 1) / 2;
-      if (ws_bytes(std::min(step * mid, max_rows), s) <= budget_bytes) lo = mid;
-      else hi = mid - 1;
+    int c = s;
+    // Only amortize chunk > sub when expert streaming is active; on All-VRAM single-GPU (!s7), keeping chunk == sub
+    // (R.nsub == 1) saves hyper VRAM and keeps fuse_moe_next_norm ON at 16K+ (s7 multi-stage expands chunk separately).
+    if (link_s_per_pass > 0.0 || stream_layers > 0) {
+      const int step = std::min(s, 1024);
+      int lo = std::max(1, s / step), hi = std::max(lo, (max_rows + step - 1) / step);  // chunk = min(step x k, max_rows)
+      while (lo < hi) {
+        const int mid = (lo + hi + 1) / 2;
+        if (ws_bytes(std::min(step * mid, max_rows), s) <= budget_bytes) lo = mid;
+        else hi = mid - 1;
+      }
+      c = std::max(s, std::min(step * lo, max_rows));
     }
-    const int c = std::max(s, std::min(step * lo, max_rows));
     const double first = stream_layers > 0 ? link_s_per_pass / stream_layers : 0.0;  // a pass waits for its first layer
     const double cost = std::max(link_s_per_pass * 1e6 / c, t_row_us_4096 * f) + first * 1e6 / c;
     note += std::format(" {}/{}:{:.0f}", s, c, cost);

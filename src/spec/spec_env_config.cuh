@@ -216,20 +216,32 @@ __global__ void __launch_bounds__(256) apply_lang_guard_logits_kernel(
     const int32_t* __restrict__ vocab_ids,
     const uint32_t* __restrict__ ban_bits,
     int ban_words,
-    const uint8_t* __restrict__ slot_on,
+    const uint32_t* __restrict__ soft_bits,
+    int soft_words,
+    const int32_t* __restrict__ slot_code,
     int max_req) {
   const int r = static_cast<int>(blockIdx.y);
   if (r >= hdr->n_rows) return;
   const int req = rows[r].req;
-  if (req < 0 || req >= max_req || slot_on[req] == 0u) return;
+  if (req < 0 || req >= max_req) return;
+  const int32_t code = slot_code[req];
+  if (code == 0) return;
+  const bool do_ban = ((code & 1) != 0) && (ban_bits != nullptr) && (ban_words > 0);
+  const float spen = (code >= 2) ? (static_cast<float>(code >> 1) * 0.01f) : 0.0f;
+  const bool do_soft = (spen > 0.0f) && (soft_bits != nullptr) && (soft_words > 0);
+  if (!do_ban && !do_soft) return;
   float* row = logits + static_cast<int64_t>(r) * ncols;
   const int stride = static_cast<int>(gridDim.x) * blockDim.x;
   for (int c = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x; c < ncols; c += stride) {
     const int32_t gid = vocab_ids ? vocab_ids[vocab_off + c] : (vocab_off + c);
     if (gid >= 0) {
       const int w = gid >> 5;
-      if (w < ban_words && ((ban_bits[w] >> (gid & 31)) & 1u) != 0u) {
+      const uint32_t bit = 1u << (gid & 31);
+      if (do_ban && w < ban_words && (ban_bits[w] & bit) != 0u) {
         row[c] = -INFINITY;
+      } else if (do_soft && w < soft_words && (soft_bits[w] & bit) != 0u) {
+        const float v = row[c];
+        if (isfinite(v)) row[c] = v - spen;
       }
     }
   }
@@ -634,22 +646,36 @@ struct SpecEngine::Impl {
            !E->cfg.sel.require_batch_invariance && !E->cfg.sel.verify;
   }
   uint32_t* d_lang_ban_bits = nullptr;
-  uint8_t* d_lang_slot_on = nullptr;
+  uint32_t* d_lang_soft_bits = nullptr;
+  int32_t* d_lang_slot_on = nullptr;
   int lang_ban_words = 0;
+  int lang_soft_words = 0;
   std::vector<uint32_t> h_lang_ban_bits;
-  std::vector<uint8_t> h_lang_slot_on;
-  void set_slot_lang_guard_local(int req, bool on) {
-    if (!d_lang_ban_bits || !d_lang_slot_on || req < 0 || req >= max_req_slots) return;
-    if (static_cast<size_t>(req) >= h_lang_slot_on.size()) h_lang_slot_on.resize(static_cast<size_t>(max_req_slots), 0u);
-    const uint8_t v = on ? 1u : 0u;
-    if (h_lang_slot_on[static_cast<size_t>(req)] == v) return;
-    h_lang_slot_on[static_cast<size_t>(req)] = v;
+  std::vector<uint32_t> h_lang_soft_bits;
+  std::vector<int32_t> h_lang_slot_on;
+  bool has_lang_guard_dev() const { return d_lang_ban_bits != nullptr || d_lang_soft_bits != nullptr; }
+  bool has_lang_guard_host() const { return !h_lang_ban_bits.empty() || !h_lang_soft_bits.empty(); }
+  bool any_lang_guard_slot_active() const {
+    for (int32_t v : h_lang_slot_on) {
+      if (v != 0) return true;
+    }
+    return false;
+  }
+  bool lang_guard_in_pass() const {
+    return has_lang_guard_dev() && (!sc.lang_guard_standby || cap_lang_guard || (E && E->cap_lang_guard_pass));
+  }
+  void set_slot_lang_guard_code_local(int req, int32_t code) {
+    if (!has_lang_guard_dev() || !d_lang_slot_on || req < 0 || req >= max_req_slots) return;
+    if (static_cast<size_t>(req) >= h_lang_slot_on.size()) h_lang_slot_on.resize(static_cast<size_t>(max_req_slots), 0);
+    if (h_lang_slot_on[static_cast<size_t>(req)] == code) return;
+    h_lang_slot_on[static_cast<size_t>(req)] = code;
     const int dev = prepared_device >= 0 ? prepared_device : (E ? E->cfg.device : 0);
     VX_CK(cudaSetDevice(dev));
-    const uint8_t* src_ptr = &h_lang_slot_on[static_cast<size_t>(req)];
-    if (st) VX_CK(cudaMemcpyAsync(d_lang_slot_on + req, src_ptr, 1, cudaMemcpyHostToDevice, st));
-    else VX_CK(cudaMemcpy(d_lang_slot_on + req, src_ptr, 1, cudaMemcpyHostToDevice));
+    const int32_t* src_ptr = &h_lang_slot_on[static_cast<size_t>(req)];
+    if (st) VX_CK(cudaMemcpyAsync(d_lang_slot_on + req, src_ptr, sizeof(int32_t), cudaMemcpyHostToDevice, st));
+    else VX_CK(cudaMemcpy(d_lang_slot_on + req, src_ptr, sizeof(int32_t), cudaMemcpyHostToDevice));
   }
+  void set_slot_lang_guard_local(int req, bool on) { set_slot_lang_guard_code_local(req, on ? 1 : 0); }
   bool dflash2_in_prefill = false;
   bool d2_dmtp_bypass_next = false;
   int d2_mtp_next_req = -1;
@@ -818,7 +844,8 @@ struct SpecEngine::Impl {
   uint64_t slot_bytes = 0;
   sd::PlanStats* pstats = nullptr;
   sd::Scratch scr{};
-  static constexpr int kArgmaxParts = 64;
+  static constexpr int kArgmaxParts = 512;
+  static constexpr int kFallbackArgmaxParts = 64;
 
   // ---- commit inputs -------------------------------------------------------------------------------------------------
   sd::CommitReq* h_creq = nullptr;
@@ -836,6 +863,8 @@ struct SpecEngine::Impl {
   bool mtp = false;
   std::unique_ptr<gguf::ModelFiles> dmf;
   const gguf::ModelFiles* dmf_embedded = nullptr;
+  mutable std::mutex pfx_drafter_hash_mu;
+  mutable uint64_t pfx_drafter_content_hash = 0;
   const gguf::ModelFiles& dsrc() const { return dmf_embedded ? *dmf_embedded : *dmf; }
   gpu::W m_fc_e, m_fc_h, m_q, m_k, m_v, m_o, m_ixq, m_ixk, m_router, m_shg, m_gate_sh, m_up_sh, m_down_sh, m_head;
   gpu::HcW m_hc_mix, m_hc_attn, m_hc_ffn;
@@ -1035,7 +1064,9 @@ struct SpecEngine::Impl {
   // starts at or past the bucket's start-up threshold (tree_qsa_long_calibrate, qsa_tree_fast.cuh): there the scores take
   // the shared-prefix kernel (rows of a request read each committed-prefix key once). Same cells: bits unchanged.
   static constexpr int kLongKey = 2000;
+  static constexpr int kLangGuardKey = 10000;
   bool cap_long = false;  // capturing the long-context variant
+  bool cap_lang_guard = false;  // capturing the on-demand language-guard variant when sc.lang_guard_standby == true
   bool cur_long = false;  // fill: every row at or past the threshold of the window's bucket (and the variant exists)
   std::map<int, int> long_from;  // bucket -> first position of the long class (buckets with a variant only)
   std::map<int, cudaGraphExec_t> g_mtp_prefix, g_mtp_nohead;  // separate from Full and main/capture metadata
@@ -1088,6 +1119,7 @@ struct SpecEngine::Impl {
     return on;
   }
   TokenRecyclingCache token_recycle_{};
+  SharedSuffixPool shared_suffix_pool_{};
   static bool mtp_lazy_scatter_on() {
     static const bool on = [] {
       const char* s = std::getenv("VX_MTP_LAZY_SCATTER");
@@ -1139,12 +1171,12 @@ struct SpecEngine::Impl {
     const size_t row = static_cast<size_t>(md.kv_heads) * md.hd, n = static_cast<size_t>(q.n_mtp), nb = n / static_cast<size_t>(D.ix_ratio);
     const size_t first = static_cast<size_t>(req) * D.max_pages * D.page;
     const size_t kb = static_cast<size_t>(kv_k_bytes(mp.kv_mode)), vb = static_cast<size_t>(kv_v_bytes(mp.kv_mode));
-    std::vector<uint8_t> k(n * row * kb);
-    std::vector<uint8_t> v(n * row * vb);
+    std::vector<uint8_t> k(static_cast<size_t>(kv_k_span_bytes(mp.kv_mode, n * row)));
+    std::vector<uint8_t> v(static_cast<size_t>(kv_v_span_bytes(mp.kv_mode, n * row)));
     std::vector<float> pooled(nb * D.ix_dim), ring(4 * static_cast<size_t>(D.ix_dim)), pend0(static_cast<size_t>(D.HCH));
     if (n) {
-      VX_CK(cudaMemcpy(k.data(), static_cast<const uint8_t*>(mp.k) + first * row * kb, k.size(), cudaMemcpyDeviceToHost));
-      VX_CK(cudaMemcpy(v.data(), static_cast<const uint8_t*>(mp.v) + first * row * vb, v.size(), cudaMemcpyDeviceToHost));
+      VX_CK(cudaMemcpy(k.data(), static_cast<const uint8_t*>(mp.k) + kv_k_span_bytes(mp.kv_mode, first * row), k.size(), cudaMemcpyDeviceToHost));
+      VX_CK(cudaMemcpy(v.data(), static_cast<const uint8_t*>(mp.v) + kv_v_span_bytes(mp.kv_mode, first * row), v.size(), cudaMemcpyDeviceToHost));
     }
     if (nb)
       VX_CK(cudaMemcpy(pooled.data(), mp.pooled + static_cast<size_t>(req) * D.max_pages * (D.page / D.ix_ratio) * D.ix_dim,
@@ -1213,6 +1245,7 @@ struct SpecEngine::Impl {
     int32_t side_ready_pos = -1;
     DraftTree side_ready_tree;
     int base_req = -1;                 // engine slot
+    bool allow_cross_req_suffix = false;  // fail-closed until draft() observes request's reuse flag
     std::vector<int32_t> qslot;        // device sampler: q' slot of each node of the last drafted tree (-1 = none)
     std::vector<int32_t> mslot;        // MTP scratch slot of each node of the tree being drafted (-1 = none yet)
     int mnext = 1;
@@ -1482,6 +1515,75 @@ struct SpecEngine::Impl {
       if (sc.device_sampler) alloc_dsampler();
       cfg.loss_mtp_bytes = allocated_mtp_bytes;
       cfg.loss_workspace_bytes = bytes - allocated_mtp_bytes;
+      if (cfg.dflash2_reserve_bytes == 0 && sc.allow_dflash2 && dflash2::live_enabled() &&
+          (cfg.sel.mode == kern::Mode::Default || cfg.sel.lossless_preset) &&
+          !cfg.sel.require_batch_invariance && !cfg.sel.verify) {
+        const auto d2m = platform::env_utf8("VX_DFLASH2_MODEL");
+        if (d2m && !d2m->empty() && (!dflash2::checkpoint_is_dmtp(*d2m) || !sc.drafter.empty())) {
+          const auto da = dflash2::resolve_env_device_assignment();
+          const bool on_primary = da.primary_on(cfg.device, cfg.device);
+          const bool on_secondary = !on_primary && da.secondary_on(cfg.device, cfg.device);
+          if (on_primary || on_secondary) {
+            const auto d2_shape = dflash2::read_checkpoint_shape(*d2m, mb.hp.n_embd, mb.hp.n_vocab);
+            const auto* emb_t = mf.tensor("token_embd.weight") ? mf.tensor("token_embd.weight") : mf.tensor("token_embd");
+            const int emb_type = emb_t ? static_cast<int>(emb_t->type) : 8;
+            const uint64_t emb_rows_v = (emb_t && emb_t->shape.size() >= 2) ? emb_t->shape[1] : 0ULL;
+            const auto* out_t = mf.tensor("output.weight") ? mf.tensor("output.weight")
+                              : (mf.tensor("output") ? mf.tensor("output") : emb_t);
+            const int out_type = out_t ? static_cast<int>(out_t->type) : emb_type;
+            const uint64_t out_rows_v = (out_t && out_t->shape.size() >= 2) ? out_t->shape[1] : 0ULL;
+            const std::filesystem::path gguf_dir =
+                mf.shards().empty() ? std::filesystem::path() : mf.shards().front().path.parent_path();
+            auto query_dev_vram = [&](int d, uint64_t fallback) -> uint64_t {
+              uint64_t out_v = fallback;
+              if (d == cfg.device) {
+                size_t f_tmp = 0, t_tmp = 0;
+                if (cudaMemGetInfo(&f_tmp, &t_tmp) == cudaSuccess && t_tmp > 0) out_v = static_cast<uint64_t>(t_tmp);
+                else (void)cudaGetLastError();
+              } else if (d >= 0) {
+                cudaDeviceProp prop{};
+                if (cudaGetDeviceProperties(&prop, d) == cudaSuccess && prop.totalGlobalMem > 0)
+                  out_v = static_cast<uint64_t>(prop.totalGlobalMem);
+                else (void)cudaGetLastError();
+              }
+              return out_v;
+            };
+            const int d1_dev = on_primary ? cfg.device : da.resolved_dev1(cfg.device);
+            const uint64_t d1_phys = dflash2::effective_draft_vram_bytes(
+                d1_dev, query_dev_vram(d1_dev, d1_dev == cfg.device ? cfg.card.vram : 0ULL));
+            const uint64_t exec_phys = on_secondary
+                ? dflash2::effective_draft_vram_bytes(cfg.device, query_dev_vram(cfg.device, cfg.card.vram))
+                : d1_phys;
+            int cc_maj = cfg.card.cc_major > 0 ? cfg.card.cc_major : 7;
+            int cc_attr = 0;
+            if (cudaDeviceGetAttribute(&cc_attr, cudaDevAttrComputeCapabilityMajor, cfg.device) == cudaSuccess && cc_attr > 0) {
+              cc_maj = cc_attr;
+            } else {
+              (void)cudaGetLastError();
+            }
+            const int eff_slots = on_secondary ? 1 : std::max(1, max_req_slots);
+            const int eff_ctx = cfg.max_context > 0 ? cfg.max_context : 4096;
+            dflash2::ModelFootprintHint model_hint = sc.dflash2_model_hint;
+            if (model_hint.total_model_vram_bytes == 0) {
+              const uint64_t world_div = static_cast<uint64_t>(std::max(1, cfg.ep_world));
+              const int n_total_l = std::max(1, mb.hp.n_layer);
+              const int lb_i = cfg.layer_begin > 0 ? cfg.layer_begin : 0;
+              const int le_i = (cfg.layer_end > lb_i && cfg.layer_end <= n_total_l) ? cfg.layer_end : n_total_l;
+              const double layer_frac =
+                  std::clamp(static_cast<double>(le_i - lb_i) / static_cast<double>(n_total_l), 0.05, 1.0);
+              model_hint.dense_bytes =
+                  static_cast<uint64_t>(static_cast<double>(mb.bytes.dense) * layer_frac) / world_div;
+              model_hint.routed_expert_bytes =
+                  static_cast<uint64_t>(static_cast<double>(mb.bytes.routed_expert) * layer_frac) / world_div;
+              model_hint.total_model_vram_bytes = model_hint.dense_bytes + model_hint.routed_expert_bytes;
+            }
+            const auto vp = dflash2::make_env_engine_vram_params(
+                *d2m, d2_shape, gguf_dir, emb_type, mb.hp.n_vocab, eff_slots, eff_ctx,
+                d1_phys, {}, out_type, cc_maj, emb_rows_v, out_rows_v, exec_phys, model_hint, sc.dflash2_plan);
+            cfg.dflash2_reserve_bytes = dflash2::estimate_engine_vram_bytes(d2_shape, vp);
+          }
+        }
+      }
       cfg.track_opts.try_emplace("s2", "");
       eng = std::make_unique<gpu::Engine>(mf, mb, cfg);
       E = &eng->impl();
@@ -1558,6 +1660,7 @@ struct SpecEngine::Impl {
       dflash2_alloc_tap();
       dflash2_init_session(mf);
       capture();
+      if (s3 && dflash2_sess) s3->note_dflash2_allocated();
       E->after_capture();  // s3:grow: every graph exists now
       upload_graphs();
       // Last potentially throwing initialization: registered callbacks borrow this.
@@ -2223,16 +2326,30 @@ struct SpecEngine::Impl {
       VX_CK_ALLOC(cudaMalloc(reinterpret_cast<void**>(&d_p0_cent), sizeof(sd::CommitEntry) * n_mr));
       allocs.push_back(d_p0_cent);
     }
-    if (!sc.lang_guard_ban_bits.empty()) {
-      lang_ban_words = static_cast<int>(sc.lang_guard_ban_bits.size());
-      d_lang_ban_bits = dalloc<uint32_t>(static_cast<size_t>(lang_ban_words));
-      d_lang_slot_on = dalloc<uint8_t>(static_cast<size_t>(std::max(1, max_req_slots)));
+    if (!sc.lang_guard_ban_bits.empty() || !sc.lang_guard_en_soft_bits.empty()) {
+      const size_t nslots = static_cast<size_t>(std::max(1, max_req_slots));
+      d_lang_slot_on = dalloc<int32_t>(nslots);
+      if (!sc.lang_guard_ban_bits.empty()) {
+        lang_ban_words = static_cast<int>(sc.lang_guard_ban_bits.size());
+        d_lang_ban_bits = dalloc<uint32_t>(static_cast<size_t>(lang_ban_words));
+      }
+      if (!sc.lang_guard_en_soft_bits.empty()) {
+        lang_soft_words = static_cast<int>(sc.lang_guard_en_soft_bits.size());
+        d_lang_soft_bits = dalloc<uint32_t>(static_cast<size_t>(lang_soft_words));
+      }
       if (!sizing_only) {
-        h_lang_ban_bits = sc.lang_guard_ban_bits;
-        h_lang_slot_on.assign(static_cast<size_t>(std::max(1, max_req_slots)), 0u);
-        VX_CK(cudaMemcpy(d_lang_ban_bits, sc.lang_guard_ban_bits.data(),
-                         sizeof(uint32_t) * static_cast<size_t>(lang_ban_words), cudaMemcpyHostToDevice));
-        VX_CK(cudaMemset(d_lang_slot_on, 0, static_cast<size_t>(std::max(1, max_req_slots))));
+        h_lang_slot_on.assign(nslots, 0);
+        VX_CK(cudaMemset(d_lang_slot_on, 0, sizeof(int32_t) * nslots));
+        if (d_lang_ban_bits) {
+          h_lang_ban_bits = sc.lang_guard_ban_bits;
+          VX_CK(cudaMemcpy(d_lang_ban_bits, sc.lang_guard_ban_bits.data(),
+                           sizeof(uint32_t) * static_cast<size_t>(lang_ban_words), cudaMemcpyHostToDevice));
+        }
+        if (d_lang_soft_bits) {
+          h_lang_soft_bits = sc.lang_guard_en_soft_bits;
+          VX_CK(cudaMemcpy(d_lang_soft_bits, sc.lang_guard_en_soft_bits.data(),
+                           sizeof(uint32_t) * static_cast<size_t>(lang_soft_words), cudaMemcpyHostToDevice));
+        }
       }
     }
   }
@@ -2312,11 +2429,19 @@ struct SpecEngine::Impl {
     scr.n_slots = S;
     scr.n_save = sc.max_save;
     const size_t n_kv = static_cast<size_t>(n_qsa) * S * D.kv_heads * D.hd;
-    scr.k = dalloc<uint8_t>(n_kv * static_cast<size_t>(kv_k_bytes(kv_mode)));
-    scr.v = dalloc<uint8_t>(n_kv * static_cast<size_t>(kv_v_bytes(kv_mode)));
-    if (kv_mode == KvMode::Int8) {  // int8 store: one fp16 scale per 64 values (kern/kv_q8.cuh)
-      scr.k_scale = dalloc<__half>(n_kv / kern::kKvQ8Group);
-      scr.v_scale = dalloc<__half>(n_kv / kern::kKvQ8Group);
+    scr.k = dalloc<uint8_t>(static_cast<size_t>(kv_k_span_bytes(kv_mode, n_kv)));
+    scr.v = dalloc<uint8_t>(static_cast<size_t>(kv_v_span_bytes(kv_mode, n_kv)));
+    if (const size_t ksb = static_cast<size_t>(kv_k_scale_span_bytes(kv_mode, n_kv)); ksb > 0) {
+      scr.k_scale = reinterpret_cast<__half*>(dalloc<uint8_t>(ksb));
+    }
+    if (const size_t vsb = static_cast<size_t>(kv_v_scale_span_bytes(kv_mode, n_kv)); vsb > 0) {
+      scr.v_scale = reinterpret_cast<__half*>(dalloc<uint8_t>(vsb));
+    }
+    // Issue #28 fix: alloc_scratch() runs BEFORE gpu::Engine creation (E == nullptr); check VX_KV_QJL env directly!
+    if (kv_qjl_env_enabled() && kv_mode == KvMode::Q4) {
+      if (const size_t qjlb = static_cast<size_t>(kv_qjl_span_bytes(kv_mode, n_kv)); qjlb > 0) {
+        scr.k_qjl = reinterpret_cast<uint32_t*>(dalloc<uint8_t>(qjlb));
+      }
     }
     scr.rk = dalloc<float>(static_cast<size_t>(n_qsa) * S * D.ix_dim);
     a2_chunks = (sel_stride + kern::dense::kQsaChunk - 1) / kern::dense::kQsaChunk;
@@ -2551,7 +2676,7 @@ struct SpecEngine::Impl {
     m_head.d = device_head; m_head.type = t->type; m_head.ncols = D.H;
     m_head.nrows = loc_rows; m_head.row_bytes = static_cast<int64_t>(row_bytes);
     const uint64_t before_map = bytes;
-    if (!shard_head || !non_terminal_stage || !sc.lang_guard_ban_bits.empty())
+    if (!shard_head || !non_terminal_stage || !sc.lang_guard_ban_bits.empty() || !sc.lang_guard_en_soft_bits.empty())
       m_vocab_ids = walloc<int32_t>(wkey("ids:" + m_vocab_sha256), selection.ids.size(), &ids_fresh);
     m_vocab_map_alloc_bytes = bytes - before_map;
     const uint64_t before_logits = bytes;
@@ -2922,7 +3047,7 @@ struct SpecEngine::Impl {
     target.n_expert = D.n_expert;
     target.expert_ff = D.ff;
     target.max_hc_low_rank = t320_stride;
-    const bool is_embedded = (sc.drafter == "@embedded" || sc.drafter == "embedded");
+    const bool is_embedded = is_embedded_drafter_spec(sc.drafter);
     std::string opened_fp;
     int opened_mtp_layer = -1;
     if (is_embedded) {
@@ -3277,11 +3402,18 @@ struct SpecEngine::Impl {
     mp.raw_keys = dalloc<float>(static_cast<size_t>(max_req_slots) * 4 * D.ix_dim);
     const Dims& md = m_tp_active ? D : D_full;
     const size_t mp_elems = static_cast<size_t>(mp.n_pages_total) * D.page * md.kv_heads * md.hd;
-    mp.k = dalloc<uint8_t>(mp_elems * static_cast<size_t>(kv_k_bytes(kv_mode)));
-    mp.v = dalloc<uint8_t>(mp_elems * static_cast<size_t>(kv_v_bytes(kv_mode)));
-    if (kv_mode == KvMode::Int8) {
-      mp.k_scale = dalloc<__half>(mp_elems / kern::kKvQ8Group);
-      mp.v_scale = dalloc<__half>(mp_elems / kern::kKvQ8Group);
+    mp.k = dalloc<uint8_t>(static_cast<size_t>(kv_k_span_bytes(kv_mode, mp_elems)));
+    mp.v = dalloc<uint8_t>(static_cast<size_t>(kv_v_span_bytes(kv_mode, mp_elems)));
+    if (const size_t ksb = static_cast<size_t>(kv_k_scale_span_bytes(kv_mode, mp_elems)); ksb > 0) {
+      mp.k_scale = reinterpret_cast<__half*>(dalloc<uint8_t>(ksb));
+    }
+    if (const size_t vsb = static_cast<size_t>(kv_v_scale_span_bytes(kv_mode, mp_elems)); vsb > 0) {
+      mp.v_scale = reinterpret_cast<__half*>(dalloc<uint8_t>(vsb));
+    }
+    if (kv_qjl_env_enabled() && kv_mode == KvMode::Q4) {
+      if (const size_t qjlb = static_cast<size_t>(kv_qjl_span_bytes(kv_mode, mp_elems)); qjlb > 0) {
+        mp.k_qjl = reinterpret_cast<uint32_t*>(dalloc<uint8_t>(qjlb));
+      }
     }
     mp.pooled = dalloc<float>(static_cast<size_t>(mp.n_pages_total) * (D.page / D.ix_ratio) * D.ix_dim);
     std::vector<int32_t> bt(static_cast<size_t>(mp.n_pages_total));
@@ -3301,11 +3433,18 @@ struct SpecEngine::Impl {
     const int MS = mslots_per_req * max_req_slots;
     mscr.n_slots = MS;
     const size_t ms_elems = static_cast<size_t>(MS) * md.kv_heads * md.hd;
-    mscr.k = dalloc<uint8_t>(ms_elems * static_cast<size_t>(kv_k_bytes(kv_mode)));
-    mscr.v = dalloc<uint8_t>(ms_elems * static_cast<size_t>(kv_v_bytes(kv_mode)));
-    if (kv_mode == KvMode::Int8) {
-      mscr.k_scale = dalloc<__half>(ms_elems / kern::kKvQ8Group);
-      mscr.v_scale = dalloc<__half>(ms_elems / kern::kKvQ8Group);
+    mscr.k = dalloc<uint8_t>(static_cast<size_t>(kv_k_span_bytes(kv_mode, ms_elems)));
+    mscr.v = dalloc<uint8_t>(static_cast<size_t>(kv_v_span_bytes(kv_mode, ms_elems)));
+    if (const size_t ksb = static_cast<size_t>(kv_k_scale_span_bytes(kv_mode, ms_elems)); ksb > 0) {
+      mscr.k_scale = reinterpret_cast<__half*>(dalloc<uint8_t>(ksb));
+    }
+    if (const size_t vsb = static_cast<size_t>(kv_v_scale_span_bytes(kv_mode, ms_elems)); vsb > 0) {
+      mscr.v_scale = reinterpret_cast<__half*>(dalloc<uint8_t>(vsb));
+    }
+    if (kv_qjl_env_enabled() && kv_mode == KvMode::Q4) {
+      if (const size_t qjlb = static_cast<size_t>(kv_qjl_span_bytes(kv_mode, ms_elems)); qjlb > 0) {
+        mscr.k_qjl = reinterpret_cast<uint32_t*>(dalloc<uint8_t>(qjlb));
+      }
     }
     mscr.rk = dalloc<float>(static_cast<size_t>(MS) * D.ix_dim);
     mscr.pooled = dalloc<float>(static_cast<size_t>(MS) * D.ix_dim);

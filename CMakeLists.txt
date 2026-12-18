@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(CUDAXceed VERSION 0.3.8 LANGUAGES CXX)
+project(CUDAXceed VERSION 0.3.9 LANGUAGES CXX)
 
 # Portable CUDA upstream base for Qwen3.8-Flash-Next (qwen4exp).
 # Architecture forks (VoltaXceed / AmpereXceed / BlackwellXceed) set -DCX_ARCH_PACK=<pack>.
@@ -87,6 +87,7 @@ set_source_files_properties(
   src/serve/cli.cpp
   src/serve/openai.cpp
   src/serve/ollama.cpp
+  src/serve/anthropic.cpp
   src/serve/gpu_backend.cpp
   src/spec/vx_spec_main.cpp
   src/spec/vx_spec_gpu.cpp
@@ -548,6 +549,7 @@ add_library(vxhost STATIC
   src/model/qwen4exp.cpp
   src/probe/probe_host.cpp
   src/plan/ledger.cpp
+  src/plan/vram_budget.cpp
   src/plan/loss_identity.cpp
   src/plan/loss_provenance.cpp
   src/ref/ref_model.cpp
@@ -575,7 +577,24 @@ if(VX_CUDA)
   else()
     set(_CX_DFLASH2_SRC src/spec/dflash2_stub.cpp)
   endif()
-  add_library(vxcuda STATIC src/probe/probe_cuda.cu src/gpu/engine.cu src/gpu/engine_kcheck.cu src/gpu/engine_pf_gemm.cu src/prefill/tpep_pf_ops.cu ${_CX_DFLASH2_SRC})
+  add_library(vxcuda STATIC
+    src/probe/probe_cuda.cu
+    src/gpu/engine.cu
+    src/gpu/engine_s1_gemv.cu
+    src/gpu/engine_dense_gemv_store.cu
+    src/gpu/engine_dense_gemv_inject.cu
+    src/gpu/engine_dense_gemv_inject_ss4.cu
+    src/gpu/engine_dense_gemv_inject_t16.cu
+    src/gpu/engine_dense_gemv_inject_t16_ss4.cu
+    src/gpu/engine_dense_gemv_combine.cu
+    src/gpu/engine_dense_gdn_input.cu
+    src/gpu/engine_dense_expert.cu
+    src/gpu/engine_dense_tc2.cu
+    src/gpu/engine_hc3_expert.cu
+    src/gpu/engine_kcheck.cu
+    src/gpu/engine_pf_gemm.cu
+    src/prefill/tpep_pf_ops.cu
+    ${_CX_DFLASH2_SRC})
   string(REPLACE ";" "," _VX_COMPILED_ARCHS_CSV "${VX_CUDA_ARCH}")
   target_compile_definitions(vxcuda PRIVATE "VX_COMPILED_CUDA_ARCHS=\"${_VX_COMPILED_ARCHS_CSV}\"")
   if(CUDAToolkit_BIN_DIR)
