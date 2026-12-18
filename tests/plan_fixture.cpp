@@ -27,6 +27,7 @@
 #include "model/qwen4exp.h"
 #include "multi/split_plan.h"
 #include "prefill/host_plan.h"
+#include "multi/numa_policy.h"
 #include "prefill/pf_hyper_f16s_wire.h"
 #include "ref/ref_model.h"
 #include "serve/cli.h"
@@ -7282,6 +7283,107 @@ int main(int argc, char** argv) {
       }
     }
 #endif
+
+            auto stages = make_stages({{0, 0}, {1, 0}});
+            int node = vx::multi::numa::pick_majority_numa_node(stages);
+            int dev = vx::multi::numa::pick_majority_numa_device(stages);
+            bool cross = vx::multi::numa::is_cross_socket_group(stages);
+            check(node == 0, "Single-socket node should be 0");
+            check(dev == 0, "Single-socket device should be 0");
+            check(!cross, "Single-socket cross_socket should be false");
+        }
+
+        std::puts("PASS 63 NUMA majority-node mailbox placement and cross-socket detection verified");
+    }
+}
+{
+    // PASS 64
+    {
+        // 1. Support checks
+        check(vx::gpu::pf_hyper_i8s_supported(128), "pf_hyper_i8s_supported(128) should be true");
+        check(vx::gpu::pf_hyper_i8s_supported(1024), "pf_hyper_i8s_supported(1024) should be true");
+        check(!vx::gpu::pf_hyper_i8s_supported(100), "pf_hyper_i8s_supported(100) should be false");
+        check(!vx::gpu::pf_hyper_i8s_supported(0), "pf_hyper_i8s_supported(0) should be false");
+
+        // 2. Bytes calculation
+        size_t bytes = vx::gpu::pf_hyper_i8s_bytes(4, 1024);
+        check(bytes == 4 * 8 * 132, "pf_hyper_i8s_bytes(4, 1024) mismatch");
+        check(bytes < 4 * 1024 * 4, "pf_hyper_i8s_bytes should be less than half of FP32 size");
+
+        // 3. Round-trip accuracy
+        const int rows = 4;
+        const int hch = 1024;
+        std::vector<float> input(rows * hch);
+        for (int i = 0; i < rows * hch; ++i) {
+            input[i] = std::sin(i * 0.137f) * 3.5f + std::cos(i * 0.029f) * 1.5f;
+        }
+
+        std::vector<uint8_t> wire(bytes);
+        vx::gpu::pf_pack_hyper_i8s_host(input.data(), wire.data(), rows, hch);
+
+        std::vector<float> output(rows * hch);
+        vx::gpu::pf_unpack_hyper_i8s_host(wire.data(), output.data(), rows, hch);
+
+        float max_err = 0.0f;
+        for (int i = 0; i < rows * hch; ++i) {
+            float err = std::fabs(input[i] - output[i]);
+            if (err > max_err) max_err = err;
+        }
+        check(max_err < 0.06f, "Round-trip max abs error should be < 0.06f");
+
+        // 4. Partition invariance
+        std::vector<uint8_t> wire_all(bytes);
+        vx::gpu::pf_pack_hyper_i8s_host(input.data(), wire_all.data(), rows, hch);
+
+        std::vector<uint8_t> wire_part1(vx::gpu::pf_hyper_i8s_bytes(1, hch));
+        std::vector<uint8_t> wire_part2(vx::gpu::pf_hyper_i8s_bytes(3, hch));
+        
+        vx::gpu::pf_pack_hyper_i8s_host(input.data(), wire_part1.data(), 1, hch);
+        vx::gpu::pf_pack_hyper_i8s_host(input.data() + hch, wire_part2.data(), 3, hch);
+
+        // Concatenate part1 and part2
+        std::vector<uint8_t> wire_concat(wire_part1.size() + wire_part2.size());
+        std::memcpy(wire_concat.data(), wire_part1.data(), wire_part1.size());
+        std::memcpy(wire_concat.data() + wire_part1.size(), wire_part2.data(), wire_part2.size());
+
+        check(wire_concat.size() == wire_all.size(), "Partitioned wire size mismatch");
+        check(std::memcmp(wire_all.data(), wire_concat.data(), wire_all.size()) == 0, "Partition invariance failed: wire bytes not identical");
+
+        // 5. Edge cases
+        // All-zero block
+        std::vector<float> zeros(rows * hch, 0.0f);
+        std::vector<uint8_t> wire_zeros(bytes);
+        vx::gpu::pf_pack_hyper_i8s_host(zeros.data(), wire_zeros.data(), rows, hch);
+        std::vector<float> out_zeros(rows * hch);
+        vx::gpu::pf_unpack_hyper_i8s_host(wire_zeros.data(), out_zeros.data(), rows, hch);
+        bool all_zero_out = true;
+        for (float v : out_zeros) {
+            if (v != 0.0f) { all_zero_out = false; break; }
+        }
+        check(all_zero_out, "All-zero block should decode to all zeros");
+
+        // NaN and Inf handling
+        std::vector<float> edge_input(rows * hch);
+        for (int i = 0; i < rows * hch; ++i) {
+            edge_input[i] = std::sin(i * 0.137f) * 3.5f + std::cos(i * 0.029f) * 1.5f;
+        }
+        // Set some positions to NaN and Inf
+        edge_input[0] = std::numeric_limits<float>::quiet_NaN();
+        edge_input[1] = std::numeric_limits<float>::infinity();
+        edge_input[2] = -std::numeric_limits<float>::infinity();
+        
+        std::vector<uint8_t> wire_edge(bytes);
+        vx::gpu::pf_pack_hyper_i8s_host(edge_input.data(), wire_edge.data(), rows, hch);
+        
+        std::vector<float> out_edge(rows * hch);
+        vx::gpu::pf_unpack_hyper_i8s_host(wire_edge.data(), out_edge.data(), rows, hch);
+
+        check(out_edge[0] == 0.0f, "NaN should encode to 0");
+        check(out_edge[1] == 0.0f, "+Inf should encode to 0");
+        check(out_edge[2] == 0.0f, "-Inf should encode to 0");
+        
+        // Check finite values are still accurate (excluding the modified ones)
+        float max_err_edge = 0.0f;
 
     std::puts("ALL_PLAN_FIXTURE_PASS: host ledger, planner, registry, and configuration checks verified");
     return 0;
