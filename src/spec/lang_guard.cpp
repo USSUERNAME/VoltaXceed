@@ -162,6 +162,56 @@ bool is_chat_role_header_bytes(const uint8_t* bytes, size_t len) {
   return s == "system" || s == "user" || s == "assistant" || s == "tool" || s == "developer";
 }
 
+bool is_system_role_header_bytes(const uint8_t* bytes, size_t len) {
+  size_t b = 0, e = len;
+  while (b < e && (bytes[b] == ' ' || bytes[b] == '\t' || bytes[b] == '\n' || bytes[b] == '\r')) ++b;
+  while (e > b && (bytes[e - 1] == ' ' || bytes[e - 1] == '\t' || bytes[e - 1] == '\n' || bytes[e - 1] == '\r')) --e;
+  if (e - b != 6) return false;
+  std::string s;
+  s.reserve(6);
+  for (size_t i = b; i < e; ++i) s.push_back(static_cast<char>(std::tolower(bytes[i])));
+  return s == "system";
+}
+
+// Auto-injected Qwen4 / Qwen3.8-Flash-Next chat-template system reasoning-effort preamble:
+//   "Reasoning effort is set to <off|low|medium|high|xhigh|minimal>."
+//   "Please think carefully through the task, validate key assumptions, consider plausible alternatives,
+//    and prioritize correctness, consistency, and clarity in the final answer."
+//   "Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration."
+// Matching tokens (and BPE sub-pieces thereof) inside a `<|im_start|>system ... <|im_end|>` block that contains
+// ONLY this boilerplate should not disarm `--lang-guard auto-ko-only`.
+bool is_template_preamble_token_bytes(const uint8_t* bytes, size_t len) {
+  if (len == 0 || len > 32) return false;
+  static const std::string kPreambleCorpus =
+      " reasoning effort is set to off. low. medium. high. xhigh. minimal. off low medium high xhigh minimal"
+      " please think carefully through the task, validate key assumptions, consider plausible alternatives,"
+      " and prioritize correctness, consistency, and clarity in the final answer."
+      " keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration. ";
+  std::string norm;
+  norm.reserve(len);
+  for (size_t i = 0; i < len; ++i) {
+    const uint8_t ch = bytes[i];
+    if (ch >= 0x80u) return false;
+    if (ch == '\n' || ch == '\r' || ch == '\t') {
+      norm.push_back(' ');
+    } else if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == ' ' || ch == '.' || ch == ',') {
+      norm.push_back(static_cast<char>(std::tolower(ch)));
+    } else {
+      return false;
+    }
+  }
+  // Pure whitespace/punctuation is allowed inside the preamble block.
+  bool has_alpha = false;
+  for (char ch : norm) {
+    if (ch >= 'a' && ch <= 'z') {
+      has_alpha = true;
+      break;
+    }
+  }
+  if (!has_alpha) return true;
+  return kPreambleCorpus.find(norm) != std::string::npos;
+}
+
 bool looks_like_special_token(const std::string& s) {
   return s.size() >= 4 && s.front() == '<' && s.back() == '>' &&
          (s[1] == '|' || s.rfind("<|", 0) == 0);
@@ -256,6 +306,8 @@ LangGuardMask build_lang_guard_mask_from_tokens(const std::vector<std::string>& 
   out.trigger_ban_bits.assign(n_words, 0u);
   out.control_bits.assign(n_words, 0u);
   out.role_bits.assign(n_words, 0u);
+  out.system_role_bits.assign(n_words, 0u);
+  out.preamble_tok_bits.assign(n_words, 0u);
   out.hangul_bits.assign(n_words, 0u);
   if (special_floor < 0 && out.vocab >= 248320) special_floor = 248000;
   const bool ban_hangul = (profile == LangGuardProfile::En || profile == LangGuardProfile::Latin);
@@ -265,8 +317,10 @@ LangGuardMask build_lang_guard_mask_from_tokens(const std::vector<std::string>& 
   std::vector<uint8_t> raw;
   raw.reserve(64);
   for (int32_t tid = 0; tid < out.vocab; ++tid) {
+    const int32_t ttype = (static_cast<size_t>(tid) < token_types.size()) ? token_types[static_cast<size_t>(tid)] : 0;
+    // GGUF token_type 3 = CONTROL (<|im_start|>, <|im_end|>), 4 = USER_DEFINED (<think>, </think>, <tool_call>, ...).
     const bool is_ctrl = (special_floor >= 0 && tid >= special_floor) ||
-                         (static_cast<size_t>(tid) < token_types.size() && token_types[static_cast<size_t>(tid)] == 3) ||
+                         ttype == 3 || ttype == 4 ||
                          looks_like_special_token(tokens[static_cast<size_t>(tid)]);
     if (is_ctrl) {
       out.control_bits[static_cast<size_t>(tid >> 5)] |= (1u << (tid & 31));
@@ -280,6 +334,12 @@ LangGuardMask build_lang_guard_mask_from_tokens(const std::vector<std::string>& 
     const size_t blen = is_gpt2_raw ? raw.size() : tok_s.size();
     if (is_chat_role_header_bytes(bytes, blen)) {
       out.role_bits[static_cast<size_t>(tid >> 5)] |= (1u << (tid & 31));
+      if (is_system_role_header_bytes(bytes, blen)) {
+        out.system_role_bits[static_cast<size_t>(tid >> 5)] |= (1u << (tid & 31));
+      }
+    }
+    if (profile == LangGuardProfile::KoOnly && is_template_preamble_token_bytes(bytes, blen)) {
+      out.preamble_tok_bits[static_cast<size_t>(tid >> 5)] |= (1u << (tid & 31));
     }
 
     bool ban_script = false;
@@ -378,6 +438,8 @@ LangGuardMask build_lang_guard_mask_from_gguf(const gguf::ModelFiles& mf, int32_
     resize_aux(m.trigger_ban_bits);
     resize_aux(m.control_bits);
     resize_aux(m.role_bits);
+    resize_aux(m.system_role_bits);
+    resize_aux(m.preamble_tok_bits);
     resize_aux(m.hangul_bits);
     const int rem = vocab_size & 31;
     if (rem != 0 && !m.ban_bits.empty()) {
@@ -386,6 +448,8 @@ LangGuardMask build_lang_guard_mask_from_gguf(const gguf::ModelFiles& mf, int32_
       if (!m.trigger_ban_bits.empty()) m.trigger_ban_bits.back() &= tail_mask;
       if (!m.control_bits.empty()) m.control_bits.back() &= tail_mask;
       if (!m.role_bits.empty()) m.role_bits.back() &= tail_mask;
+      if (!m.system_role_bits.empty()) m.system_role_bits.back() &= tail_mask;
+      if (!m.preamble_tok_bits.empty()) m.preamble_tok_bits.back() &= tail_mask;
       if (!m.hangul_bits.empty()) m.hangul_bits.back() &= tail_mask;
     }
     int32_t cnt = 0;
@@ -434,25 +498,70 @@ LangGuardMask load_lang_guard_mask_file(const std::filesystem::path& path, int32
   return out;
 }
 
-bool should_enable_lang_guard(LangGuardMode mode, const LangGuardMask& mask,
-                              const std::vector<int32_t>& prompt_tokens) {
+bool should_enable_lang_guard_joined(LangGuardMode mode, const LangGuardMask& mask,
+                                     const std::vector<int32_t>& prefix_tokens,
+                                     const std::vector<int32_t>& extra_tokens) {
   if (mode == LangGuardMode::Off || mask.empty()) return false;
   if (mode == LangGuardMode::Force) return true;
   // Auto mode: enable iff prompt contains ZERO foreign-script trigger tokens
   // (pasted fullwidth CJK punctuation such as 【 】 ， 。 stays banned in output without disarming auto mode).
-  // For opt-in pure-Korean (`KoOnly`), ignore chat-template role header tokens (`user`/`assistant`/`system`)
-  // immediately following a control token (`<|im_start|>`), and require at least one Hangul token in the prompt.
+  // For opt-in pure-Korean (`KoOnly`):
+  //  - ignore chat-template role header tokens (`user`/`assistant`/`system`/`tool`/`developer`) immediately
+  //    following a control token (`<|im_start|>`),
+  //  - ignore an auto-injected `<|im_start|>system ... <|im_end|>` block iff EVERY non-control token inside
+  //    that system block belongs to the Qwen4 / Qwen3.8-Flash-Next "Reasoning effort is set to ..." preamble
+  //    (any `# Tools` / `<tools>` schema or custom English system prompt still disarms `auto-ko-only`),
+  //  - require at least one Hangul token across the combined prompt sequence.
+  const size_t n1 = prefix_tokens.size();
+  const size_t n = n1 + extra_tokens.size();
+  auto at = [&](size_t idx) -> int32_t {
+    return (idx < n1) ? prefix_tokens[idx] : extra_tokens[idx - n1];
+  };
+
   bool seen_hangul = false;
-  for (size_t i = 0; i < prompt_tokens.size(); ++i) {
-    const int32_t tok = prompt_tokens[i];
+  for (size_t i = 0; i < n; ++i) {
+    const int32_t tok = at(i);
     if (mask.profile == LangGuardProfile::KoOnly) {
       if (mask.is_hangul(tok)) seen_hangul = true;
-      if (i > 0 && mask.is_control(prompt_tokens[i - 1]) && mask.is_role(tok)) continue;
+      if (i > 0 && mask.is_control(at(i - 1)) && mask.is_role(tok)) {
+        if (mask.is_system_role(tok)) {
+          // Scan ahead to the closing control token (`<|im_end|>`) of this system block.
+          size_t j = i + 1;
+          bool all_preamble = true;
+          bool saw_body = false;
+          while (j < n && !mask.is_control(at(j))) {
+            const int32_t bt = at(j);
+            if (mask.is_trigger_banned(bt)) {
+              saw_body = true;
+              if (!mask.is_preamble_tok(bt)) {
+                all_preamble = false;
+                break;
+              }
+            } else if (mask.is_hangul(bt)) {
+              // Korean system prompt: don't skip, let normal loop process it and record seen_hangul.
+              all_preamble = false;
+              break;
+            }
+            ++j;
+          }
+          if (all_preamble && saw_body && j < n && mask.is_control(at(j))) {
+            i = j;  // Skip the auto-injected reasoning-effort system preamble block.
+            continue;
+          }
+        }
+        continue;
+      }
     }
     if (mask.is_trigger_banned(tok)) return false;
   }
   if (mask.profile == LangGuardProfile::KoOnly && !seen_hangul) return false;
   return true;
+}
+
+bool should_enable_lang_guard(LangGuardMode mode, const LangGuardMask& mask,
+                              const std::vector<int32_t>& prompt_tokens) {
+  static const std::vector<int32_t> kEmpty;
+  return should_enable_lang_guard_joined(mode, mask, prompt_tokens, kEmpty);
 }
 
 void apply_lang_guard_logits(float* logits, size_t n, const std::vector<uint32_t>& ban_bits) {

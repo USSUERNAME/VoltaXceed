@@ -2670,8 +2670,7 @@ class GpuBackend final : public Backend {
         on = false;
       } else {
         const auto& hist = se_->history(slot);
-        if (!hist.empty() && !spec::should_enable_lang_guard(lg_mode_, lg_mask_, hist)) on = false;
-        if (on && !extra_tokens.empty() && !spec::should_enable_lang_guard(lg_mode_, lg_mask_, extra_tokens)) on = false;
+        on = spec::should_enable_lang_guard_joined(lg_mode_, lg_mask_, hist, extra_tokens);
       }
     }
     se_->set_slot_lang_guard(slot, on);

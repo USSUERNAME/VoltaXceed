@@ -51,6 +51,8 @@ struct LangGuardMask {
   std::vector<uint32_t> trigger_ban_bits;  // subset of ban_bits (true foreign scripts, excl. fullwidth punct) used by Auto mode
   std::vector<uint32_t> control_bits;      // bit = 1 => control/special token (skipped as chat template marker)
   std::vector<uint32_t> role_bits;         // bit = 1 => chat role header token (system/user/assistant/tool/developer)
+  std::vector<uint32_t> system_role_bits;  // bit = 1 => chat system role header token ("system")
+  std::vector<uint32_t> preamble_tok_bits; // bit = 1 => token allowed inside auto-injected Reasoning effort system preamble
   std::vector<uint32_t> hangul_bits;       // bit = 1 => token contains Hangul syllable/Jamo
   int32_t n_banned = 0;
   int32_t n_banned_script = 0;
@@ -71,6 +73,8 @@ struct LangGuardMask {
   }
   bool is_control(int32_t tid) const { return test_bit(control_bits, vocab, tid); }
   bool is_role(int32_t tid) const { return test_bit(role_bits, vocab, tid); }
+  bool is_system_role(int32_t tid) const { return test_bit(system_role_bits, vocab, tid); }
+  bool is_preamble_tok(int32_t tid) const { return test_bit(preamble_tok_bits, vocab, tid); }
   bool is_hangul(int32_t tid) const { return test_bit(hangul_bits, vocab, tid); }
 };
 
@@ -91,6 +95,12 @@ LangGuardMask load_lang_guard_mask_file(const std::filesystem::path& path, int32
 // Decide whether a request with `prompt_tokens` should activate the guard under `mode`.
 bool should_enable_lang_guard(LangGuardMode mode, const LangGuardMask& mask,
                               const std::vector<int32_t>& prompt_tokens);
+
+// Same as should_enable_lang_guard() over the logical concatenation of `prefix_tokens` and `extra_tokens`
+// (avoids splitting Hangul-presence or chat-template header context across prefix reuse boundaries).
+bool should_enable_lang_guard_joined(LangGuardMode mode, const LangGuardMask& mask,
+                                     const std::vector<int32_t>& prefix_tokens,
+                                     const std::vector<int32_t>& extra_tokens);
 
 // Apply the language-guard bitmask to a host logits buffer (sets banned entries to -infinity).
 void apply_lang_guard_logits(float* logits, size_t n, const std::vector<uint32_t>& ban_bits);
