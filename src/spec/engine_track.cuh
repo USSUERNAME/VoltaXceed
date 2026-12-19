@@ -2749,7 +2749,7 @@ using namespace vx::kern;
     std::vector<uint8_t> buf;
     const auto dev = [&](const void* d, size_t bytes) {
       buf.resize(bytes);
-      if (bytes) VX_CK(cudaMemcpy(buf.data(), d, bytes, cudaMemcpyDeviceToHost));
+      if (bytes) VX_CK(cudaMemcpy(buf.data(), d, bytes, cudaMemcpyDefault));
       for (uint8_t b : buf) h = (h ^ b) * 1099511628211ull;
     };
     const size_t gs = static_cast<size_t>(D.v_heads) * D.kd * D.vd;
@@ -2761,19 +2761,27 @@ using namespace vx::kern;
     if (!bt.empty()) VX_CK(cudaMemcpy(bt.data(), P.block_table + rs.kv_table, bt.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
     const size_t row = static_cast<size_t>(D.kv_heads) * D.hd;
     const int per_page = D.page / D.ix_ratio;
-    const size_t kb = static_cast<size_t>(kv_k_bytes(P.kv_mode));
-    const size_t vb = static_cast<size_t>(kv_v_bytes(P.kv_mode));
     for (int ql = 0; ql < P.n_qsa; ++ql)
       for (int t0 = 0; t0 < pos; t0 += D.page) {
         const int pg = t0 / D.page;
         const int64_t pid = static_cast<int64_t>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql * D.max_pages + pg)])));
         const int nt = std::min(D.page, pos - t0);
-        const int64_t e0 = ((static_cast<int64_t>(ql) * P.n_pages_total + pid) * D.page) * static_cast<int64_t>(row);
-        dev(static_cast<const uint8_t*>(P.k) + static_cast<size_t>(e0) * kb, static_cast<size_t>(nt) * row * kb);
-        dev(static_cast<const uint8_t*>(P.v) + static_cast<size_t>(e0) * vb, static_cast<size_t>(nt) * row * vb);
-        if (P.kv_mode == KvMode::Int8) {
-          dev(P.k_scale + e0 / kern::kKvQ8Group, static_cast<size_t>(nt) * (row / kern::kKvQ8Group) * sizeof(__half));
-          dev(P.v_scale + e0 / kern::kKvQ8Group, static_cast<size_t>(nt) * (row / kern::kKvQ8Group) * sizeof(__half));
+        const bool rm = P.is_ram_page(static_cast<int>(pid));
+        const int64_t t_np = rm ? P.n_ram_pages : P.vram_pages_stride();
+        const int64_t t_pid = rm ? (pid - P.vram_pages_stride()) : pid;
+        const uint64_t e0 = static_cast<uint64_t>(((static_cast<int64_t>(ql) * t_np + t_pid) * D.page)) * static_cast<uint64_t>(row);
+        const uint64_t n_el = static_cast<uint64_t>(nt) * static_cast<uint64_t>(row);
+        dev(P.k_tier_as<const uint8_t>(rm) + kv_k_span_bytes(P.kv_mode, e0), static_cast<size_t>(kv_k_span_bytes(P.kv_mode, n_el)));
+        dev(P.v_tier_as<const uint8_t>(rm) + kv_v_span_bytes(P.kv_mode, e0), static_cast<size_t>(kv_v_span_bytes(P.kv_mode, n_el)));
+        if (const size_t ksb = static_cast<size_t>(kv_k_scale_span_bytes(P.kv_mode, n_el)); ksb > 0) {
+          dev(reinterpret_cast<const uint8_t*>(P.k_scale_tier(rm)) + static_cast<size_t>(kv_k_scale_span_bytes(P.kv_mode, e0)), ksb);
+        }
+        if (const size_t vsb = static_cast<size_t>(kv_v_scale_span_bytes(P.kv_mode, n_el)); vsb > 0) {
+          dev(reinterpret_cast<const uint8_t*>(P.v_scale_tier(rm)) + static_cast<size_t>(kv_v_scale_span_bytes(P.kv_mode, e0)), vsb);
+        }
+        if (const uint32_t* qp = P.k_qjl_tier(rm)) {
+          dev(reinterpret_cast<const uint8_t*>(qp) + static_cast<size_t>(kv_qjl_span_bytes(P.kv_mode, e0)),
+              static_cast<size_t>(kv_qjl_span_bytes(P.kv_mode, n_el)));
         }
         const int nb = std::min(per_page, pos / D.ix_ratio - pg * per_page);  // complete blocks of this page
         if (nb > 0)
@@ -3073,31 +3081,86 @@ using namespace vx::kern;
     return {gs.at(base_R), base_R};
   }
 
+  std::pair<cudaGraphExec_t, int> resolve_or_capture_graph(std::map<int, cudaGraphExec_t>& gs, int R,
+                                                           bool want_short, bool want_long, bool need_lg) {
+    const bool has_short = want_short && gs.find(R + kShortKey) != gs.end();
+    const bool has_long = !has_short && want_long && gs.find(R + kLongKey) != gs.end();
+    const int var_off = has_short ? kShortKey : (has_long ? kLongKey : 0);
+    if (!need_lg) {
+      const int key = R + var_off;
+      return {gs.at(key), key};
+    }
+    const int lg_key = R + var_off + kLangGuardKey;
+    if (const auto it = gs.find(lg_key); it != gs.end()) return {it->second, lg_key};
+    VX_CK(cudaStreamSynchronize(st));
+    struct CapGuard {
+      bool& cs;
+      bool& cl;
+      bool& lg;
+      bool old_cs, old_cl, old_lg;
+      ~CapGuard() { cs = old_cs; cl = old_cl; lg = old_lg; }
+    } cg{cap_short, cap_long, cap_lang_guard, cap_short, cap_long, cap_lang_guard};
+    cap_short = has_short;
+    cap_long = has_long;
+    cap_lang_guard = true;
+    if (&gs == &g_main) {
+      FloorGraphUse floor_use;
+      cudaGraphExec_t ge = capture_spec_graph_exec([&] {
+        struct Clear { FloorGraphUse*& p; ~Clear() { p = nullptr; } } clear{floor_capture};
+        floor_capture = &floor_use;
+        enqueue_main(R);
+      }, true);
+      g_main[lg_key] = ge;
+      floor_main_use[lg_key] = floor_use;
+      return {ge, lg_key};
+    }
+    if (&gs == &g_mtp) {
+      cudaGraphExec_t ge = capture_spec_graph_exec([&] { enqueue_mtp(R); }, false);
+      g_mtp[lg_key] = ge;
+      return {ge, lg_key};
+    }
+    const int fallback_key = R + var_off;
+    return {gs.at(fallback_key), fallback_key};
+  }
+
   void launch_mtp_all(bool prefix, int R, double* ms, bool async_only = false) {
+    const bool need_lg = !prefix && sc.lang_guard_standby && has_lang_guard_dev() && any_lang_guard_slot_active();
     if (!m_tp_active || !pipeline || controller_stages.size() <= 1) {
       if (!async_only) {
         launch(prefix ? g_mtp_prefix : g_mtp, R, ms);
       } else {
-        const int graph_key = R + (cur_short ? kShortKey : cur_long ? kLongKey : 0);
-        const auto [ge, used_key] = resolve_graph(prefix ? g_mtp_prefix : g_mtp, graph_key, R);
+        auto& gs = prefix ? g_mtp_prefix : g_mtp;
+        const auto [ge, used_key] = resolve_or_capture_graph(gs, R, cur_short, cur_long, need_lg);
         VX_CK(cudaEventRecord(ev0, st));
         VX_CK(cudaGraphLaunch(ge, st));
-        if (used_key == R + kLongKey && !prefix) ++wstats.qsa_long_mtp;
+        if ((used_key % kLangGuardKey) == R + kLongKey && !prefix) ++wstats.qsa_long_mtp;
         if (!prefix) note_mtp_head(R);
         VX_CK(cudaEventRecord(ev1, st));
       }
       return;
     }
-    const int graph_key = R + (cur_short ? kShortKey : cur_long ? kLongKey : 0);
     const size_t n_stg = controller_stages.size();
+    // Ensure on-demand lang-guard MTP graphs exist across all TP ranks before entering parallel tp_run launch.
+    if (need_lg) {
+      for (size_t k = 0; k < n_stg; ++k) {
+        Impl* stg = controller_stages[k];
+        if (!stg || !stg->mtp || stg->g_mtp.empty()) continue;
+        VX_CK(cudaSetDevice(stg->prepared_device));
+        (void)stg->resolve_or_capture_graph(stg->g_mtp, R, cur_short, cur_long, true);
+      }
+      VX_CK(cudaSetDevice(prepared_device));
+    }
+    const int base_var = (cur_short ? kShortKey : cur_long ? kLongKey : 0);
     bool any_long = false;
     pipeline->tp_run([&](size_t k) {
       Impl* stg = controller_stages[k];
       VX_CK(cudaSetDevice(stg->prepared_device));
       auto& gs = prefix ? stg->g_mtp_prefix : stg->g_mtp;
-      const auto [ge, used_key] = resolve_graph(gs, graph_key, R);
+      const int var_off = (base_var != 0 && gs.find(R + base_var) != gs.end()) ? base_var : 0;
+      const int graph_key = R + var_off + (need_lg ? kLangGuardKey : 0);
+      const auto [ge, used_key] = resolve_graph(gs, graph_key, need_lg ? (R + kLangGuardKey) : R);
       const bool time_this = (k + 1 == n_stg) && (ms != nullptr || async_only);
-      if (k + 1 == n_stg && used_key == R + kLongKey) any_long = true;
+      if (k + 1 == n_stg && (used_key % kLangGuardKey) == R + kLongKey) any_long = true;
       if (time_this) VX_CK(cudaEventRecord(stg->ev0, stg->st));
       VX_CK(cudaGraphLaunch(ge, stg->st));
       if (time_this) VX_CK(cudaEventRecord(stg->ev1, stg->st));
@@ -3125,11 +3188,13 @@ using namespace vx::kern;
   void launch(std::map<int, cudaGraphExec_t>& gs, int R, double* ms, bool* launched_out = nullptr) {
     const bool late_ple = (&gs == &g_main) && s7_late_ple_on();
     if (!late_ple) ple_finish();  // --ple-ahead >= 1: the main window's PLE rows, read while S3's before_launch ran (the graph copies h_in)
+    const bool need_lg = (&gs == &g_main || &gs == &g_mtp) &&
+                         sc.lang_guard_standby && has_lang_guard_dev() && any_lang_guard_slot_active();
+    const auto [ge, used_key] = resolve_or_capture_graph(gs, R, cur_short, cur_long, need_lg);
+    const int used_base = used_key % kLangGuardKey;
+    const bool used_short = (used_base == R + kShortKey);
+    const bool used_long = (used_base == R + kLongKey);
     if (ms) VX_CK(cudaEventRecord(ev0, st));
-    const int graph_key = R + (cur_short ? kShortKey : cur_long ? kLongKey : 0);
-    const auto [ge, used_key] = resolve_graph(gs, graph_key, R);
-    const bool used_short = (used_key == R + kShortKey);
-    const bool used_long = (used_key == R + kLongKey);
     VX_CK(cudaGraphLaunch(ge, st));
     if (launched_out) *launched_out = true;
     if (used_long && &gs != &g_mtp_prefix) ++(&gs == &g_mtp ? wstats.qsa_long_mtp : wstats.qsa_long_main);

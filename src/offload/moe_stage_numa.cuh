@@ -254,6 +254,7 @@ struct MoeStage::Impl {
   uint64_t prepared_used = 0, prepared_total_experts = 0;
   double preparation_started_s = 0, preparation_elapsed_s = 0;
   bool placement_ready = false;  // set only after all placement/seal/upload steps return successfully
+  bool dflash2_allocated = false;  // set once co-resident DFlash2/DMTP is already reflected in cudaMemGetInfo()
   bool all_vram_static = false;  // VX_S7_OPT: all experts of this stage fit statically in VRAM
   // Runtime static fast-path state: avs_switch = stage can switch at runtime (avs_try_on); avs_now = currently active
   bool avs_switch = false, avs_now = false;
@@ -314,16 +315,19 @@ struct MoeStage::Impl {
            !source_window;
   }
   int held = 0;         // hold(true) count: no victims while > 0
-  // s3:ws_lend: S4's prefill workspace as lent market slots between prefill runs
-  bool ws_carved = false, ws_open = false;
+  // s3:ws_lend: S4's prefill workspace + idle request-slot buffers as lent market slots between prefill/slot activations
+  bool ws_carved = false, ws_open = false, ws_pf_active = false;
   int ws_slots = 0;
   uint64_t ws_bytes_lent = 0, ws_lends = 0, ws_reclaims = 0, ws_dropped = 0, ws_fill_items = 0, ws_fill_bytes = 0;
+  uint64_t ws_slot_bytes_now = 0, ws_slot_bytes_peak = 0, ws_slot_lends = 0, ws_slot_reclaims = 0;
+  std::vector<std::pair<void*, size_t>> ws_pf_regions, ws_slot_regions, ws_carved_regions;
   double ws_fill_s = 0, ws_reclaim_s = 0;
   uint64_t pre_cancels = 0, pre_redos = 0;  // Pre-launched windows cancelled at workspace reclaim/lend and re-prepared
   uint64_t test_ws_cycles = 0, test_ws_calls = 0;  // workspace-cycle test hook counts / pre_begin calls seen
   std::vector<int> ws_last_dropped;  // the items the last reclaim took out of the lent slots, in (class, slot) order
   std::vector<uint64_t> host_ptr;  // device-mapped addresses, 0 = not in RAM
   std::vector<HostExpert> hex;
+  std::vector<std::vector<uint8_t>> hobbit_shadows;  // HOBBIT Q4_0 shadow pool (owned)
   std::unique_ptr<MovingMarket> mk;
   P1WindowLease p1_lease;
   uint64_t* p1_ready_host = nullptr;
@@ -529,9 +533,15 @@ struct MoeStage::Impl {
     // pre_launch is compatible with ws_lend: workspace reclaim and lend quiesce the helper thread and cancel its
     // pre-launched window (pre_quiesce / pre_cancel_window / pre_redo_window). A pre-launched window that holds a P1 lease
     // or opened layer-drain sources is not cancelled there, so those two stay refused with pre_launch.
-    if (cfg.ws_lend && (cfg.tier || cfg.reproducible || cfg.pf_slots || (cfg.pre_launch && (cfg.p1_rank >= 0 || cfg.layer_drain))))
+    if (const char* s_pt = std::getenv("VX_PF_SLOTS_TRANSIENT"))
+      if (*s_pt) pf_transient = std::max(0, std::atoi(s_pt));
+    // M6.1: pf_slots with pf_transient > 0 (default = 1) keeps its prefetch ring completely outside MovingMarket
+    // (D.pf_no_promo = 1, zero slot exchange), so it safely coexists with ws_lend!
+    // Only promo slot-exchange mode (pf_transient == 0) remains disallowed alongside ws_lend.
+    const bool pf_promo_clash = cfg.pf_slots && (pf_transient == 0);
+    if (cfg.ws_lend && (cfg.tier || cfg.reproducible || pf_promo_clash || (cfg.pre_launch && (cfg.p1_rank >= 0 || cfg.layer_drain))))
       fail("s3: ws_lend needs the default mode without an S5 tier (a lent slot holds only a copy of a RAM expert), "
-           "without pf_slots (prefetch ring exchange may retain a lent address after the S4 workspace is reclaimed), "
+           "without promo-mode pf_slots (VX_PF_SLOTS_TRANSIENT=0 prefetch ring exchange may retain a lent address after reclaim), "
            "and with pre_launch no P1 rank and no layer drain (a pre-launched window with their leases cannot be cancelled)");
     if (cfg.q2_live >= 0 && (!cfg.tier || !cfg.gate_elide || cfg.q2_rank >= 0 || cfg.reproducible || cfg.q2_live < 1 ||
                              cfg.q2_live > cfg.n_used || cfg.n_expert > 512))
@@ -594,8 +604,6 @@ struct MoeStage::Impl {
       VX_CK(cudaEventCreateWithFlags(&ev_plan, cudaEventDisableTiming));
     }
     if (cfg.pull_async || cfg.pred_side) VX_CK(cudaEventCreateWithFlags(&ev_pulled, cudaEventDisableTiming));
-    if (const char* s_pt = std::getenv("VX_PF_SLOTS_TRANSIENT"))
-      if (*s_pt) pf_transient = std::max(0, std::atoi(s_pt));
     if (const char* s_pr = std::getenv("VX_PF_ROUTE_PLAN"))
       if (*s_pr) pf_route_plan = std::atoi(s_pr) > 0;
     if ((cfg.pred_side && (!cfg.pf_slots || pf_transient != 1)) || (cfg.ssd_pf > 0 && cfg.tier && cfg.tier->pf_dev()))
@@ -1111,7 +1119,8 @@ struct MoeStage::Impl {
       eff_margin_b = std::max(eff_margin_b, wddm_keep_b);
     }
 #endif
-    const uint64_t total_reserve_b = prepared.deferred_reserve_bytes;
+    const uint64_t total_reserve_b =
+        prepared.deferred_reserve_bytes + (dflash2_allocated ? 0ULL : prepared.dflash2_reserve_bytes);
     const uint64_t keep = total_reserve_b + static_cast<uint64_t>(eff_margin_b);
     const uint64_t pad = static_cast<uint64_t>(cls_bytes.size()) * (2u << 20);  // allocation granularity per new arena
     uint64_t room = f0 > keep + pad ? f0 - keep - pad : 0;

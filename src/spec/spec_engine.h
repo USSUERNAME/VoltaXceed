@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "gpu/engine.h"
+#include "spec/dmtp_policy.h"
 #include "spec/drafter_file.h"
 #include "spec/sampler.h"
 #include "spec/tree.h"
@@ -99,7 +100,17 @@ struct SpecConfig {
   int pf_short_max = -1;        // runtime short-prefill certain-chain cap (< 0 = use pf_short_max_tokens env/default 32)
   int32_t special_token_start = -1;  // first control/special token id excluded from relaxed acceptance (< 0 = derive from GGUF tokenizer)
   bool allow_dflash2 = true;         // false disables env-configured DFlash2/DMTP sessions (--no-drafter, --draft 0, exact/reproducible)
-  std::vector<uint32_t> lang_guard_ban_bits;  // optional packed 1-bit language-guard ban mask (empty = off, 0 VRAM / 0 graph nodes)
+  std::string pp_fallback_drafter;   // auto-resolved MTP drafter to restore if final multi-GPU plan cannot attach standalone DFlash2
+  std::string pp_fallback_draft_vocab;
+  bool auto_max_rows = false;        // true when max_rows was auto-selected (safe to clamp <= 64 if final PP/Hybrid plan activates S3)
+  std::vector<uint32_t> lang_guard_ban_bits;      // optional packed 1-bit hard foreign-script ban mask (empty = off)
+  std::vector<uint32_t> lang_guard_en_soft_bits;  // optional packed 1-bit Korean-only soft English prose penalty mask (empty = off)
+  bool lang_guard_standby = false;                // true when masks are preloaded for per-request overrides (base graphs skip kernel until active)
+  // Resolved DFlash2/DMTP policy & per-rank footprint propagated from planner/pipeline -> create_session() -> DFlash2Engine::init().
+  dflash2::DraftPlanOverride dflash2_plan;
+  dflash2::ModelFootprintHint dflash2_model_hint;
+  int dflash2_ep_world = 1;
+  std::vector<int> dflash2_tp_devices;  // CUDA device indices in the terminal TP+EP group (for dedicated-aux detection)
 };
 
 struct RowOut {
@@ -179,6 +190,7 @@ class SpecEngine {
   bool has_native_mtp() const;
   int mtp_shard_count() const;
   int mtp_shard_kv_heads() const;
+  bool mtp_has_k_qjl() const;
   int mtp_committed_tokens(int req) const;
   bool has_inflight_overlap() const;
   void abort_inflight_overlap();
@@ -195,7 +207,8 @@ class SpecEngine {
   // run as well; the last position's step waits for its next token (the first root).
   // Route choice does not change lifetime workspace reservations or the caller
   // obligation to continue_slot() before forcing tokens into a parked decode slot.
-  std::vector<float> prefill(int req, const std::vector<int32_t>& tokens, PrefillRoute route = PrefillRoute::Existing);
+  std::vector<float> prefill(int req, const std::vector<int32_t>& tokens, PrefillRoute route = PrefillRoute::Existing,
+                             size_t total_prompt_tokens = 0, size_t prompt_token_offset = 0);
   // the same certain chains, keeping every position's logits (teacher-forced comparisons)
   std::vector<std::vector<float>> prefill_logits(int req, const std::vector<int32_t>& tokens, PrefillRoute route = PrefillRoute::Existing);
 
@@ -215,8 +228,10 @@ class SpecEngine {
   // Runtime short-prefill certain-chain cap (< 0 = use recommended_short_prefill_cap())
   void set_pf_short_max(int cap);
   int recommended_short_prefill_cap() const;
-  // Toggle per-request language-guard logit masking (no-op when SpecConfig::lang_guard_ban_bits is empty).
+  // Toggle per-request language-guard logit masking (no-op when both ban and en_soft masks are empty).
   void set_slot_lang_guard(int req, bool on);
+  // Set bit-packed per-slot guard code (`encode_lang_guard_slot(hard_ban, en_soft_penalty)`).
+  void set_slot_lang_guard_code(int req, int32_t code);
 
   // The drafter over a caller-given tree (no builder, no sampling): the full drafter logits row at each listed node
   // (the distribution of that node's children before the transforms). The request must wait for t.nodes[0].token as
@@ -266,7 +281,10 @@ class SpecEngine {
   // for RadixPrefixCache across both single-card and Multi-Stage PP.
   struct StagePrefixState {
     bool gdn_fp16 = false;
-    std::vector<int32_t> kv_pages;
+    std::vector<int32_t> kv_pages;      // L1 VRAM ref-counted physical page IDs (empty when on_host)
+    int32_t kv_num_pages = 0;           // number of KV pages stored in kv_host_bytes (L2/L3)
+    uint32_t kv_page_bytes = 0;         // bytes per page in kv_host_bytes (validated on restore)
+    std::vector<uint8_t> kv_host_bytes; // L2 Host RAM / L3 serialized KV pages (empty when in L1 VRAM)
     std::vector<uint8_t> gdn_state;
     std::vector<float> gdn_conv;
     std::vector<float> ple_hist;
@@ -274,6 +292,7 @@ class SpecEngine {
   };
   struct PrefixCheckpoint {
     int position = 0;
+    bool on_host = false;               // false = L1 VRAM CoW pages retained; true = L2 Host RAM
     std::vector<int32_t> history;
     int n_mtp = 0;
     std::vector<std::array<int32_t, 3>> pend;
@@ -282,7 +301,7 @@ class SpecEngine {
     size_t host_bytes() const {
       size_t b = history.size() * sizeof(int32_t) + mtp_bytes.size();
       for (const auto& s : stages) {
-        b += s.kv_pages.size() * sizeof(int32_t) + s.gdn_state.size() +
+        b += s.kv_pages.size() * sizeof(int32_t) + s.kv_host_bytes.size() + s.gdn_state.size() +
              (s.gdn_conv.size() + s.ple_hist.size() + s.raw_keys.size()) * sizeof(float);
       }
       return b;
@@ -295,9 +314,16 @@ class SpecEngine {
   PrefixCheckpoint save_prefix_checkpoint(int req);
   void restore_prefix_checkpoint(int req, const PrefixCheckpoint& cp);
   void release_prefix_checkpoint(const PrefixCheckpoint& cp);
+  uint64_t prefix_checkpoint_demoted_bytes(const PrefixCheckpoint& cp) const;
+  bool demote_prefix_checkpoint(PrefixCheckpoint& cp);
+  std::vector<uint8_t> serialize_prefix_checkpoint(const PrefixCheckpoint& cp);
+  PrefixCheckpoint deserialize_prefix_checkpoint(const uint8_t* data, size_t n) const;
+  uint64_t prefix_compat_hash() const;
   void set_kv_evict_callback(std::function<int(int)> cb);
   uint64_t release_prefill_workspace();
   void acquire_prefill_workspace();
+  bool set_lora_scale(const std::string& name_or_idx, float scale);
+  std::vector<lora::AdapterInfo> lora_adapters() const;
 
   // Diagnosis: the committed state of a request slot (GDN state + conv history, KV / pooled pages, rings) as bytes,
   // for bit comparisons between a speculative run and a T = 1 run.

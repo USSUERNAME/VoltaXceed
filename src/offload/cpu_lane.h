@@ -22,6 +22,8 @@
 #include "offload/defer_queue.h"
 #include "offload/shared.h"
 #include "platform/platform.h"
+#include "quant/fitq.h"
+#include "quant/vtq.h"
 
 namespace vx::offload {
 class LayerDrainOwner;
@@ -48,6 +50,8 @@ struct HostExpert {
   // The same bytes as the row-major slab, so the kernels' arithmetic is unchanged; a chunk then reads one contiguous
   // run instead of a 36 B slice per 360 B row (avoiding cache lines shared across neighbouring chunks). nullptr = read the slab.
   const uint8_t* down_cc = nullptr;
+  // HOBBIT: optional compact Q4_0 (4.5 bpw) shadow blob for high-bit experts (>5 bpw) on tail misses.
+  const uint8_t* hobbit_q4_blob = nullptr;
 };
 
 inline bool e2_q8_b32_on() {
@@ -60,6 +64,41 @@ inline bool e2_q8_gu(uint32_t t, bool allow_nl3 = false, bool allow_b32 = false)
   return allow_nl3 && (t == 51u || t == 52u || t == 53u || t == 56u || t == 57u);
 }
 inline bool e2_q8_dn(uint32_t t) { return t == 20u || t == 8u || t == 42u; }
+inline bool is_fitq_or_vtq_type(uint32_t t) noexcept {
+  return quant::fitq::is_fitq(static_cast<int>(t)) || quant::vtq::is_vtq(static_cast<int>(t));
+}
+inline bool fitq_cpu_i8_env_on() {
+  const char* s = std::getenv("VX_FITQ_CPU_I8");
+  return s && *s && std::atoi(s) != 0;
+}
+inline bool fitq_q8_layer(uint32_t base_gu, uint32_t t_down, int d_model, bool fitq_env_on = fitq_cpu_i8_env_on()) {
+  if (!fitq_env_on) return false;
+  const bool gu_ok = is_fitq_or_vtq_type(base_gu) && d_model > 0 && (d_model % 128) == 0;
+  const bool dn_ok = is_fitq_or_vtq_type(t_down);
+  return gu_ok || dn_ok;
+}
+struct CpuActQ8Policy {
+  bool e2 = false;
+  bool fitq = false;  // covers both FITQ (58..63) and VTQ (64..69) AVX2 INT8 activation paths
+  bool any() const noexcept { return e2 || fitq; }
+};
+// Unified CPU activation INT8 policy (E2 + FITQ/VTQ separated): explicit `cpu_act=f32`, `--disable cpu-act-q8`,
+// `--disable s3`, Mode::Exact/lossless, and reproducible always force FP32 activations (`e2=false, fitq=false`).
+// In mixed FITQ/VTQ + E2 models, FITQ/VTQ layers never bypass E2's auto-regime / opt-in gate.
+inline CpuActQ8Policy resolve_cpu_act_q8(bool has_explicit_cpu_act, bool explicit_is_q8, bool reg_act_q8,
+                                         bool any_e2_q8_layer, bool any_fitq_q8_layer,
+                                         double fv, bool act_q8_auto_regime, bool act_q8_opt_in) noexcept {
+  CpuActQ8Policy out{};
+  if (!reg_act_q8) return out;
+  if (has_explicit_cpu_act) {
+    out.e2 = explicit_is_q8 && any_e2_q8_layer;
+    out.fitq = explicit_is_q8 && any_fitq_q8_layer;
+    return out;
+  }
+  out.e2 = (fv < 0.95) && any_e2_q8_layer && (act_q8_auto_regime || act_q8_opt_in);
+  out.fitq = any_fitq_q8_layer;
+  return out;
+}
 
 struct CpuLaneConfig {
   std::vector<platform::LogicalCpu> p_cpus;   // grade-0 workers (one thread each)
@@ -73,9 +112,11 @@ struct CpuLaneConfig {
   // GCC x86-64 builds only (else the fp32 path).
   // An expert with an R4 copy (StageConfig::r4) takes the R4 int8 kernel for gate/up (e2cpu/vx_r4_avx2.hpp, sign-magnitude
   // form: output bit-identical to the grid kernel on the raw rows).
-  bool act_q8 = false;
+  bool act_q8 = false;      // E2 int8-activation path (e2cpu gate/up + hybrid down)
+  bool act_q8_fitq = false; // FITQ/VTQ AVX2 int8-activation path (chunk_gate_up_q8 / chunk_down_q8)
   bool act_q8_nl3 = false;  // allow NL3 (51..53) on int8 path only when explicitly opted in via s3:cpu_act=q8 or --opt-in cpu-act-q8
   bool act_q8_b32 = false;  // allow Q8_0 / IQ4_NL gate/up on int8 path when VX_CPU_Q8_B32 is set with --opt-in cpu-act-q8
+  bool hobbit_q4 = false;   // HOBBIT: use compact Q4_0 shadow blobs when populated (--opt-in hobbit)
   // int8 path, down rows of the slab (a chunk's 18-68 B column slice per row): prefetch this many rows ahead (e2cpu
   // pf_row; timing only, bits unchanged; s3:cpu_pf8=D). The fp32 path has its own (cpu_pf=G,D). 0 = none.
   int q8_pf_down = 0;
@@ -92,6 +133,18 @@ struct CpuLaneConfig {
   double sim_ram_gbs = 0;
   uint64_t seed = 1;
 };
+
+// Final per-stage eligibility gate called by MoeStage::Impl::load() after static/offload placement is known.
+// Applies E2 build/layer eligibility strictly to `act_q8`, and FITQ/VTQ layer eligibility strictly to `act_q8_fitq`.
+inline void finalize_cpu_act_q8(CpuLaneConfig& cpu_cfg, bool e2_q8_built, bool simd_ok,
+                                bool any_e2_offload_layer, bool any_fitq_offload_layer) noexcept {
+  if (cpu_cfg.act_q8 && (!e2_q8_built || !simd_ok || !any_e2_offload_layer)) {
+    cpu_cfg.act_q8 = false;
+  }
+  if (cpu_cfg.act_q8_fitq && (!simd_ok || !any_fitq_offload_layer)) {
+    cpu_cfg.act_q8_fitq = false;
+  }
+}
 
 // sched_log (diagnostic): host-clock times (platform::now_ns) of one publication's CPU work.
 // Slot pub % kDiagPubs; the window thread zeroes it and sets tag = pub before the window, workers write only while
@@ -173,7 +226,8 @@ class CpuLane {
   // NL3 (51-53) gate / up supported (gu_scalar); lane-interleaved L4 grid 48-50 unsupported; down: canonical row types only.
   enum class Role : uint8_t { GateUp, Down };
   static bool accepts(uint32_t type, Role role = Role::GateUp);
-  int compute_chunk(int layer, int expert, int chunk, const float* x, int ldx, int T, double* out, int ldo, float* hbuf) const;
+  int compute_chunk(int layer, int expert, int chunk, const float* x, int ldx, int T, double* out, int ldo, float* hbuf,
+                    bool allow_hobbit_q4 = false) const;
   int max_nn() const { return max_nn_; }
   int n_chunks(int layer) const { return L_[static_cast<size_t>(layer)].nc; }
 

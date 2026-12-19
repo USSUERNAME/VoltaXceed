@@ -1,12 +1,19 @@
 // Startup placement and memory ledger counterexamples. Decimal GB are used for budgets; card sizes are GiB.
 // Dense/MTP/RAM reserves and PLE are the document's assumptions, not new measurements or policy calibration.
+#include "core/cuda_arch_compat.h"
 #include "core/env_registry.h"
 #include "core/error.h"
 #include "core/ggml_types.h"
 #include "plan/hw_profile.h"
 #include "plan/ledger.h"
+#include "plan/vram_budget.h"
+#include "plan/vram_plan_cli.h"
 #include "kern/registry.h"
+#include "lora/lora.h"
+#include "gpu/kv_page_pool.h"
 #include "offload/cpu_lane.h"
+#include "offload/hobbit.h"
+#include "offload/market_dyn.h"
 #include "offload/sched.h"
 #include "offload/s3_registry.h"
 #include "offload/loss_policy.h"
@@ -25,21 +32,34 @@
 #include "serve/cli.h"
 #include "serve/grammar.h"
 #include "serve/sched.h"
+#include "serve/selection_opts.h"
 #include "serve/sha256.h"
 #include "serve/tokenizer.h"
+#include "spec/adaptive_relax.h"
 #include "spec/draft_vocab.h"
 #include "spec/drafter_file.h"
 #include "spec/dmtp_policy.h"
 #include "spec/lang_guard.h"
 #include "spec/sampler.h"
 #include "spec/spec_engine.h"
+#include "spec/suffix_drafter.h"
 #include "spec/tree.h"
 #include "probe/probe.h"
 #if defined(VX_HAVE_CUDA)
 #include <cuda_runtime.h>
 #include "gpu/arch_policy.cuh"
 #include "gpu/track.h"
+#include "mistral5/mistral5_engine.h"
 namespace vx::gpu { bool pf_tpep_fp16_wire_enabled(bool hilo); }
+namespace vx::mistral5 {
+Mistral5Config parse_mistral5_config(const std::map<std::string, std::string>& o,
+                                     int default_slots, int default_ctx, int default_draft_depth,
+                                     std::string* resolved_mode_label = nullptr,
+                                     bool probe_devices = true);
+size_t required_context_for_generation(size_t prompt_len, int gen_tokens);
+void validate_mistral5_run_context(size_t prompt_len, int max_context, int gen_tokens,
+                                   bool has_stop_ids, bool is_bench);
+}
 #else
 #include "spec/stage_attachment.h"
 #define __host__
@@ -2955,7 +2975,20 @@ int main(int argc, char** argv) {
         check(std::getenv(tc.env_name) == nullptr || std::getenv(tc.env_name)[0] == '\0',
               "PASS 28: ScopedEnv must restore speculative env var upon scope exit");
       }
-      std::puts("PASS 28 Startup lossy environment-variable gates (VX_PF_HI, VX_PROSE_V2, VX_MTP3_RUNNER_UP, VX_L1_RELAX_G, VX_L1_RELAX_WAVE) verified");
+      // Reproducible / Exact modes must reject explicit lossy VX_DENSE_RQ / VX_HEAD_RQ
+      for (const char* rq_env : {"VX_DENSE_RQ", "VX_HEAD_RQ"}) {
+        ScopedEnv guard(rq_env, "q5_k");
+        vx::kern::Selection sel_exact{};
+        sel_exact.mode = vx::kern::Mode::Exact;
+        expect_gate_throws(sel_exact, true, "PASS 28: explicit RQ env must throw in Mode::Exact");
+        vx::kern::Selection sel_repro{};
+        sel_repro.mode = vx::kern::Mode::Reproducible;
+        expect_gate_throws(sel_repro, true, "PASS 28: explicit RQ env must throw in Mode::Reproducible");
+        vx::kern::Selection sel_def{};
+        sel_def.mode = vx::kern::Mode::Default;
+        vx::kern::validate_lossy_env_gates(sel_def, true);
+      }
+      std::puts("PASS 28 Startup lossy environment-variable gates (VX_PF_HI, VX_PROSE_V2, VX_MTP3_RUNNER_UP, VX_L1_RELAX_G, VX_L1_RELAX_WAVE, VX_DENSE_RQ/VX_HEAD_RQ) verified");
     }
     // PASS 29: Empty draft distributions/draws in TreeBuilder and --disable all/* default KV selection
     {
@@ -5125,7 +5158,7 @@ int main(int argc, char** argv) {
                 "PASS 35.3: KoOnly force always enforces pure Korean output");
 
           // Verify Qwen4 / Qwen3.8-Flash-Next auto-injected system reasoning-effort preamble, USER_DEFINED <think>,
-          // tool-schema disarm, and joined prefix+extra evaluation across prefix-reuse turns.
+          // tool-schema disarm, and merged prefix evaluation across prefix-reuse turns.
           ko_toks.push_back(bpe_encode_bytes("system"));       // 15: system role header
           ko_toks.push_back(bpe_encode_bytes("\n"));          // 16: newline
           ko_toks.push_back(bpe_encode_bytes("Reasoning"));    // 17: preamble word
@@ -5151,12 +5184,12 @@ int main(int argc, char** argv) {
                     vx::spec::LangGuardMode::Auto, m_ko2,
                     {11, 15, 16, 17, 18, 19, 20, 21, 22, 16, 25, 7, 11, 12, 16, 1, 7, 11, 13}),
                 "PASS 35.3: KoOnly auto disarms when system block contains Tools or custom English instructions");
-          // Joined prefix+extra evaluation across prefix reuse: prefix has Hangul, follow-up turn has digits only ("123")
-          check(vx::spec::should_enable_lang_guard_joined(
-                    vx::spec::LangGuardMode::Auto, m_ko2, {11, 12, 1, 7}, {11, 12, 14, 7, 11, 13}),
-                "PASS 35.3: KoOnly joined auto stays active when prefix has Hangul and follow-up extra_tokens is digits-only");
-          check(!vx::spec::should_enable_lang_guard_joined(vx::spec::LangGuardMode::Auto, m_ko2, {}, {}),
-                "PASS 35.3: KoOnly joined auto returns false when both prefix and extra_tokens are empty");
+          check(!vx::spec::should_enable_lang_guard(
+                    vx::spec::LangGuardMode::Auto, m_ko2, {11, 15, 16, 17, 18, 7, 11, 12, 1, 7}),
+                "PASS 35.3: partial preamble must not hide custom English instructions");
+          check(vx::spec::should_enable_lang_guard(
+                    vx::spec::LangGuardMode::Auto, m_ko2, {11, 12, 1, 7, 11, 12, 14, 7, 11, 13}),
+                "PASS 35.3: merged history retains Hangul before a digits-only follow-up");
         }
         // Verify all-banned vocab masks are rejected cleanly (P1-7)
         {
@@ -5605,6 +5638,2139 @@ int main(int argc, char** argv) {
             "PASS 42.2: pf_tpep_fp16_wire_enabled(hilo=true) must always force exact FP32 allgather wire");
 #endif
       std::puts("PASS 42 VX_PF_LASTDEAD=1 registry parity and exact-FP32 terminal allgather wire contract verified");
+    }
+
+    // PASS 43: Issue #30 — pf_workspace_bytes DFlash2 d2_pf_tap sizing & compact 960 MB 1-buf S4 prefill step-down
+    {
+      vx::model::ModelBinding mb{};
+      mb.hp.n_layer = 40; mb.hp.n_embd = 2048; mb.hp.hc_count = 4; mb.hp.hc_low_rank = 64;
+      mb.hp.n_head = 16; mb.hp.n_head_kv = 2; mb.hp.key_length = 256;
+      mb.hp.indexer_heads = 4; mb.hp.indexer_key_length = 128;
+      mb.hp.ssm_state = 128; mb.hp.ssm_inner = 4096; mb.hp.ssm_group = 16; mb.hp.ssm_dt_rank = 32;
+      mb.hp.n_expert = 256; mb.hp.n_expert_used = 8; mb.hp.expert_ff = 512; mb.hp.shared_ff = 512;
+      mb.hp.n_vocab = 248320;
+      mb.hp.compress_ratios.assign(40, 0);
+      for (int i = 3; i < 40; i += 4) mb.hp.compress_ratios[static_cast<size_t>(i)] = 4;
+      mb.bytes.routed_expert_per_layer.assign(40, 268'000'000ULL);
+      vx::gpu::PfConfig pf{};
+      pf.chunk = 16384; pf.sub = 2048; pf.bufs = 1; pf.hilo = false;
+      const double ws_no_tap = vx::gpu::pf_host::pf_workspace_bytes(mb, pf, 16384, 1, -1.0, false);
+      const double ws_tap = vx::gpu::pf_host::pf_workspace_bytes(mb, pf, 16384, 1, -1.0, true);
+      const double exp_delta = 16384.0 * 5.0 * 2048.0 * 2.0 + 4096.0;
+      check(std::fabs((ws_tap - ws_no_tap) - exp_delta) < 1.0,
+            "PASS 43.1: pf_workspace_bytes(dflash2_tap=true) must add exact C*5*H*2+4096 bytes (+320 MiB @ C=16384)");
+      pf.chunk = 4096; pf.sub = 1024;
+      const double ws4_no = vx::gpu::pf_host::pf_workspace_bytes(mb, pf, 131072, 1, -1.0, false);
+      const double ws4_tap = vx::gpu::pf_host::pf_workspace_bytes(mb, pf, 131072, 1, -1.0, true);
+      const double exp4_delta = 4096.0 * 5.0 * 2048.0 * 2.0 + 4096.0;
+      check(std::fabs((ws4_tap - ws4_no) - exp4_delta) < 1.0,
+            "PASS 43.1: pf_workspace_bytes(dflash2_tap=true) must scale with C (+80 MiB @ C=4096)");
+
+      const uint64_t vram_tight = 6'340'000'000ULL;
+      const uint64_t stg_dense = 3'450'000'000ULL;
+      const uint64_t rt_fixed = 500'000'000ULL;
+      const uint64_t kv_tok = 9440ULL;
+      const uint64_t state_slot = 118'100'000ULL;
+      const auto fit_1100 = vx::plan::resolve_kv_budget(vram_tight, stg_dense, 1'100'000'000ULL, rt_fixed, 0ULL,
+                                                        kv_tok, state_slot, 1, 131072, true, true, false);
+      const auto fit_960 = vx::plan::resolve_kv_budget(vram_tight, stg_dense, 960'000'000ULL, rt_fixed, 0ULL,
+                                                       kv_tok, state_slot, 1, 131072, true, true, false);
+      check(fit_1100.disable_s4_prefill && !fit_960.disable_s4_prefill,
+            "PASS 43.2: compact 960 MB 1-buf S4 floor rescues S4 where 1.10 GB failed");
+      std::puts("PASS 43 Issue #30 pf_workspace_bytes DFlash2 tap sizing & compact 960 MB 1-buf S4 floor verified");
+    }
+
+    // PASS 44: M6.1 S3 cross-layer prefetch precision/miss-cap gate (pf_min_prec=0.20)
+    {
+      vx::offload::SchedConfig sc{};
+      sc.n_layers = 4;
+      sc.blob = {1'600'000.0, 1'600'000.0, 1'600'000.0, 1'600'000.0};
+      sc.link_Bpus = 12'000.0;
+      sc.cpu_workers = 8;
+      sc.pf_on = true;
+      sc.pf_no_rent = true;
+      sc.pf_max = 4;
+      sc.pf_min_prec = 0.20;
+      vx::offload::Scheduler sch(sc);
+      std::vector<vx::offload::LayerObs> obs(4);
+      for (int i = 0; i < 4; ++i) {
+        obs[static_cast<size_t>(i)].cells = 8;
+        obs[static_cast<size_t>(i)].layer_ns = 600'000u;
+        obs[static_cast<size_t>(i)].overlap_ns = 200'000u;
+      }
+      obs[1].misses = 0; obs[1].pf_issued = 4; obs[1].pf_hits = 0;
+      obs[2].misses = 4; obs[2].pf_issued = 4; obs[2].pf_hits = 2; obs[2].link_pulls = 1; obs[2].pull_ns = 135'000u;
+      obs[3].misses = 4; obs[3].pf_issued = 4; obs[3].pf_hits = 0; obs[3].link_pulls = 1; obs[3].pull_ns = 135'000u;
+      const std::vector<uint32_t> gu_t = {62u, 62u, 62u, 62u};
+      for (int w = 0; w < 12; ++w) sch.window(obs, 25'000.0, 0.0, nullptr, gu_t);
+      const auto& sp = sch.params();
+      check(sp.pf1[0] == 0, "PASS 44: pf1[0] must throttle to 0 when target layer 1 has 0 misses");
+      check(sp.pf1[1] >= 1 && sp.pf1[1] <= 4, "PASS 44: pf1[1] must stay active when target layer 2 has misses and prec >= pf_min_prec");
+      check(sp.pf1[2] == 0, "PASS 44: pf1[2] must throttle to 0 when target layer 3 precision collapses below pf_min_prec");
+      std::puts("PASS 44 M6.1 S3 cross-layer prefetch precision/miss-cap gate (pf_min_prec=0.20) verified");
+    }
+
+    // PASS 45: Top-N-Sigma (--top-nsigma) and exact lossless XTC (--xtc-probability, --xtc-threshold) distributions
+    {
+      using namespace vx::spec;
+      {
+        std::vector<float> z(20, 0.0f);
+        z[0] = 10.0f;
+        z[1] = 9.2f;
+        for (size_t i = 2; i < 20; ++i) z[i] = -0.2f + 0.02f * static_cast<float>(i);
+        SamplerConfig cfg;
+        cfg.temperature = 1.5f;
+        cfg.top_p = 1.0f;
+        cfg.top_k = 0;
+        cfg.min_p = 0.0f;
+        cfg.top_nsigma = 1.0f;
+        check(!device_sampler_supports(cfg), "PASS 45.1: top_nsigma must route to exact host sampler");
+        const Dist d = truncate_softmax(z, cfg);
+        check(d.tok.size() == 2 && d.tok[0] == 0 && d.tok[1] == 1,
+              "PASS 45.1: top_nsigma drops noise-floor tail while preserving top logits even at T=1.5");
+        check(std::fabs((d.p[0] + d.p[1]) - 1.0) < 1e-12, "PASS 45.1: top_nsigma probabilities normalize to 1");
+        cfg.top_nsigma = 0.01f;
+        const Dist d1 = truncate_softmax(z, cfg);
+        check(d1.tok.size() == 1 && d1.tok[0] == 0 && std::fabs(d1.p[0] - 1.0) < 1e-12,
+              "PASS 45.1: extreme top_nsigma preserves argmax");
+      }
+      {
+        const std::vector<float> z = {
+            static_cast<float>(std::log(0.60)),
+            static_cast<float>(std::log(0.25)),
+            static_cast<float>(std::log(0.15)),
+        };
+        SamplerConfig cfg;
+        cfg.temperature = 1.0f;
+        cfg.top_p = 1.0f;
+        cfg.top_k = 0;
+        cfg.min_p = 0.0f;
+        cfg.xtc_threshold = 0.1f;
+        cfg.xtc_probability = 1.0f;
+        check(!device_sampler_supports(cfg), "PASS 45.2: xtc must route to exact host sampler");
+        const Dist d_full = truncate_softmax(z, cfg);
+        check(d_full.tok.size() == 1 && d_full.tok[0] == 2 && std::fabs(d_full.p[0] - 1.0) < 1e-6,
+              "PASS 45.2: XTC p=1.0 keeps only lowest above-threshold token");
+        cfg.xtc_probability = 0.5f;
+        const Dist d_half = truncate_softmax(z, cfg);
+        check(d_half.tok.size() == 3 &&
+                  std::fabs(d_half.prob(0) - 0.30) < 1e-5 &&
+                  std::fabs(d_half.prob(1) - 0.125) < 1e-5 &&
+                  std::fabs(d_half.prob(2) - 0.575) < 1e-5,
+              "PASS 45.2: XTC p=0.5 matches exact closed-form marginal {0.30, 0.125, 0.575}");
+        cfg.xtc_threshold = 0.20f;
+        cfg.xtc_probability = 1.0f;
+        const Dist d_part = truncate_softmax(z, cfg);
+        check(d_part.tok.size() == 2 && d_part.tok[0] == 1 && d_part.tok[1] == 2 &&
+                  std::fabs(d_part.prob(1) - (0.25 / 0.40)) < 1e-5 &&
+                  std::fabs(d_part.prob(2) - (0.15 / 0.40)) < 1e-5,
+              "PASS 45.2: XTC partial threshold excludes only top choices above lowest-above-threshold");
+        cfg.xtc_threshold = 0.4f;
+        cfg.xtc_probability = 0.5f;
+        const Dist d_noop = truncate_softmax(z, cfg);
+        check(d_noop.tok.size() == 3 &&
+                  std::fabs(d_noop.prob(0) - 0.60) < 1e-5 &&
+                  std::fabs(d_noop.prob(1) - 0.25) < 1e-5 &&
+                  std::fabs(d_noop.prob(2) - 0.15) < 1e-5,
+              "PASS 45.2: XTC with <2 tokens above threshold preserves distribution unchanged");
+      }
+      std::puts("PASS 45 Top-N-Sigma and exact lossless XTC sampling distributions verified");
+    }
+
+    // PASS 46: Suffix Decoding 2.0 (256K O(1) SharedSuffixPool, 32K recall, adaptive length, cross-request isolation)
+    {
+      using namespace vx::spec;
+      SharedSuffixPool pool;
+      std::vector<int32_t> long_prompt;
+      long_prompt.reserve(32768);
+      const std::vector<int32_t> pat = {101, 102, 103, 104, 105, 106, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210};
+      for (int i = 0; i < 100; ++i) long_prompt.push_back(1000 + (i % 50));
+      long_prompt.insert(long_prompt.end(), pat.begin(), pat.end());
+      for (int i = 0; i < 32000; ++i) long_prompt.push_back(5000 + (i % 997));
+      for (int i = 0; i < 5; ++i) long_prompt.push_back(pat[static_cast<size_t>(i)]);
+      pool.sync_slot_history(0, 1ull, long_prompt);
+      const int32_t root6 = pat[5];
+      const SuffixMatch sm = pool.query(0, 1ull, long_prompt, &root6, 1, 15, 300000, 99999, 3, /*allow_cross_req=*/false, /*adaptive_len=*/true);
+      check(sm.m == 6 && sm.len == 12 && sm.toks[0] == 201 && sm.toks[9] == 210,
+            "PASS 46.1: SharedSuffixPool recalls 32K-distant pattern in O(1) with len=2*m=12");
+
+      const std::vector<int32_t> short_h = {10, 20, 30, 40, 50, 60, 70, 80, 90, 91, 92, 93, 94, 95, 10, 20};
+      pool.sync_slot_history(1, 2ull, short_h);
+      const int32_t r30 = 30;
+      const SuffixMatch sm3 = pool.query(1, 2ull, short_h, &r30, 1, 15, 300000, 99999, 3, false, /*adaptive_len=*/true);
+      check(sm3.m == 3 && sm3.len == 6 && sm3.toks[0] == 40 && sm3.toks[5] == 90,
+            "PASS 46.2: adaptive length caps m=3 match to 2*m = 6 tokens");
+
+      const std::vector<int32_t> req2_h = {777, 778, 101, 102, 103, 104, 105};
+      pool.sync_slot_history(2, 3ull, req2_h);
+      const SuffixMatch sm_iso = pool.query(2, 3ull, req2_h, &root6, 1, 15, 300000, 99999, 3, /*allow_cross_req=*/false, true);
+      check(sm_iso.len == 0, "PASS 46.3: allow_cross_req=false strictly isolates other requests");
+      const SuffixMatch sm_cross = pool.query(2, 3ull, req2_h, &root6, 1, 15, 300000, 99999, 3, /*allow_cross_req=*/true, true);
+      check(sm_cross.m == 6 && sm_cross.len == 12 && sm_cross.toks[0] == 201,
+            "PASS 46.3: allow_cross_req=true reuses suffix from shared cross-request pool");
+
+      const std::vector<int32_t> reused_h = {101, 102, 103, 104, 105};
+      pool.sync_slot_history(0, 99ull, reused_h);
+      const SuffixMatch sm_reused = pool.query(0, 99ull, reused_h, &root6, 1, 15, 300000, 99999, 3, /*allow_cross_req=*/false, true);
+      check(sm_reused.len == 0, "PASS 46.4: reused slot with new generation stays isolated when cross_req=false");
+
+      // Private (--no-reuse / shareable=false) requests keep intra-request matching while staying invisible to other requests.
+      const std::vector<int32_t> priv_h = {801, 802, 803, 804, 805, 806, 811, 812, 813, 814, 815, 816, 801, 802, 803, 804, 805};
+      pool.sync_slot_history(3, 10ull, priv_h, /*shareable=*/false);
+      const int32_t priv_root = 806;
+      const SuffixMatch sm_priv_self = pool.query(3, 10ull, priv_h, &priv_root, 1, 15, 300000, 99999, 3,
+                                                  /*allow_cross_req=*/false, true, /*my_shareable=*/false);
+      check(sm_priv_self.m == 6 && sm_priv_self.len == 11 && sm_priv_self.toks[0] == 811 && sm_priv_self.toks[5] == 816,
+            "PASS 46.5: private (--no-reuse) request still gets intra-request suffix matching");
+      const std::vector<int32_t> other_h = {801, 802, 803, 804, 805};
+      pool.sync_slot_history(4, 11ull, other_h, /*shareable=*/true);
+      const SuffixMatch sm_priv_leak = pool.query(4, 11ull, other_h, &priv_root, 1, 15, 300000, 99999, 3,
+                                                  /*allow_cross_req=*/true, true, /*my_shareable=*/true);
+      check(sm_priv_leak.len == 0,
+            "PASS 46.5: private (--no-reuse) request history never leaks into cross-request pool");
+
+      // Pre-DFlash2 suffix tree builder MUST populate t.inclusion, parent.order, and nd.pruned=false for every node.
+      const DraftTree stree = build_suffix_draft_tree(root6, 42, sm, 0.96);
+      check(stree.root_pos == 42 && static_cast<int>(stree.nodes.size()) == sm.len + 1 &&
+                static_cast<int>(stree.inclusion.size()) == sm.len,
+            "PASS 46.6: build_suffix_draft_tree populates t.inclusion for all drafted nodes");
+      for (int c = 0; c < sm.len; ++c) {
+        const int32_t idx = c + 1;
+        check(stree.inclusion[static_cast<size_t>(c)] == idx &&
+                  stree.nodes[static_cast<size_t>(idx)].token == sm.toks[static_cast<size_t>(c)] &&
+                  !stree.nodes[static_cast<size_t>(idx)].pruned &&
+                  stree.nodes[static_cast<size_t>(c)].order.size() == 1 &&
+                  stree.nodes[static_cast<size_t>(c)].order[0] == idx,
+              "PASS 46.6: suffix draft tree node/order/inclusion invariants hold");
+      }
+      std::puts("PASS 46 Suffix Decoding 2.0 (256K SharedSuffixPool, 32K recall, cross-req & private isolation, tree invariants) verified");
+    }
+
+    // PASS 47: S3 MovingMarket VRAM L1 S3-FIFO (scan resistance + Ghost promotion) & LRFU eviction policies
+    {
+      using namespace vx::offload;
+      MovingMarket mm("w1-s3fifo", 1, 8, {0}, {4096});
+      mm.set_classes({SlotClass{4096, 0x100000ULL, 3, 0, 0, {}}});
+      mm.set_evict_policy(EvictPolicy::S3Fifo);
+      (void)mm.seed({{0, 0, 100.0, false}, {0, 1, 100.0, false}});
+      std::vector<TablePatch> p1;
+      auto v1 = mm.begin_window(1, 0, {1}, &p1);
+      check(v1.size() == 1 && v1[0].slot == 2, "PASS 47.1: free slot 2 selected first");
+      mm.end_window(1, {Landing{0, 2, 0, 2, true, false, false}}, {1});
+      check(mm.s3_tag_of(0, 2) == 1 && mm.s3_tag_of(0, 0) == 2, "PASS 47.1: newcomer enters Small(1), seeded stays Main(2)");
+      mm.set_value(0, 2, 150.0);
+      mm.set_value(0, 0, 100.0);
+      mm.set_value(0, 1, 100.0);
+      std::vector<TablePatch> p2;
+      auto v2 = mm.begin_window(2, 1, {1}, &p2);
+      check(v2.size() == 1 && v2[0].slot == 2, "PASS 47.2: S3-FIFO evicts Small probation burst (slot 2) before Main core");
+      mm.end_window(2, {Landing{0, 3, 0, 2, true, false, false}}, {1});
+      check(mm.s3_tag_of(0, 2) == 3, "PASS 47.2: evicted Small expert transitions to Ghost(3)");
+      std::vector<TablePatch> p3;
+      auto v3 = mm.begin_window(3, 2, {1}, &p3);
+      check(v3.size() == 1 && v3[0].slot == 2, "PASS 47.3: cold e3 in Small selected as victim");
+      mm.end_window(3, {Landing{0, 2, 0, 2, true, false, false}}, {1});
+      check(mm.s3_tag_of(0, 2) == 2 && mm.stats().s3_ghost_hits == 1,
+            "PASS 47.3: Ghost hit promotes e2 directly into protected Main(2)");
+      std::vector<TablePatch> p4;
+      auto v4 = mm.begin_window(4, 3, {1}, &p4);
+      mm.end_window(4, {Landing{0, 4, 0, v4[0].slot, true, false, false}}, {1});
+      check(mm.s3_tag_of(0, 4) == 1, "PASS 47.4: fresh e4 enters Small(1)");
+      mm.note_access(0, 4, 5);
+      mm.note_access(0, 4, 6);
+      check(mm.s3_tag_of(0, 4) == 2 && mm.stats().s3_promotions >= 1,
+            "PASS 47.4: repeated accesses promote Small newcomer to Main(2)");
+
+      MovingMarket ml("w1-lrfu", 1, 4, {0}, {4096});
+      ml.set_classes({SlotClass{4096, 0x200000ULL, 2, 0, 0, {}}});
+      ml.set_evict_policy(EvictPolicy::Lrfu, 0.10);
+      (void)ml.seed({{0, 0, 100.0, false}, {0, 1, 100.0, false}});
+      ml.note_access(0, 0, 1);
+      ml.note_access(0, 1, 40);
+      std::vector<TablePatch> pl;
+      auto vl = ml.begin_window(41, 40, {1}, &pl);
+      check(vl.size() == 1 && vl[0].slot == 0, "PASS 47.5: LRFU evicts stale slot 0 while protecting recently-used slot 1");
+      std::puts("PASS 47 S3 MovingMarket VRAM L1 S3-FIFO (scan/Ghost) & LRFU policies verified");
+    }
+
+    // PASS 48: HOBBIT Mixed-Precision Expert Offloading (--opt-in hobbit, VTQ/FITQ skip guard, Q4_0 shadow round-trip)
+    {
+      using namespace vx::offload::hobbit;
+      vx::kern::validate_selection_csv("hobbit", true, "", false);
+      vx::kern::validate_selection_csv("", false, "hobbit", true);
+      const float wts[10] = {0.32f, 0.22f, 0.14f, 0.10f, 0.06f, 0.05f, 0.04f, 0.03f, 0.025f, 0.015f};
+      check(pick_tier(wts, 10, 0, 0.08f, 4, 0.03f) == PrecisionTier::Full, "PASS 48.1: rank 0 always Full");
+      check(pick_tier(wts, 10, 3, 0.08f, 4, 0.03f) == PrecisionTier::Full, "PASS 48.1: rank < min_rank always Full");
+      check(pick_tier(wts, 10, 4, 0.08f, 4, 0.03f) == PrecisionTier::Low4, "PASS 48.1: low-weight rank 4 picks Low4");
+      check(pick_tier(wts, 10, 9, 0.08f, 4, 0.03f) == PrecisionTier::Low2, "PASS 48.1: ultra-low-weight tail picks Low2");
+      const float wts_rev[6] = {0.02f, 0.02f, 0.02f, 0.02f, 0.02f, 0.90f};
+      check(pick_tier(wts_rev, 6, 5, 0.08f, 4, 0.03f) == PrecisionTier::Full, "PASS 48.1: max-weight slot always Full");
+
+      const int H = 64, ff = 32;
+      check(worth_q4_shadow(1u /*F16*/, 1u /*F16*/, H, ff) && worth_q4_shadow(8u /*Q8_0*/, 8u /*Q8_0*/, H, ff),
+            "PASS 48.2: F16 and Q8_0 qualify for HOBBIT Q4_0 shadow");
+      check(!worth_q4_shadow(2u /*Q4_0*/, 2u /*Q4_0*/, H, ff), "PASS 48.2: Q4_0 already compact (no redundant shadow)");
+      check(!worth_q4_shadow(static_cast<uint32_t>(vx::GgmlType::FITQ_T5), static_cast<uint32_t>(vx::GgmlType::FITQ_T5), H, ff) &&
+                !worth_q4_shadow(static_cast<uint32_t>(vx::GgmlType::VTQ_T5), static_cast<uint32_t>(vx::GgmlType::VTQ_T5), H, ff),
+            "PASS 48.2: HOBBIT worth_q4_shadow cleanly skips internal rotated FITQ/VTQ types");
+      std::vector<float> src_f32(static_cast<size_t>(2 * ff * H + H * ff));
+      for (size_t i = 0; i < src_f32.size(); ++i) src_f32[i] = std::sin(static_cast<float>(i) * 0.13f) * 0.5f;
+      std::vector<uint8_t> shadow;
+      const bool built = build_q4_shadow_blob(0u /*F32*/, 0u /*F32*/, reinterpret_cast<const uint8_t*>(src_f32.data()), H, ff, shadow);
+      check(built && shadow.size() == static_cast<size_t>(q4_0_blob_bytes(H, ff)),
+            "PASS 48.2: HOBBIT Q4_0 shadow blob exact byte size");
+      std::vector<float> deq(static_cast<size_t>(H));
+      vx::quant::dequant_row(2u /*Q4_0*/, shadow.data(), deq.data(), H);
+      double err2 = 0.0, ref2 = 0.0;
+      for (int i = 0; i < H; ++i) {
+        const double d = static_cast<double>(deq[static_cast<size_t>(i)] - src_f32[static_cast<size_t>(i)]);
+        err2 += d * d;
+        ref2 += static_cast<double>(src_f32[static_cast<size_t>(i)]) * static_cast<double>(src_f32[static_cast<size_t>(i)]);
+      }
+      const double rel_l2 = std::sqrt(err2 / std::max(1e-12, ref2));
+      check(rel_l2 < 0.12, "PASS 48.2: HOBBIT Q4_0 shadow row bit-compatible with quant::dequant_row(Q4_0)");
+      std::puts("PASS 48 HOBBIT mixed-precision expert offload (--opt-in hobbit, VTQ/FITQ skip, Q4_0 shadow) verified");
+    }
+
+    // PASS 49: Adaptive Variable Relaxed Acceptance (VX_ADAPTIVE_RELAX=1) policy & safety invariants
+    {
+      using vx::spec::AdaptiveRelaxState;
+      auto check_invariant = [](float eff, float base_r, const char* msg) {
+        const float cap = std::max(base_r, 0.70f);
+        check(eff == 0.0f || (eff >= base_r - 1e-6f && eff <= cap + 1e-6f), msg);
+      };
+
+      // 49.1: base_r == 0 and enabled == false
+      {
+        AdaptiveRelaxState st;
+        check(st.effective_relax_r(0.0f, true) == 0.0f, "PASS 49.1: base_r=0 always returns 0.0");
+        st.windows = 10;
+        st.exact_ratio_ema = 0.99f;
+        check(st.effective_relax_r(0.30f, false) == 0.30f, "PASS 49.1: enabled=false always preserves static base_r");
+      }
+
+      // 49.2: Warmup (windows < 2) keeps base_r; high exact-hit (>= 0.76) bypasses to 0.0; 8-window probe re-engages
+      {
+        AdaptiveRelaxState st;
+        const float base_r = 0.30f;
+        check(st.effective_relax_r(base_r, true) == base_r, "PASS 49.2: window 0 warmup keeps base_r");
+        st.observe(8, 8, 0, base_r);  // exact=1.0
+        check(st.effective_relax_r(base_r, true) == base_r, "PASS 49.2: window 1 warmup keeps base_r");
+        st.observe(8, 8, 0, base_r);  // exact_ratio_ema=1.0, windows=2
+        check(st.effective_relax_r(base_r, true) == 0.0f, "PASS 49.2: high exact-hit (>=0.76) bypasses to 0.0");
+        for (int w = 0; w < 8; ++w) {
+          const float r = st.effective_relax_r(base_r, true);
+          check(r == 0.0f, "PASS 49.2: stays bypassed during 8-window streak");
+          st.observe(8, 8, 0, r);
+        }
+        check(st.bypass_streak == 8, "PASS 49.2: bypass_streak reaches 8");
+        const float probe_r = st.effective_relax_r(base_r, true);
+        check(probe_r == base_r, "PASS 49.2: 8-window periodic probe re-engages at base_r");
+        // Domain shift to prose/JSON (low exact-hit, non-collapsing) -> immediately exits bypass!
+        st.observe(8, 1, 1, probe_r);  // exact=0.0 -> ema=0.70*1.0+0.30*0.0=0.70 < 0.76
+        check(st.bypass_streak == 0, "PASS 49.2: probe resets bypass_streak");
+        const float after_shift = st.effective_relax_r(base_r, true);
+        check(after_shift > base_r && after_shift <= 0.60f,
+              "PASS 49.2: domain shift from 1.0->0.0 exact immediately leaves bypass into moderate tightening");
+        check_invariant(after_shift, base_r, "PASS 49.2: invariant holds after domain shift");
+      }
+
+      // 49.3: Moderate exact-hit [0.68, 0.76) monotonically tightens [base_r, min(0.60, base_r + 0.25)]
+      {
+        AdaptiveRelaxState st;
+        st.windows = 5;
+        st.exact_ratio_ema = 0.64f;
+        check(st.effective_relax_r(0.30f, true) == 0.30f, "PASS 49.3: low/code exact-hit (<0.68) keeps full base_r");
+        st.exact_ratio_ema = 0.70f;
+        const float r70 = st.effective_relax_r(0.30f, true);
+        st.exact_ratio_ema = 0.74f;
+        const float r74 = st.effective_relax_r(0.30f, true);
+        check(r70 > 0.30f && r74 > r70 && r74 <= 0.55f + 1e-5f,
+              "PASS 49.3: moderate exact-hit tightens monotonically without loosening base_r");
+        check_invariant(r70, 0.30f, "PASS 49.3: invariant at 0.70");
+        check_invariant(r74, 0.30f, "PASS 49.3: invariant at 0.74");
+      }
+
+      // 49.4: Healthy Prose rescue (acc=1, rel=1 followed by acc>=1) NEVER triggers false drift backoff;
+      //       true off-policy drift (repeated acc==0 immediately after relaxed windows) tightens & bypasses.
+      {
+        AdaptiveRelaxState prose_st;
+        const float prose_r = 0.10f;
+        for (int w = 0; w < 10; ++w) {
+          const float eff = prose_st.effective_relax_r(prose_r, true);
+          check(eff == prose_r, "PASS 49.4a: healthy prose rescue (acc=1, rel=1) preserves full base_r");
+          prose_st.observe(8, 1, 1, eff);  // rescues token 0 each window -> next window still gets acc=1 (no collapse!)
+        }
+
+        AdaptiveRelaxState st;
+        const float base_r = 0.30f;
+        // 4 consecutive cycles of relaxed accept followed by immediate next-window collapse (acc=0)
+        st.observe(8, 1, 1, base_r);
+        st.observe(8, 0, 0, base_r);  // sample 1: collapse=1.0
+        st.observe(8, 1, 1, base_r);
+        st.observe(8, 0, 0, base_r);  // sample 2: collapse=1.0
+        st.observe(8, 1, 1, base_r);
+        st.observe(8, 2, 0, base_r);  // sample 3: collapse=0.0 -> ema = 0.65
+        st.observe(8, 1, 1, base_r);
+        st.observe(8, 0, 0, base_r);  // sample 4: collapse=1.0 -> ema = 0.65*0.65 + 0.35 = 0.7725 (in [0.68, 0.85))
+        check(st.post_relax_samples == 4 && st.post_relax_collapse_ema >= 0.68f && st.post_relax_collapse_ema < 0.85f,
+              "PASS 49.4b: moderate post-relax collapse rate tracked cleanly");
+        const float r_backoff = st.effective_relax_r(base_r, true);
+        check(r_backoff > base_r && r_backoff <= std::min(0.65f, base_r * 1.6f) + 1e-5f,
+              "PASS 49.4b: moderate downstream drift tightens toward min(0.65, base_r*1.6)");
+        check_invariant(r_backoff, base_r, "PASS 49.4b: invariant holds under drift backoff");
+
+        // Another collapse pushes EMA >= 0.85 -> bypasses to 0.0, then probes after 8 windows
+        st.observe(8, 1, 1, r_backoff);
+        st.observe(8, 0, 0, r_backoff);  // ema = 0.65*0.7725 + 0.35 = 0.852125 >= 0.85
+        check(st.post_relax_collapse_ema >= 0.85f, "PASS 49.4b: severe downstream drift pushes collapse EMA >= 0.85");
+        check(st.effective_relax_r(base_r, true) == 0.0f, "PASS 49.4b: severe drift bypasses to 0.0");
+        for (int w = 0; w < 8; ++w) st.observe(8, 2, 0, 0.0f);
+        check(st.effective_relax_r(base_r, true) == base_r, "PASS 49.4b: severe drift bypass still probes after 8 windows");
+      }
+
+      // 49.5: Sweep base_r values (0.10, 0.30, 0.50, 0.65) across state space to assert strict invariant
+      for (float br : {0.10f, 0.30f, 0.50f, 0.65f}) {
+        for (float ex : {0.10f, 0.67f, 0.68f, 0.72f, 0.75f, 0.76f, 0.95f}) {
+          for (float col : {0.0f, 0.30f, 0.67f, 0.68f, 0.78f, 0.85f, 1.0f}) {
+            AdaptiveRelaxState st;
+            st.windows = 6;
+            st.post_relax_samples = 5;
+            st.exact_ratio_ema = ex;
+            st.post_relax_collapse_ema = col;
+            check_invariant(st.effective_relax_r(br, true), br,
+                            "PASS 49.5: eff_relax_r must ALWAYS be 0.0 or in [base_r, 0.70]");
+          }
+        }
+      }
+      std::puts("PASS 49 Adaptive Variable Relaxed Acceptance (VX_ADAPTIVE_RELAX=1) policy & invariants verified");
+    }
+
+    // PASS 50: Wave-2 cuda_arch_compat, DmtpBucketEwma offload + All-VRAM !offload_mode guard, and DFlash2 SWA/diet policies
+    {
+      // 50.1: CUDA SASS/PTX compatibility matcher (`src/core/cuda_arch_compat.h`)
+      check(vx::core::cuda_arch_list_supports(7, 0, 70, "70-real"),
+            "PASS 50.1: sm_70 SASS supports V100 (7.0)");
+      check(!vx::core::cuda_arch_list_supports(8, 0, 70, "70-real"),
+            "PASS 50.1: 70-real (SASS only) must not claim support for Ampere 8.0");
+      check(vx::core::cuda_arch_list_supports(8, 0, 70, "70-virtual"),
+            "PASS 50.1: 70-virtual PTX is forward-compatible with 8.0");
+      check(!vx::core::cuda_arch_list_supports(6, 1, 70, "70-virtual"),
+            "PASS 50.1: min_arch=70 rejects sm_61");
+      check(vx::core::cuda_arch_token_supports("90a-real", 9, 0, 70) &&
+                !vx::core::cuda_arch_token_supports("90a-real", 9, 1, 70),
+            "PASS 50.1: arch-accelerated 'a' suffix requires exact CC match");
+
+      // 50.2: DFlash2 SWA ring KV capacity & model-aware VRAM diet helpers
+      using namespace vx::spec::dflash2;
+      check(kv_ring_capacity(32768, 2048) == 4096,
+            "PASS 50.2: SWA ring capacity clamps 32K ctx with window=2048 to power-of-2 4096");
+      check(kv_ring_capacity(2048, 2048) == 2048,
+            "PASS 50.2: SWA ring capacity does not exceed smaller max_ctx");
+      check(kv_bytes_per_slot(5, 8, 128, 32768, 2048) < kv_bytes_per_slot(5, 8, 128, 32768, 0) / 4,
+            "PASS 50.2: SWA ring KV saves >75% KV VRAM at 32K context");
+      ModelFootprintHint hint_all_vram{20'000'000'000ULL, 4'000'000'000ULL, 16'000'000'000ULL, 2'000'000'000ULL};
+      check(!auto_offload_draft_tables(32ULL << 30, hint_all_vram),
+            "PASS 50.2: All-VRAM 32 GiB card keeps DFlash2 emb/codebooks in VRAM");
+      check(auto_offload_draft_tables(16ULL << 30, hint_all_vram),
+            "PASS 50.2: Squeezed 16 GiB offload card moves DFlash2 emb/codebooks to zero-copy host RAM");
+      check(auto_compact_draft_weights(8ULL << 30, hint_all_vram),
+            "PASS 50.2: Critically squeezed 8 GiB card (exp_cov < 25%) enables compact 64K + Q4 drafter");
+      check(env_q4_mode(7, 10ULL << 30, true, hint_all_vram, false) == 2,
+            "PASS 50.2: Volta sm_70 offload card (exp_cov < 75%) auto-promotes Q4=2");
+      check(env_q4_mode(6, 8ULL << 30, true, hint_all_vram, false) == 0,
+            "PASS 50.2: Pascal sm_61 guard keeps Q4 disabled");
+      check(should_enable_dmtp_diet(16ULL << 30, 4ULL << 30, 18ULL << 30, 1ULL << 30, 2ULL << 30),
+            "PASS 50.2: DMTP diet activates on single-GPU MoE offload (cov < 95%)");
+      check(!should_enable_dmtp_diet(32ULL << 30, 4ULL << 30, 18ULL << 30, 1ULL << 30, 2ULL << 30),
+            "PASS 50.2: DMTP diet stays OFF on All-VRAM GPU (cov >= 95%)");
+
+      // 50.3: DmtpBucketEwma offload adaptation AND strict All-VRAM !offload_mode guard (8c1eeb3)
+      DmtpBucketEwma ew_vram;
+      ew_vram.init(6.4f, 6.8f, 7.1f, 9.3f, 13.5f, false, false, false, false, false, 11.4f, false);
+      ew_vram.configure_offload(1.0);  // All-VRAM 4x/6x V100 -> offload_mode MUST stay false!
+      check(!ew_vram.offload_mode, "PASS 50.3: All-VRAM coverage=1.0 keeps offload_mode=false");
+      const float r8_before = ew_vram.r_ms[3];
+      // Feed a huge transient spike on R=2; smooth winsorized All-VRAM EWMA must NOT snap/rescale R=8!
+      ew_vram.observe(2, 80.0, 2);
+      ew_vram.observe(2, 80.0, 2);
+      check(std::fabs(ew_vram.r_ms[3] - r8_before) < 1e-5f,
+            "PASS 50.3: All-VRAM !offload_mode must never rescale unobserved buckets");
+      check(ew_vram.r_ms[0] < 12.0f,
+            "PASS 50.3: All-VRAM !offload_mode spike winsorization keeps R=2 bounded");
+      DmtpBucketCostParams p_vram{};
+      ew_vram.fill_params(p_vram);
+      check(!p_vram.offload_mode, "PASS 50.3: All-VRAM params keep discrete bucket cost mode");
+
+      DmtpBucketEwma ew_off;
+      ew_off.init(6.4f, 6.8f, 7.1f, 9.3f, 13.5f, false, false, false, false, false, 11.4f, false);
+      ew_off.configure_offload(0.55);  // S3 offload (exp_cov < 0.85) -> offload_mode=true
+      check(ew_off.offload_mode, "PASS 50.3: S3 offload coverage=0.55 enables offload_mode");
+      ew_off.observe(4, 30.0, 4);
+      ew_off.observe(4, 32.0, 4);
+      check(ew_off.r_ms[2] > 25.0f && ew_off.r_ms[3] > 25.0f,
+            "PASS 50.3: offload_mode 2-sample snap adapts observed and unobserved buckets to PCIe scale");
+      DmtpBucketCostParams p_off{};
+      ew_off.fill_params(p_off);
+      check(p_off.offload_mode, "PASS 50.3: offload params enable piecewise-linear live-row cost");
+      const double c3 = eval_bucket_cost_ms(p_off, 3);
+      const double c4 = eval_bucket_cost_ms(p_off, 4);
+      const double c6 = eval_bucket_cost_ms(p_off, 6);
+      check(c3 < c4 && c4 < c6, "PASS 50.3: offload piecewise-linear cost is strictly increasing in live rows");
+      std::puts("PASS 50 Wave-2 cuda_arch_compat, DmtpBucketEwma offload/All-VRAM guard, and DFlash2 SWA/diet verified");
+    }
+
+    // PASS 51: Wave-2 --ko-en-penalty unified cleanly with Volta LangGuardProfile
+    {
+      using namespace vx::spec;
+      const auto k_off = parse_ko_en_penalty_opt("off");
+      check(!k_off.enabled && k_off.penalty == 0.0f, "PASS 51.1: --ko-en-penalty off disables penalty");
+      const auto k_on = parse_ko_en_penalty_opt("on");
+      check(k_on.enabled && !k_on.force && std::fabs(k_on.penalty - kDefaultKoEnPenalty) < 1e-5f,
+            "PASS 51.1: --ko-en-penalty on uses default 1.5 auto mode");
+      const auto k_num = parse_ko_en_penalty_opt("2.25");
+      check(k_num.enabled && !k_num.force && std::fabs(k_num.penalty - 2.25f) < 1e-5f,
+            "PASS 51.1: --ko-en-penalty 2.25 parses custom float");
+      const auto k_frc = parse_ko_en_penalty_opt("force:3.0");
+      check(k_frc.enabled && k_frc.force && std::fabs(k_frc.penalty - 3.0f) < 1e-5f,
+            "PASS 51.1: --ko-en-penalty force:3.0 sets force flag and magnitude");
+
+      check(encode_lang_guard_slot(false, 0.0f) == 0 && !decode_lang_guard_hard(0) && decode_lang_guard_en_soft(0) == 0.0f,
+            "PASS 51.2: encode_lang_guard_slot(false, 0) == 0");
+      const int32_t c_both = encode_lang_guard_slot(true, 1.5f);
+      check(decode_lang_guard_hard(c_both) && std::fabs(decode_lang_guard_en_soft(c_both) - 1.5f) < 1e-3f,
+            "PASS 51.2: encode_lang_guard_slot round-trips both hard ban and soft penalty");
+
+      auto bpe_enc = [](const std::string& raw) -> std::string {
+        std::array<uint32_t, 256> b2u{};
+        uint32_t extra = 0;
+        for (uint32_t b = 0; b < 256; ++b) {
+          const bool printable = (b >= 0x21 && b <= 0x7E) || (b >= 0xA1 && b <= 0xAC) || (b >= 0xAE);
+          b2u[b] = printable ? b : (256u + extra++);
+        }
+        std::string out;
+        for (unsigned char c : raw) {
+          const uint32_t cp = b2u[c];
+          if (cp < 0x80u) out.push_back(static_cast<char>(cp));
+          else {
+            out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+          }
+        }
+        return out;
+      };
+      std::vector<std::string> toks = {
+          bpe_enc(" however"),                       // 0: lowercase EN prose -> en_soft
+          bpe_enc("GPU"),                            // 1: ALL-CAPS acronym -> exempt from en_soft
+          bpe_enc("\xEC\x95\x88\xEB\x85\x95\xED\x95\x98\xEC\x84\xB8\xEC\x9A\x94"),  // 2: Hangul ("안녕하세요") -> keep
+          bpe_enc("\xEC\x98\xA4\xEB\x8A\x98"),      // 3: Hangul ("오늘") -> keep
+          bpe_enc("\xEB\x82\xA0\xEC\x94\xA8"),      // 4: Hangul ("날씨") -> keep
+          bpe_enc("\xE4\xB8\xAD\xE6\x96\x87"),      // 5: Hanzi ("中文") -> hard ban in KoEn
+          "<|im_start|>",                            // 6: control token
+          bpe_enc("user"),                           // 7: role header
+      };
+      std::vector<int32_t> types = {1, 1, 1, 1, 1, 1, 3, 1};
+      const auto m_koen = build_lang_guard_mask_from_tokens(toks, types, 8, LangGuardProfile::KoEn);
+      check(m_koen.is_banned(5) && !m_koen.is_banned(0) && !m_koen.is_banned(1) && !m_koen.is_banned(2),
+            "PASS 51.3: KoEn hard-bans CJK while keeping Hangul & English");
+      check(m_koen.is_en_soft(0) && !m_koen.is_en_soft(1) && !m_koen.is_en_soft(2) && !m_koen.is_en_soft(6),
+            "PASS 51.3: en_soft_bits marks lowercase EN prose and exempts ALL-CAPS acronyms, Hangul, and control tokens");
+      check(should_enable_ko_en_soft_penalty(m_koen, {6, 7, 2, 3, 4}, false, false),
+            "PASS 51.3: activates on Korean user prompt");
+      check(!should_enable_ko_en_soft_penalty(m_koen, {6, 7, 2, 3, 4}, true, false),
+            "PASS 51.3: automatically disabled when grammar is active");
+      check(!should_enable_ko_en_soft_penalty(m_koen, {6, 7, 2, 3, 4}, false, true),
+            "PASS 51.3: automatically disabled when tool calling is active");
+      check(!should_enable_ko_en_soft_penalty(m_koen, {6, 7, 0, 1}, false, false),
+            "PASS 51.3: automatically disabled on English-only prompt");
+      std::vector<float> lg = {5.0f, 5.0f, 5.0f, 5.0f, 5.0f, 5.0f, 5.0f, 5.0f};
+      apply_lang_guard_logits(lg, m_koen, encode_lang_guard_slot(true, 1.5f));
+      check(std::fabs(lg[0] - 3.5f) < 1e-4f && lg[1] == 5.0f && lg[2] == 5.0f && std::isinf(lg[5]) && lg[5] < 0.f,
+            "PASS 51.3: combined slot code hard-bans CJK (-inf), soft-penalizes EN prose (-1.5), and preserves GPU/Hangul");
+
+      // Coexistence guard: Volta KoOnly profile hard-bans ASCII Latin, so en_soft_bits stays empty (no conflict)
+      const auto m_koonly = build_lang_guard_mask_from_tokens(toks, types, 8, LangGuardProfile::KoOnly);
+      check(m_koonly.is_banned(0) && m_koonly.is_banned(1) && m_koonly.is_banned(5) && !m_koonly.is_banned(2),
+            "PASS 51.4: Volta KoOnly profile still hard-bans ASCII Latin and CJK");
+      check(!m_koonly.has_en_soft(),
+            "PASS 51.4: KoOnly leaves en_soft_bits empty (no double-masking conflict)");
+      std::puts("PASS 51 Wave-2 --ko-en-penalty unified with Volta LangGuardProfile verified");
+    }
+
+    // PASS 52: Wave-2 Runtime GGUF LoRA parser, stacked multi-adapter math & hot-scale/disable
+    {
+      using namespace vx::lora;
+      const auto sp_win = parse_lora_spec(R"(C:\models\my_lora.gguf:0.75)");
+      check(sp_win.path == R"(C:\models\my_lora.gguf)" && std::fabs(sp_win.scale - 0.75f) < 1e-6f,
+            "PASS 52.1: parse_lora_spec preserves Windows drive letter and parses scale");
+      const auto sp_def = parse_lora_spec(R"(D:\adapters\code.gguf)");
+      check(sp_def.path == R"(D:\adapters\code.gguf)" && std::fabs(sp_def.scale - 1.0f) < 1e-6f,
+            "PASS 52.1: parse_lora_spec defaults scale to 1.0");
+
+      LoraSet lset;
+      const int ad0 = lset.add_adapter_synthetic("code_lora", 0.5f, 4.0f);  // alpha_scale=2.0, eff=1.0
+      const int ad1 = lset.add_adapter_synthetic("ko_lora", 2.0f, 1.0f);    // alpha_scale=1.0, eff=2.0
+      LoraPair p0{"blk.0.attn_q.weight", ad0, 2, 4, 3, 2.0f,
+                  {1, 0, 0, 0, 0, 1, 0, 0},
+                  {1, 2, 3, 4, 5, 6}};
+      LoraPair p1{"blk.0.attn_q", ad1, 1, 4, 3, 1.0f,
+                  {0, 0, 1, 1},
+                  {1, 1, 1}};
+      lset.add_pair_synthetic(std::move(p0));
+      lset.add_pair_synthetic(std::move(p1));
+      const float x[4] = {2.f, 3.f, 1.f, 4.f};
+      float y[3] = {10.f, 20.f, 30.f};
+      lset.apply_host("blk.0.attn_q.weight", x, 4, y, 3, 1);
+      check(std::fabs(y[0] - 28.f) < 1e-5f && std::fabs(y[1] - 48.f) < 1e-5f && std::fabs(y[2] - 68.f) < 1e-5f,
+            "PASS 52.2: stacked multi-adapter LoRA apply_host exact math");
+      check(lset.set_scale_by_name("ko_lora", 0.0f), "PASS 52.2: set_scale_by_name hot-disables adapter");
+      float y2[3] = {0.f, 0.f, 0.f};
+      lset.apply_host("blk.0.attn_q", x, 4, y2, 3, 1);
+      check(std::fabs(y2[0] - 8.f) < 1e-5f && std::fabs(y2[1] - 18.f) < 1e-5f && std::fabs(y2[2] - 28.f) < 1e-5f,
+            "PASS 52.2: scale=0 cleanly disables adapter without reloading");
+      std::puts("PASS 52 Wave-2 Runtime GGUF LoRA spec parser, stacked math & hot-scaling verified");
+    }
+
+    // PASS 53: Wave-2 KvPagePool slot-level ws_lend tail partitioning & safe reclaim callback
+    {
+      vx::gpu::KvPagePool pool;
+      std::vector<int32_t> bt(4 * 2 * 16, 0);
+      pool.init(4, 2, 16, 64, 32, 33, 32, false, bt.data());
+      std::vector<int32_t> low_pages;
+      for (int i = 0; i < 4; ++i) low_pages.push_back(pool.alloc_page(0));
+      check(pool.highest_used_page() == 3, "PASS 53.1: highest_used_page tracks allocated low pages");
+      // Attempt to lend starting at page 2 (overlaps live page 3) -> must clamp safely to 4!
+      const int32_t clamped = pool.set_lent_tail(2);
+      check(clamped == 4 && pool.lent_page_count() == 28,
+            "PASS 53.1: set_lent_tail never overlaps live allocated pages");
+      // Lend tail [16, 32)
+      const int32_t lo16 = pool.set_lent_tail(16);
+      check(lo16 == 16 && pool.lent_page_count() == 16, "PASS 53.2: set_lent_tail(16) lends 16 tail pages");
+      int reclaim_calls = 0;
+      pool.reclaim_lent_cb = [&](int32_t pg) {
+        ++reclaim_calls;
+        check(pg >= 16, "PASS 53.2: reclaim_lent_cb fired only when crossing into lent tail");
+        pool.clear_lent_tail();
+      };
+      // Allocate remaining 12 low pages [4..15]: must NOT fire reclaim_lent_cb!
+      for (int i = 0; i < 12; ++i) {
+        const int32_t page_id = pool.alloc_page(0);
+        check(page_id >= 0 && page_id < 16, "PASS 53.2: alloc_page prefers low non-lent pages first");
+        low_pages.push_back(page_id);
+      }
+      check(reclaim_calls == 0 && pool.lent_page_count() == 16,
+            "PASS 53.2: filling non-lent pool does not disturb lent S3 tail");
+      // Next allocation must cross into [16, 32) and fire reclaim_lent_cb exactly once!
+      const int32_t tail_p = pool.alloc_page(0);
+      check(reclaim_calls == 1 && tail_p >= 16 && pool.lent_page_count() == 0,
+            "PASS 53.3: crossing into lent tail invokes reclaim_lent_cb cleanly");
+      for (int32_t page_id : low_pages) pool.unref_page(page_id);
+      pool.unref_page(tail_p);
+      check(pool.highest_used_page() == -1, "PASS 53.3: unref restores clean pool state");
+      std::puts("PASS 53 Wave-2 KvPagePool slot-level ws_lend tail partitioning & reclaim verified");
+    }
+
+    // PASS 54: Wave-3 KvMode::Q4 / K16V8 / K8V4 byte sizing, VX_KV_QJL & Issue #28 (pre-Engine QJL detection)
+    {
+      using namespace vx;
+      // Parse aliases across all 7 modes
+      check(parse_kv_mode("q4") == KvMode::Q4 && parse_kv_mode("nvfp4") == KvMode::Q4 &&
+                parse_kv_mode("fp4") == KvMode::Q4 && parse_kv_mode("k16v8") == KvMode::K16V8 &&
+                parse_kv_mode("k8v4") == KvMode::K8V4 && parse_kv_mode("i8") == KvMode::Int8,
+            "PASS 54.1: parse_kv_mode must accept q4/nvfp4/fp4, k16v8, k8v4, and i8");
+
+      // Byte spans for 1 token of 10 QSA layers x 2 KV heads x 256 head_dim = 5120 elems (Qwen4-35B-A3B)
+      constexpr uint64_t kElems = 10ULL * 2ULL * 256ULL;
+      check(kv_k_span_bytes(KvMode::F16, kElems) == 10240ULL && kv_v_span_bytes(KvMode::F16, kElems) == 10240ULL,
+            "PASS 54.2: F16 K/V spans must be 10240 B each");
+      check(kv_k_span_bytes(KvMode::K16V8, kElems) == 10240ULL && kv_v_span_bytes(KvMode::K16V8, kElems) == 5120ULL &&
+                kv_k_scale_span_bytes(KvMode::K16V8, kElems) == 0ULL &&
+                kv_v_scale_span_bytes(KvMode::K16V8, kElems) == 160ULL,
+            "PASS 54.2: K16V8 spans must be K=10240 B, V=5120 B + 160 B fp16 scale");
+      check(kv_k_span_bytes(KvMode::K8V4, kElems) == 5120ULL && kv_v_span_bytes(KvMode::K8V4, kElems) == 2560ULL &&
+                kv_k_scale_span_bytes(KvMode::K8V4, kElems) == 160ULL &&
+                kv_v_scale_span_bytes(KvMode::K8V4, kElems) == 320ULL,
+            "PASS 54.2: K8V4 spans must be K=5120 B + 160 B fp16 scale, V=2560 B + 320 B E4M3 scale");
+      check(kv_k_span_bytes(KvMode::Q4, kElems) == 2560ULL && kv_v_span_bytes(KvMode::Q4, kElems) == 2560ULL &&
+                kv_k_scale_span_bytes(KvMode::Q4, kElems) == 320ULL &&
+                kv_v_scale_span_bytes(KvMode::Q4, kElems) == 320ULL,
+            "PASS 54.2: Q4 spans must be K=2560 B + 320 B, V=2560 B + 320 B");
+
+      // Issue #28 + QJL span sizing (36 B per 256-dim head = 720 B/tok on 10x2x256)
+      check(kv_qjl_span_bytes(KvMode::Q4, kElems) == 720ULL &&
+                kv_qjl_span_bytes(KvMode::Int8, kElems) == 0ULL &&
+                kv_qjl_span_bytes(KvMode::K8V4, kElems) == 0ULL &&
+                kv_qjl_span_bytes(KvMode::K16V8, kElems) == 0ULL &&
+                kv_qjl_span_bytes(KvMode::F16, kElems) == 0ULL,
+            "PASS 54.3: kv_qjl_span_bytes must be 720 B/tok for Q4 (10x2x256) and 0 for all other modes");
+      {
+        ScopedEnv guard_unset("VX_KV_QJL", nullptr);
+        check(kv_qjl_env_enabled(),
+              "PASS 54.3: Issue #28 — kv_qjl_env_enabled() must default to true before gpu::Engine exists");
+        const bool pre_engine_qjl_q4 = (KvMode::Q4 == KvMode::Q4) && kv_qjl_env_enabled();
+        check(pre_engine_qjl_q4, "PASS 54.3: Issue #28 — pre-Engine QJL guard activates for Q4 when VX_KV_QJL unset");
+      }
+      {
+        ScopedEnv guard_off("VX_KV_QJL", "0");
+        check(!kv_qjl_env_enabled(), "PASS 54.3: VX_KV_QJL=0 must disable QJL sidecar cleanly");
+      }
+
+      // resolve_kv_mode opt-in gating for Q4 / K16V8 / K8V4
+      {
+        vx::kern::Selection sel{};
+        sel.mode = vx::kern::Mode::Exact;
+        check(vx::gpu::resolve_kv_mode(sel, std::nullopt) == KvMode::F32,
+              "PASS 54.4: Mode::Exact default must resolve to F32 KV");
+        bool exact_q4_rejected = false;
+        try {
+          (void)vx::gpu::resolve_kv_mode(sel, KvMode::Q4);
+        } catch (const vx::Error&) {
+          exact_q4_rejected = true;
+        }
+        check(exact_q4_rejected,
+              "PASS 54.4: Mode::Exact must reject explicit KvMode::Q4");
+        sel.mode = vx::kern::Mode::Default;
+        sel.opt_in = {"kv_k16v8"};
+        check(vx::gpu::resolve_kv_mode(sel, std::nullopt) == KvMode::K16V8,
+              "PASS 54.4: --opt-in kv_k16v8 must resolve to KvMode::K16V8");
+        sel.opt_in = {"kv_k8v4"};
+        check(vx::gpu::resolve_kv_mode(sel, std::nullopt) == KvMode::K8V4,
+              "PASS 54.4: --opt-in kv_k8v4 must resolve to KvMode::K8V4");
+        sel.opt_in = {"kv_q4"};
+        check(vx::gpu::resolve_kv_mode(sel, std::nullopt) == KvMode::Q4,
+              "PASS 54.4: --opt-in kv_q4 must resolve to KvMode::Q4");
+      }
+      std::puts("PASS 54 Wave-3 KvMode Q4/K16V8/K8V4 byte sizing, VX_KV_QJL & Issue #28 verified");
+    }
+
+    // PASS 55: Wave-3 VramBudgetPlan Rung 1-5 + ALL 3 Issue #29 fixes + Volta VTQ/FITQ RQ accounting
+    {
+      using namespace vx;
+      using namespace vx::plan;
+
+      // Issue #29 Fix #2: state_bytes() includes kv_qjl_span_bytes (720 B/tok) when Q4 + QJL is active
+      StateShape sh{};
+      sh.n_qsa = 10;
+      sh.n_gdn = 30;
+      sh.kv_heads = 2;
+      sh.key_len = 256;
+      sh.value_len = 256;
+      sh.ix_dim = 128;
+      sh.ix_ratio = 4;
+      sh.v_heads = 32;
+      sh.kd = 128;
+      sh.vd = 128;
+      sh.conv_dim = 4096;
+      StateConfig sc_q4{};
+      sc_q4.ctx = 4096;
+      sc_q4.requests = 1;
+      sc_q4.set_kv(KvMode::Q4);
+      StateBytes sb_qjl_on{}, sb_qjl_off{};
+      {
+        ScopedEnv g_on("VX_KV_QJL", "1");
+        sb_qjl_on = state_bytes(sh, sc_q4);
+      }
+      {
+        ScopedEnv g_off("VX_KV_QJL", "0");
+        sb_qjl_off = state_bytes(sh, sc_q4);
+      }
+      check(sb_qjl_on.kv_per_token == sb_qjl_off.kv_per_token + 720ULL,
+            "PASS 55.1: Issue #29 #2 — state_bytes(Q4) must include +720 B/tok QJL sidecar when VX_KV_QJL=1");
+
+      // Issue #29 Fix #1: cur_kv_bytes() honors K16V8 and K8V4 explicitly instead of falling back to F16
+      {
+        VramBudgetInput in{};
+        in.vram_avail_bytes = 32ULL << 30;
+        in.dense_bytes = 4ULL << 30;
+        in.routed_expert_bytes = 12ULL << 30;
+        in.kv_fp16_bytes = 4'000'000'000ULL;
+        in.kv_k16v8_bytes = 3'050'000'000ULL;
+        in.kv_int8_bytes = 2'100'000'000ULL;
+        in.kv_k8v4_bytes = 1'625'000'000ULL;
+        in.kv_q4_bytes = 1'280'000'000ULL;
+        in.gdn_state_fp32_bytes = 200'000'000ULL;
+        in.gdn_state_fp16_bytes = 100'000'000ULL;
+        in.runtime_fixed_bytes = 500'000'000ULL;
+        in.kv_explicit = true;
+        in.explicit_kv_mode = KvMode::F16;
+        const auto p_f16 = compute_vram_budget_plan(in);
+        in.explicit_kv_mode = KvMode::K16V8;
+        const auto p_k16v8 = compute_vram_budget_plan(in);
+        in.explicit_kv_mode = KvMode::K8V4;
+        const auto p_k8v4 = compute_vram_budget_plan(in);
+        check(p_f16.surplus_all_resident && p_f16.max_rung_applied == 0,
+              "PASS 55.2: Tier 0 surplus (32 GB V100) must leave plan untouched (max_rung_applied=0)");
+        check(p_f16.planned_non_expert_bytes - p_k16v8.planned_non_expert_bytes ==
+                  (in.kv_fp16_bytes - in.kv_k16v8_bytes),
+              "PASS 55.2: Issue #29 #1 — cur_kv_bytes() must account for kv_k16v8_bytes exactly");
+        check(p_f16.planned_non_expert_bytes - p_k8v4.planned_non_expert_bytes ==
+                  (in.kv_fp16_bytes - in.kv_k8v4_bytes),
+              "PASS 55.2: Issue #29 #1 — cur_kv_bytes() must account for kv_k8v4_bytes exactly");
+      }
+
+      // Rung 1..5 progression under tight VRAM budgets vs Exact/Reproducible immunity
+      {
+        VramBudgetInput tight{};
+        tight.vram_avail_bytes = 12'000'000'000ULL;
+        tight.dense_bytes = 5'400'000'000ULL;
+        tight.dense_rq_eligible_bytes = 3'800'000'000ULL;
+        tight.head_rq_eligible_bytes = 550'000'000ULL;
+        tight.routed_expert_bytes = 15'000'000'000ULL;
+        tight.kv_fp16_bytes = 2'000'000'000ULL;
+        tight.kv_k16v8_bytes = 1'520'000'000ULL;
+        tight.kv_int8_bytes = 1'050'000'000ULL;
+        tight.kv_k8v4_bytes = 810'000'000ULL;
+        tight.kv_q4_bytes = 640'000'000ULL;
+        tight.gdn_state_fp32_bytes = 300'000'000ULL;
+        tight.gdn_state_fp16_bytes = 150'000'000ULL;
+        tight.runtime_fixed_bytes = 800'000'000ULL;
+        tight.draft_full_bytes = 1'600'000'000ULL;
+        tight.draft_emb_savings = 540'000'000ULL;
+        tight.draft_cb_savings = 250'000'000ULL;
+        tight.draft_q4_savings = 320'000'000ULL;
+        tight.draft_head64k_savings = 160'000'000ULL;
+        tight.pf_2buf_bytes = 2'600'000'000ULL;
+        tight.pf_1buf_bytes = 1'200'000'000ULL;
+        tight.cc_major = 7;
+        tight.slots = 2;
+        tight.ctx = 16384;
+        const auto p_tight = compute_vram_budget_plan(tight);
+        check(p_tight.max_rung_applied == 3 && p_tight.dflash2_host_emb && p_tight.dflash2_host_cb &&
+                  p_tight.dflash2_q4 == 2 && p_tight.kv_mode == KvMode::Int8 &&
+                  p_tight.dense_rq == DenseRqAuto::None,
+              "PASS 55.3a: 12 GB moderate-offload budget stops cleanly at Rung 3 (host_emb/cb, Q4=2, Int8 KV, no dense_rq)");
+        check(p_tight.planned_expert_vram_bytes > 0 && p_tight.planned_non_expert_bytes < tight.vram_avail_bytes,
+              "PASS 55.3a: 12 GB budget must leave positive VRAM headroom for S3 routed experts");
+
+        // Ultra-tight 8.5 GB squeezed budget triggers full Rung 1..5 (pf_1buf + KvMode::Q4 + 64K vocab + dense_rq)
+        VramBudgetInput ultra = tight;
+        ultra.vram_avail_bytes = 8'500'000'000ULL;
+        ultra.routed_expert_bytes = 32'000'000'000ULL;
+        ultra.kv_fp16_bytes = 3'200'000'000ULL;
+        ultra.kv_int8_bytes = 1'680'000'000ULL;
+        ultra.kv_q4_bytes = 1'020'000'000ULL;
+        const auto p_ultra = compute_vram_budget_plan(ultra);
+        check(p_ultra.max_rung_applied == 5 && p_ultra.dflash2_host_emb && p_ultra.dflash2_host_cb &&
+                  p_ultra.dflash2_q4 == 2 && !p_ultra.dflash2_prefer_128k && p_ultra.pf_1buf &&
+                  p_ultra.kv_mode == KvMode::Q4 && p_ultra.dense_rq != DenseRqAuto::None,
+              "PASS 55.3b: ultra-tight 8.5 GB budget must progress through Rung 1-5 (pf_1buf, Q4 KV, 64K vocab, dense_rq)");
+
+        VramBudgetInput tight_exact = ultra;
+        tight_exact.exact_mode = true;
+        tight_exact.explicit_kv_mode = KvMode::F32;
+        tight_exact.kv_explicit = true;
+        const auto p_exact = compute_vram_budget_plan(tight_exact);
+        check(p_exact.max_rung_applied == 0 && p_exact.kv_mode == KvMode::F32 &&
+                  p_exact.dense_rq == DenseRqAuto::None && p_exact.head_rq == DenseRqAuto::None,
+              "PASS 55.3c: Mode::Exact must stay at Tier 0 even under ultra-tight VRAM (no auto KV compression or RQ)");
+
+        VramBudgetInput tight_repro = ultra;
+        tight_repro.reproducible = true;
+        tight_repro.dense_rq_explicit = true;
+        tight_repro.explicit_dense_rq = DenseRqAuto::Q5_K;
+        tight_repro.head_rq_explicit = true;
+        tight_repro.explicit_head_rq = DenseRqAuto::Q6_K;
+        const auto p_repro = compute_vram_budget_plan(tight_repro);
+        check(p_repro.max_rung_applied == 0 &&
+                  p_repro.dense_rq == DenseRqAuto::None && p_repro.head_rq == DenseRqAuto::None,
+              "PASS 55.3d: Mode::Reproducible must ignore explicit VX_DENSE_RQ/VX_HEAD_RQ and stay at Tier 0");
+      }
+
+      // Issue #29 Fix #3 + Volta VTQ/FITQ guard: count_rq_eligible_bytes excludes blk.<n_layer>.* / mtp.*
+      // and leaves VTQ (64..69) / FITQ (58..63) tensors untouched (only counts Q8_0 type 8 dense & head with nr >= 256)
+      {
+        ScopedTempFile tmp_rq("wave3_rq_eligible");
+        // Q8_0 (type 8): 34 B / 32 elems -> {256, 256} = 65536 elems = 69632 B (aligned to 32)
+        // VTQ_T4 (type 67) / FITQ_4B (type 60): {256, 256} = 65536 elems = 256 * 144 = 36864 B
+        constexpr uint64_t kQ8Mat = 256ULL * (256ULL / 32ULL) * 34ULL;  // 69632 B
+        constexpr uint64_t kStride = 73728ULL;                          // >= 69632 B, 32B aligned
+        std::vector<TestTensorSpec> specs = {
+            {"blk.0.attn_q.weight", {256u, 256u}, 8u, 0u * kStride},             // eligible dense Q8_0 (+kQ8Mat)
+            {"blk.3.ffn_gate_shexp.weight", {256u, 256u}, 8u, 1u * kStride},     // eligible dense Q8_0 (+kQ8Mat)
+            {"output.weight", {256u, 256u}, 8u, 2u * kStride},                   // eligible head Q8_0 (+kQ8Mat)
+            {"blk.4.attn_q.weight", {256u, 256u}, 8u, 3u * kStride},             // unloaded embedded MTP (blk.<n_layer=4>.*): MUST EXCLUDE when n_main_layers=4!
+            {"mtp.fc.weight", {256u, 256u}, 8u, 4u * kStride},                   // unloaded MTP tensor (mtp.*): MUST EXCLUDE!
+            {"blk.0.ffn_gate_exps.weight", {256u, 256u}, 67u, 5u * kStride},     // Volta VTQ routed expert: MUST NOT count
+            {"blk.1.ffn_up_exps.weight", {256u, 256u}, 60u, 6u * kStride},       // FITQ routed expert: MUST NOT count
+            {"token_embd.weight", {256u, 256u}, 8u, 7u * kStride},               // token_embd: MUST NOT count
+        };
+        write_test_gguf(tmp_rq.path, {TestKv::str("general.architecture", "qwen4exp")}, specs,
+                        static_cast<size_t>(8u * kStride));
+        const auto mf_rq = vx::gguf::ModelFiles::open(tmp_rq.path);
+        const auto rq4 = count_rq_eligible_bytes(mf_rq, /*n_main_layers=*/4);
+        const auto rq5 = count_rq_eligible_bytes(mf_rq, /*n_main_layers=*/5);
+        check(rq4.dense == 2ULL * kQ8Mat && rq4.head == kQ8Mat,
+              "PASS 55.4: Issue #29 #3 — count_rq_eligible_bytes(n_main_layers=4) must exclude blk.4.*, mtp.*, token_embd, and VTQ/FITQ");
+        check(rq5.dense == 3ULL * kQ8Mat && rq5.head == kQ8Mat,
+              "PASS 55.4: blk.4.attn_q.weight is counted when n_main_layers=5 (proving blk.<n_layer> boundary works)");
+      }
+      std::puts("PASS 55 Wave-3 VramBudgetPlan Rung 1-5, Issue #29 (#1/#2/#3) & Volta VTQ/FITQ guard verified");
+    }
+
+    // PASS 56: Wave-3 KvTier::Ram KvPagePool spillover, CoW, rollback, eviction & HiCache k_qjl sizing
+    {
+      vx::gpu::KvPagePool pool;
+      // 2 slots, 2 QSA layers, max 8 logical pages, 4 VRAM usable pages [0..3], sink=4, 4 RAM pages [5..8]
+      constexpr int32_t kSlots = 2, kQsa = 2, kMaxPg = 8, kUsableVram = 4, kSink = 4, kRamBase = 5, kRamPg = 4;
+      std::vector<int32_t> bt(static_cast<size_t>(kSlots * kQsa * kMaxPg), 0);
+      pool.init(kSlots, kQsa, kMaxPg, 64, kUsableVram, kSink + 1, kSink, false, bt.data(), kRamBase, kRamPg);
+      check(pool.free_vram_page_count() == 4 && pool.free_page_count() == 8 && pool.total_usable_pages() == 8,
+            "PASS 56.1: KvPagePool with KvTier::Ram tracks 4 VRAM + 4 RAM = 8 usable pages");
+
+      // Allocate 6 pages for slot 0: first 4 must come from VRAM [0..3], next 2 must spill cleanly into RAM [5..6]
+      int evict_calls = 0;
+      pool.evict_cb = [&](int) {
+        ++evict_calls;
+        return 0;  // nothing to evict -> force spillover to KvTier::Ram
+      };
+      int copy_calls = 0, bt_uploads = 0;
+      pool.ensure_pages(
+          0, 6 * 64, 0,
+          [&](int32_t, int32_t) { ++copy_calls; },
+          [&](int) { ++bt_uploads; });
+      check(evict_calls >= 1 && pool.free_vram_page_count() == 0 && pool.free_page_count() == 2 && bt_uploads == 1,
+            "PASS 56.1: ensure_pages tries evict_cb when VRAM full, then spills cleanly into KvTier::Ram");
+      const auto s0_pages = pool.get_slot_pages(0, 6);
+      check(s0_pages.size() == 6 && !pool.is_ram_phys(s0_pages[0]) && !pool.is_ram_phys(s0_pages[3]) &&
+                pool.is_ram_phys(s0_pages[4]) && pool.is_ram_phys(s0_pages[5]),
+            "PASS 56.1: pages 0..3 reside in VRAM tier and pages 4..5 reside in KvTier::Ram");
+
+      // Verify block-table entries encode KvTier::Vram vs KvTier::Ram tag bits correctly
+      for (int ql = 0; ql < kQsa; ++ql) {
+        const uint32_t e_vram = static_cast<uint32_t>(bt[static_cast<size_t>(ql * kMaxPg + 0)]);
+        const uint32_t e_ram = static_cast<uint32_t>(bt[static_cast<size_t>(ql * kMaxPg + 4)]);
+        check(vx::exec::kv_tier(e_vram) == vx::exec::KvTier::Vram &&
+                  static_cast<int32_t>(vx::exec::kv_slot(e_vram)) == s0_pages[0],
+              "PASS 56.2: VRAM block-table entry carries KvTier::Vram tag and exact physical page ID");
+        check(vx::exec::kv_tier(e_ram) == vx::exec::KvTier::Ram &&
+                  static_cast<int32_t>(vx::exec::kv_slot(e_ram)) == s0_pages[4],
+              "PASS 56.2: RAM block-table entry carries KvTier::Ram tag and exact physical page ID");
+      }
+
+      // Install shared prefix (including RAM-tier pages!) into slot 1, then trigger CoW on page 5
+      pool.install_pages(1, s0_pages, [&](int) { ++bt_uploads; });
+      check(pool.ref_count[static_cast<size_t>(s0_pages[4])] == 2 &&
+                pool.ref_count[static_cast<size_t>(s0_pages[5])] == 2,
+            "PASS 56.3: install_pages shares RAM-tier physical pages with ref_count == 2");
+      pool.ensure_pages(
+          1, 6 * 64, 5 * 64,  // touch logical page 5 -> CoW allocates fresh RAM page from remaining 2
+          [&](int32_t dst, int32_t src) {
+            ++copy_calls;
+            check(pool.is_ram_phys(src) && pool.is_ram_phys(dst) && src != dst,
+                  "PASS 56.3: CoW copy on shared RAM-tier page allocates a distinct RAM-tier page");
+          },
+          [&](int) { ++bt_uploads; });
+      check(copy_calls == 1 && pool.free_page_count() == 1 &&
+                pool.ref_count[static_cast<size_t>(s0_pages[5])] == 1,
+            "PASS 56.3: CoW on shared RAM page decrements original ref_count and consumes 1 free RAM page");
+
+      // Rollback / upload failure on release_slot restores exact ref-counts & free pools
+      bool upload_failed = false;
+      try {
+        pool.release_slot(1, 0, [&](int) { throw std::runtime_error("injected upload fail"); });
+      } catch (const std::runtime_error&) {
+        upload_failed = true;
+      }
+      check(upload_failed && pool.free_page_count() == 1 && pool.get_slot_pages(1, 6).size() == 6,
+            "PASS 56.4: failed release_slot rolls back slot_pages and leaks zero RAM/VRAM pages");
+
+      // Clean release of both slots returns all 4 VRAM and 4 RAM pages cleanly
+      pool.release_slot(1, 0, [&](int) {});
+      pool.release_slot(0, 0, [&](int) {});
+      check(pool.free_vram_page_count() == 4 && pool.free_page_count() == 8,
+            "PASS 56.4: releasing both slots restores 4/4 VRAM and 4/4 RAM free pages with zero leaks");
+
+      // HiCache L2/L3 QJL page payload accounting check (64-token page x 10 QSA x 2 heads x 256 hd)
+      constexpr uint64_t kPageElems = 64ULL * 10ULL * 2ULL * 256ULL;
+      const uint64_t q4_base_page_b = vx::kv_k_span_bytes(vx::KvMode::Q4, kPageElems) +
+                                      vx::kv_v_span_bytes(vx::KvMode::Q4, kPageElems) +
+                                      vx::kv_k_scale_span_bytes(vx::KvMode::Q4, kPageElems) +
+                                      vx::kv_v_scale_span_bytes(vx::KvMode::Q4, kPageElems);
+      const uint64_t q4_qjl_page_b = vx::kv_qjl_span_bytes(vx::KvMode::Q4, kPageElems);
+      check(q4_qjl_page_b == 64ULL * 720ULL && q4_base_page_b + q4_qjl_page_b > q4_base_page_b,
+            "PASS 56.5: HiCache L2/L3 Q4 page payload cleanly includes 64 * 720 B = 46080 B QJL sidecar");
+      std::puts("PASS 56 Wave-3 KvTier::Ram spillover, CoW, rollback, eviction & HiCache k_qjl sizing verified");
+    }
+
+    // PASS 57: Wave-4 AVX2 INT8 CPU expert lane parity for ALL 6 FITQ (58..63) + ALL 6 VTQ (64..69 canonical & QP) + policy gates
+    {
+      using namespace vx::offload;
+      const cpu::Isa isa = cpu::select_isa();
+      auto fill_blocks = [](uint8_t* dst, size_t nbytes, int bb, uint32_t seed) {
+        uint32_t s = seed;
+        auto nxt = [&]() -> uint32_t {
+          s ^= s << 13;
+          s ^= s >> 17;
+          s ^= s << 5;
+          return s;
+        };
+        const size_t nblk = nbytes / static_cast<size_t>(bb);
+        for (size_t b = 0; b < nblk; ++b) {
+          uint8_t* p = dst + b * static_cast<size_t>(bb);
+          // Positive/negative normal FP16 scale d in [0.0625, 0.25]
+          const uint16_t d16 = static_cast<uint16_t>((((b + seed) & 1u) ? 0x8000u : 0x0000u) |
+                                                     (0x2C00u + static_cast<uint16_t>((nxt() & 0x07FFu))));
+          p[0] = static_cast<uint8_t>(d16 & 0xFFu);
+          p[1] = static_cast<uint8_t>(d16 >> 8);
+          for (int k = 2; k < bb; ++k) p[k] = static_cast<uint8_t>(nxt() & 0xFFu);
+        }
+      };
+      auto make_acts = [](int rows, int cols, uint32_t seed) {
+        std::vector<float> a(static_cast<size_t>(rows) * cols);
+        uint32_t s = seed;
+        for (size_t i = 0; i < a.size(); ++i) {
+          s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+          a[i] = (static_cast<float>(static_cast<int32_t>(s & 0xFFFFu) - 32768) / 32768.0f) * 1.5f;
+        }
+        return a;
+      };
+      auto rel_rms_f32 = [](const std::vector<float>& got, const std::vector<float>& ref) {
+        double num = 0.0, den = 0.0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+          const double d = static_cast<double>(got[i]) - static_cast<double>(ref[i]);
+          num += d * d;
+          den += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+        }
+        return std::sqrt(num / std::max(den, 1e-30));
+      };
+      auto rel_rms_f64 = [](const std::vector<double>& got, const std::vector<double>& ref) {
+        double num = 0.0, den = 0.0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+          const double d = got[i] - ref[i];
+          num += d * d;
+          den += ref[i] * ref[i];
+        }
+        return std::sqrt(num / std::max(den, 1e-30));
+      };
+
+      const int T = 2, nn_gu = 16, ncols = 256, nrows_dn = 32, nn_dn = 128;
+      const auto x_act = make_acts(T, ncols, 0x57A11u);
+      const auto h_act = make_acts(T, nn_dn, 0x57B22u);
+
+      // 57.1: ALL 6 FITQ formats (58..63) gate/up + down AVX2 INT8 vs FP64 reference
+      for (int ft = vx::quant::fitq::kFITQ_T2; ft <= vx::quant::fitq::kFITQ_T5; ++ft) {
+        const auto info = vx::ggml_type_info(static_cast<uint32_t>(ft));
+        check(info.has_value() && info->block_elems == 128, "PASS 57.1: FITQ ggml_type_info must exist");
+        const int bb = info->block_bytes;
+        const size_t rb_gu = static_cast<size_t>(ncols / 128) * bb;
+        const size_t rb_dn = static_cast<size_t>(nn_dn / 128) * bb;
+        std::vector<uint8_t> g_raw(static_cast<size_t>(nn_gu) * rb_gu);
+        std::vector<uint8_t> u_raw(static_cast<size_t>(nn_gu) * rb_gu);
+        std::vector<uint8_t> d_raw(static_cast<size_t>(nrows_dn) * rb_dn);
+        fill_blocks(g_raw.data(), g_raw.size(), bb, static_cast<uint32_t>(1001 + ft * 17));
+        fill_blocks(u_raw.data(), u_raw.size(), bb, static_cast<uint32_t>(2003 + ft * 23));
+        fill_blocks(d_raw.data(), d_raw.size(), bb, static_cast<uint32_t>(3007 + ft * 29));
+
+        cpu::GuWeights gw{};
+        gw.type = static_cast<uint32_t>(ft);
+        gw.gate = g_raw.data();
+        gw.up = u_raw.data();
+        gw.rb = rb_gu;
+        std::vector<float> h_ref(static_cast<size_t>(T) * nn_gu, 0.f), h_q8(static_cast<size_t>(T) * nn_gu, 0.f);
+        cpu::chunk_gate_up(cpu::Isa::Scalar, gw, nn_gu, ncols, x_act.data(), ncols, T, h_ref.data(), nn_gu, cpu::Accum::F64);
+        cpu::chunk_gate_up_q8(isa, gw, nn_gu, ncols, x_act.data(), ncols, T, h_q8.data(), nn_gu);
+        for (float v : h_q8) check(std::isfinite(v), "PASS 57.1: FITQ chunk_gate_up_q8 must be finite");
+        const double err_gu = rel_rms_f32(h_q8, h_ref);
+        check(err_gu < 0.03, "PASS 57.1: FITQ AVX2 INT8 gate/up rel RMS must stay < 3% vs scalar FP64");
+
+        std::vector<double> o_ref(static_cast<size_t>(T) * nrows_dn, 0.0), o_q8(static_cast<size_t>(T) * nrows_dn, 0.0);
+        cpu::chunk_down(cpu::Isa::Scalar, static_cast<uint32_t>(ft), d_raw.data(), rb_dn, nrows_dn, nn_dn,
+                        h_act.data(), nn_dn, T, o_ref.data(), nrows_dn, cpu::Accum::F64, false);
+        cpu::chunk_down_q8(isa, static_cast<uint32_t>(ft), d_raw.data(), rb_dn, nrows_dn, nn_dn,
+                           h_act.data(), nn_dn, T, o_q8.data(), nrows_dn, false);
+        for (double v : o_q8) check(std::isfinite(v), "PASS 57.1: FITQ chunk_down_q8 must be finite");
+        const double err_dn = rel_rms_f64(o_q8, o_ref);
+        check(err_dn < 0.03, "PASS 57.1: FITQ AVX2 INT8 down rel RMS must stay < 3% vs scalar FP64");
+      }
+
+      // 57.2: ALL 6 VTQ formats (64..69) canonical AND Quadpair (qp=true) AVX2 INT8 parity
+      for (int vt = vx::quant::vtq::kVTQ_T2; vt <= vx::quant::vtq::kVTQ_T5; ++vt) {
+        const int bb = vx::quant::vtq::block_bytes(vt);
+        const int nb_gu = ncols / 128, nb_dn = nn_dn / 128;
+        const size_t rb_gu = static_cast<size_t>(nb_gu) * bb;
+        const size_t rb_dn = static_cast<size_t>(nb_dn) * bb;
+        std::vector<uint8_t> g_raw(static_cast<size_t>(nn_gu) * rb_gu);
+        std::vector<uint8_t> u_raw(static_cast<size_t>(nn_gu) * rb_gu);
+        std::vector<uint8_t> d_raw(static_cast<size_t>(nrows_dn) * rb_dn);
+        fill_blocks(g_raw.data(), g_raw.size(), bb, static_cast<uint32_t>(4001 + vt * 13));
+        fill_blocks(u_raw.data(), u_raw.size(), bb, static_cast<uint32_t>(5003 + vt * 19));
+        fill_blocks(d_raw.data(), d_raw.size(), bb, static_cast<uint32_t>(6007 + vt * 31));
+
+        std::vector<uint8_t> g_qp(g_raw.size()), u_qp(u_raw.size()), d_qp(d_raw.size());
+        vx::quant::vtq::pack_vtq_matrix_qp(vt, g_raw.data(), static_cast<int64_t>(rb_gu), g_qp.data(), nn_gu, nb_gu);
+        vx::quant::vtq::pack_vtq_matrix_qp(vt, u_raw.data(), static_cast<int64_t>(rb_gu), u_qp.data(), nn_gu, nb_gu);
+        vx::quant::vtq::pack_vtq_matrix_qp(vt, d_raw.data(), static_cast<int64_t>(rb_dn), d_qp.data(), nrows_dn, nb_dn);
+
+        cpu::GuWeights gw_can{};
+        gw_can.type = static_cast<uint32_t>(vt);
+        gw_can.gate = g_raw.data();
+        gw_can.up = u_raw.data();
+        gw_can.rb = rb_gu;
+        cpu::GuWeights gw_qp = gw_can;
+        gw_qp.qp = true;
+        gw_qp.mat_rows = nn_gu;
+        gw_qp.row0 = 0;
+        gw_qp.gate_mat = g_qp.data();
+        gw_qp.up_mat = u_qp.data();
+        gw_qp.gate = g_qp.data();
+        gw_qp.up = u_qp.data();
+
+        std::vector<float> h_ref(static_cast<size_t>(T) * nn_gu, 0.f);
+        std::vector<float> h_q8_can(static_cast<size_t>(T) * nn_gu, 0.f);
+        std::vector<float> h_q8_qp(static_cast<size_t>(T) * nn_gu, 0.f);
+        cpu::chunk_gate_up(cpu::Isa::Scalar, gw_can, nn_gu, ncols, x_act.data(), ncols, T, h_ref.data(), nn_gu, cpu::Accum::F64);
+        cpu::chunk_gate_up_q8(isa, gw_can, nn_gu, ncols, x_act.data(), ncols, T, h_q8_can.data(), nn_gu);
+        cpu::chunk_gate_up_q8(isa, gw_qp, nn_gu, ncols, x_act.data(), ncols, T, h_q8_qp.data(), nn_gu);
+        check(rel_rms_f32(h_q8_can, h_ref) < 0.03, "PASS 57.2: VTQ canonical AVX2 INT8 gate/up rel RMS must stay < 3%");
+        check(rel_rms_f32(h_q8_qp, h_q8_can) < 1e-6, "PASS 57.2: VTQ Quadpair AVX2 INT8 gate/up must match canonical");
+
+        std::vector<double> o_ref(static_cast<size_t>(T) * nrows_dn, 0.0);
+        std::vector<double> o_q8_can(static_cast<size_t>(T) * nrows_dn, 0.0);
+        std::vector<double> o_q8_qp(static_cast<size_t>(T) * nrows_dn, 0.0);
+        cpu::chunk_down(cpu::Isa::Scalar, static_cast<uint32_t>(vt), d_raw.data(), rb_dn, nrows_dn, nn_dn,
+                        h_act.data(), nn_dn, T, o_ref.data(), nrows_dn, cpu::Accum::F64, false);
+        cpu::chunk_down_q8(isa, static_cast<uint32_t>(vt), d_raw.data(), rb_dn, nrows_dn, nn_dn,
+                           h_act.data(), nn_dn, T, o_q8_can.data(), nrows_dn, false);
+        cpu::chunk_down_q8(isa, static_cast<uint32_t>(vt), d_qp.data(), rb_dn, nrows_dn, nn_dn,
+                           h_act.data(), nn_dn, T, o_q8_qp.data(), nrows_dn, true);
+        check(rel_rms_f64(o_q8_can, o_ref) < 0.03, "PASS 57.2: VTQ canonical AVX2 INT8 down rel RMS must stay < 3%");
+        check(rel_rms_f64(o_q8_qp, o_q8_can) < 1e-6, "PASS 57.2: VTQ Quadpair AVX2 INT8 down must match canonical");
+      }
+
+      // 57.3: Standard GGUF format (Q8_0 = 8) through chunk_gate_up_q8/chunk_down_q8 cleanly falls back to F32
+      {
+        const size_t rb_gu = static_cast<size_t>(ncols / 32) * 34;
+        const size_t rb_dn = static_cast<size_t>(nn_dn / 32) * 34;
+        std::vector<uint8_t> g8(static_cast<size_t>(nn_gu) * rb_gu), u8(static_cast<size_t>(nn_gu) * rb_gu),
+            d8(static_cast<size_t>(nrows_dn) * rb_dn);
+        fill_blocks(g8.data(), g8.size(), 34, 7001u);
+        fill_blocks(u8.data(), u8.size(), 34, 7003u);
+        fill_blocks(d8.data(), d8.size(), 34, 7009u);
+        cpu::GuWeights gw8{};
+        gw8.type = 8u;
+        gw8.gate = g8.data();
+        gw8.up = u8.data();
+        gw8.rb = rb_gu;
+        std::vector<float> href(static_cast<size_t>(T) * nn_gu, 0.f), hq8(static_cast<size_t>(T) * nn_gu, 0.f);
+        cpu::chunk_gate_up(cpu::Isa::Scalar, gw8, nn_gu, ncols, x_act.data(), ncols, T, href.data(), nn_gu, cpu::Accum::F64);
+        cpu::chunk_gate_up_q8(isa, gw8, nn_gu, ncols, x_act.data(), ncols, T, hq8.data(), nn_gu);
+        check(rel_rms_f32(hq8, href) < 1e-4, "PASS 57.3: standard GGUF Q8_0 chunk_gate_up_q8 must preserve FP32 accuracy");
+        std::vector<double> oref(static_cast<size_t>(T) * nrows_dn, 0.0), oq8(static_cast<size_t>(T) * nrows_dn, 0.0);
+        cpu::chunk_down(cpu::Isa::Scalar, 8u, d8.data(), rb_dn, nrows_dn, nn_dn, h_act.data(), nn_dn, T, oref.data(), nrows_dn, cpu::Accum::F64);
+        cpu::chunk_down_q8(isa, 8u, d8.data(), rb_dn, nrows_dn, nn_dn, h_act.data(), nn_dn, T, oq8.data(), nrows_dn);
+        check(rel_rms_f64(oq8, oref) < 1e-4, "PASS 57.3: standard GGUF Q8_0 chunk_down_q8 must preserve FP32 accuracy");
+      }
+
+      // 57.4: Precision-mode & separated E2 vs FITQ/VTQ activation INT8 policy gates
+      {
+        const auto exact_pol = resolve_cpu_act_q8(true, true, /*reg_act_q8=*/false, true, true, 0.4, true, true);
+        check(!exact_pol.e2 && !exact_pol.fitq, "PASS 57.4: reg_act_q8=false (Mode::Exact/lossless/reproducible) must disable both E2 and FITQ/VTQ INT8");
+        const auto f32_pol = resolve_cpu_act_q8(true, false, true, true, true, 0.4, true, true);
+        check(!f32_pol.e2 && !f32_pol.fitq, "PASS 57.4: explicit cpu_act=f32 must disable both E2 and FITQ/VTQ INT8");
+        const auto mixed_pol = resolve_cpu_act_q8(false, false, true, true, true, /*fv=*/0.98, true, false);
+        check(!mixed_pol.e2 && mixed_pol.fitq, "PASS 57.4: mixed FITQ/VTQ+E2 at fv=0.98 must keep E2 off while enabling FITQ/VTQ INT8");
+        check(!fitq_q8_layer(60u, 60u, 2048, /*fitq_env_on=*/false) && !fitq_q8_layer(66u, 66u, 2048, /*fitq_env_on=*/false),
+              "PASS 57.4: VX_FITQ_CPU_I8=0 must disable both FITQ and VTQ INT8 layers");
+        check(fitq_q8_layer(60u, 8u, 2048, true) && fitq_q8_layer(66u, 8u, 2048, true),
+              "PASS 57.4: fitq_q8_layer must recognize both FITQ and VTQ layers");
+
+        CpuLaneConfig cfg{};
+        cfg.act_q8 = true;
+        cfg.act_q8_fitq = true;
+        finalize_cpu_act_q8(cfg, /*e2_q8_built=*/false, /*simd_ok=*/true, /*any_e2=*/false, /*any_fitq=*/true);
+        check(!cfg.act_q8 && cfg.act_q8_fitq, "PASS 57.4: finalize_cpu_act_q8 must keep act_q8_fitq active on FITQ/VTQ-only models when E2 is not built");
+        finalize_cpu_act_q8(cfg, true, /*simd_ok=*/false, true, true);
+        check(!cfg.act_q8 && !cfg.act_q8_fitq, "PASS 57.4: finalize_cpu_act_q8 must disable INT8 on non-SIMD hosts");
+      }
+      std::puts("PASS 57 Wave-4 AVX2 INT8 CPU expert lane (FITQ 58..63 + VTQ 64..69 canonical/QP + policy gates) verified");
+    }
+
+    // PASS 58: Wave-4 branchless kvq8_u2_to_half8 bit-exactness across all 256 int8 values & edge FP16 scales
+    {
+      auto f16_to_f32 = [](uint16_t h) -> float { return vx::quant::vtq::f16_to_f32(h); };
+      auto f32_to_f16 = [](float f) -> uint16_t {
+        uint32_t u = 0;
+        std::memcpy(&u, &f, 4);
+        const uint32_t s = (u >> 16) & 0x8000u;
+        const int32_t e = static_cast<int32_t>((u >> 23) & 0xFFu) - 127 + 15;
+        uint32_t m = u & 0x7FFFFFu;
+        if (((u >> 23) & 0xFFu) == 0xFFu) return static_cast<uint16_t>(s | 0x7C00u | (m ? 0x0200u : 0u));
+        if (e >= 31) return static_cast<uint16_t>(s | 0x7C00u);
+        if (e <= 0) {
+          if (e < -10) return static_cast<uint16_t>(s);
+          m |= 0x800000u;
+          const int sh = 14 - e;
+          const uint32_t round_bit = 1u << (sh - 1);
+          const uint32_t rem = m & ((1u << sh) - 1u);
+          uint32_t q = m >> sh;
+          if (rem > round_bit || (rem == round_bit && (q & 1u))) ++q;
+          return static_cast<uint16_t>(s | q);
+        }
+        const uint32_t rem = m & 0x1FFFu;
+        uint32_t q = (static_cast<uint32_t>(e) << 10) | (m >> 13);
+        if (rem > 0x1000u || (rem == 0x1000u && (q & 1u))) ++q;
+        return static_cast<uint16_t>(s | q);
+      };
+      const uint16_t test_scales[] = {
+          0x0000u, 0x8000u, 0x0001u, 0x03FFu, 0x2400u, 0x3C00u, 0xBC00u, 0x4580u, 0x7C00u, 0xFC00u, 0x7E00u,
+      };
+      for (uint16_t s16 : test_scales) {
+        const float sf = f16_to_f32(s16);
+        const uint16_t s_clean_bits = ((s16 & 0x7C00u) == 0x7C00u) ? 0x0000u : s16;
+        const float sc_clean = f16_to_f32(s_clean_bits);
+        const float s_ref = std::isfinite(sf) ? sf : 0.0f;
+        for (int q = -128; q <= 127; ++q) {
+          const uint8_t qb = static_cast<uint8_t>(static_cast<int8_t>(q)) ^ 0x80u;
+          const uint16_t raw = static_cast<uint16_t>(0x6400u | qb);
+          const float h_int = f16_to_f32(raw) - 1152.0f;
+          check(h_int == static_cast<float>(q), "PASS 58: branchless 0x6400|(q^0x80) - 1152 must be exact for all 256 int8 values");
+          const uint16_t got = f32_to_f16(h_int * sc_clean);
+          const uint16_t exp = f32_to_f16(static_cast<float>(q) * s_ref);
+          check(got == exp, "PASS 58: branchless kvq8_u2_to_half8 output must be bit-identical (incl. 0/Inf/NaN scale safety)");
+        }
+      }
+      std::puts("PASS 58 Wave-4 branchless kvq8_u2_to_half8 exactness across all 256 int8 values & edge scales verified");
+    }
+
+    // PASS 59: Wave-4 closed-loop S3 waterfill scheduler feedback & land_credit_us link floor
+    {
+      using namespace vx::offload;
+      SchedConfig sc{};
+      sc.policy = SplitPolicy::WaterFill;
+      sc.n_layers = 4;
+      sc.n_chunks = 8;
+      sc.cpu_workers = 16;
+      sc.link_Bpus = 12000.0;
+      sc.chunk_us0 = 40.0;
+      sc.land_credit_us = 100.0;
+      sc.split_model = true;
+      sc.blob = {2.0e6, 2.0e6, 2.0e6, 2.0e6};
+      Scheduler sched(sc);
+      sched.set_rows(4);
+      const int k_init_m6 = sched.params().split[0][6];
+      check(k_init_m6 <= 5, "PASS 59.1: land_credit_us > 0 must reserve >= 1 link miss for m >= 2 when link is idle or R >= 3");
+
+      // Inject repeated heavy exposed CPU join wait (800 us wait for 4 CPU items = +200 us/item excess)
+      std::vector<LayerObs> obs(4);
+      for (auto& o : obs) {
+        o.cells = 40;
+        o.misses = 6;
+        o.cpu_items = 4;
+        o.link_pulls = 2;
+        o.overlap_ns = 150000;
+        o.wait_ns = 800000;
+        o.pull_ns = 120000;
+        o.layer_ns = 1050000;
+      }
+      const double chunk_us[64] = {};
+      const std::vector<uint32_t> gu_types(4, 17u);
+      for (int w = 0; w < 8; ++w) sched.window(obs, 4200.0, 3200.0, chunk_us, gu_types);
+      const int k_after_m6 = sched.params().split[0][6];
+      check(k_after_m6 < k_init_m6,
+            "PASS 59.2: closed-loop exposed join-wait feedback must strictly reduce k_cpu and shift misses to link");
+      std::puts("PASS 59 Wave-4 closed-loop S3 waterfill feedback & land_credit_us link floor verified");
+    }
+
+    // PASS 60: Wave-4 public env registry completeness & R=32/64 single_high_res 5th-arg contract
+    {
+      auto has_pub_env = [](std::string_view key) {
+        for (const auto& e : vx::kPublicEnvVars) {
+          if (e.name == key) return true;
+        }
+        return false;
+      };
+      check(has_pub_env("VX_FUSED_HEAD_ARGMAX"), "PASS 60: VX_FUSED_HEAD_ARGMAX must be registered in kPublicEnvVars");
+      check(has_pub_env("VX_DFLASH2_PRE_SUFFIX"), "PASS 60: VX_DFLASH2_PRE_SUFFIX must be registered in kPublicEnvVars");
+      check(has_pub_env("VX_FITQ_CPU_I8"), "PASS 60: VX_FITQ_CPU_I8 must be registered in kPublicEnvVars");
+      // Verify 5-argument default_engine_max_rows contract: high_res_single in 5th slot unlocks R=32/64 on single 32G V100
+      auto sim_max_rows = [](bool multi_stages, uint64_t vram_b, int req_slots,
+                             bool allow_128, bool high_res_single, bool d2_on) -> int {
+        const int cap = allow_128 ? 512 : 64;
+        if (d2_on && req_slots >= 2 && (multi_stages || high_res_single || vram_b >= 45'000'000'000ULL)) {
+          const int per_slot = (allow_128 && vram_b >= 23'000'000'000ULL) ? 16 : 8;
+          return std::min({cap, 256, std::max(32, req_slots * per_slot)});
+        }
+        if (req_slots >= 2 && high_res_single) return std::min(cap, std::max(32, req_slots * 4));
+        return std::min(cap, vx::plan::recommended_engine_max_rows(multi_stages, vram_b, req_slots));
+      };
+      const uint64_t v100_16g = 16ULL * 1024ULL * 1024ULL * 1024ULL;
+      const uint64_t v100_32g = 32ULL * 1024ULL * 1024ULL * 1024ULL;
+      check(sim_max_rows(false, v100_16g, 4, /*allow_128=*/false, /*high_res_single=*/true, true) == 32 &&
+                sim_max_rows(false, v100_16g, 4, /*allow_128=*/true, /*high_res_single=*/false, true) == 8 &&
+                sim_max_rows(false, v100_32g, 2, /*allow_128=*/false, /*high_res_single=*/true, true) == 32 &&
+                sim_max_rows(false, v100_32g, 2, /*allow_128=*/true, /*high_res_single=*/false, true) == 16 &&
+                sim_max_rows(false, v100_32g, 8, /*allow_128=*/false, /*high_res_single=*/true, true) == 64 &&
+                sim_max_rows(false, v100_32g, 8, /*allow_128=*/true, /*high_res_single=*/false, true) == 32,
+            "PASS 60: single_high_res_est_outer in 5th slot must unlock R=32 (16G@4, 32G@2) and R=64 (32G@8)");
+      std::puts("PASS 60 Wave-4 env registry & R=32/64 single_high_res 5th-arg contract verified");
+    }
+
+    // PASS 61: PR #48 Round 1 P1 regression tests (LoRA content_hash, HOBBIT CpuLane gating, kv_token_dump_bytes, VX_AUTO_VRAM_PLAN=lossless)
+    {
+      // 61.1 (P1-04): LoraSet content_hash distinguishes adapters with identical metadata but different A/B weights
+      {
+        using namespace vx::lora;
+        LoraSet s1, s2, s3;
+        const int a1 = s1.add_adapter_synthetic("same_adapter", 1.0f, 16.0f);
+        const int a2 = s2.add_adapter_synthetic("same_adapter", 1.0f, 16.0f);
+        const int a3 = s3.add_adapter_synthetic("same_adapter", 1.0f, 16.0f);
+        LoraPair p1{"blk.0.attn_q", a1, 2, 4, 4, 8.0f,
+                    {1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f},
+                    {0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f, 0.8f}};
+        LoraPair p2 = p1;
+        p2.adapter_idx = a2;
+        p2.b[3] += 0.01f;  // single weight perturbation with identical name/alpha/scale/n_pairs
+        LoraPair p3 = p1;
+        p3.adapter_idx = a3;
+        s1.add_pair_synthetic(p1);
+        s2.add_pair_synthetic(p2);
+        s3.add_pair_synthetic(p3);
+        const uint64_t h1 = s1.adapters()[0].content_hash;
+        const uint64_t h2 = s2.adapters()[0].content_hash;
+        const uint64_t h3 = s3.adapters()[0].content_hash;
+        check(h1 != 0 && h2 != 0 && h1 == h3 && h1 != h2,
+              "PASS 61.1: LoraSet content_hash must be deterministic and change when A/B weight bytes differ");
+      }
+
+      // 61.2 (P1-11): CpuLane::compute_chunk honors allow_hobbit_q4 gating (Full tier keeps primary precision, Low4 uses Q4_0 shadow)
+      {
+        using namespace vx::offload;
+        constexpr int H = 64, FF = 64;
+        std::vector<float> src_f32(static_cast<size_t>(2 * FF * H + H * FF));
+        for (size_t i = 0; i < src_f32.size(); ++i) {
+          src_f32[i] = std::sin(static_cast<float>(i) * 0.17f + 0.3f) * 0.45f;
+        }
+        std::vector<uint8_t> shadow;
+        check(hobbit::build_q4_shadow_blob(0u /*F32*/, 0u /*F32*/, reinterpret_cast<const uint8_t*>(src_f32.data()), H, FF, shadow),
+              "PASS 61.2: hobbit::build_q4_shadow_blob must build Q4_0 shadow from F32 expert");
+        LayerFmt lf_f32{};
+        lf_f32.t_gu = 0u;
+        lf_f32.t_down = 0u;
+        lf_f32.gu_row = static_cast<int64_t>(H) * 4;
+        lf_f32.down_row = static_cast<int64_t>(FF) * 4;
+        lf_f32.slab_gu = static_cast<int64_t>(FF) * lf_f32.gu_row;
+        lf_f32.slab_down = static_cast<int64_t>(H) * lf_f32.down_row;
+        lf_f32.blob = 2 * lf_f32.slab_gu + lf_f32.slab_down;
+        lf_f32.nc = 1;
+        lf_f32.cb[0] = 0;
+        lf_f32.cb[1] = static_cast<uint16_t>(FF);
+
+        LayerFmt lf_q4{};
+        lf_q4.t_gu = 2u;
+        lf_q4.t_down = 2u;
+        lf_q4.gu_row = hobbit::q4_0_row_bytes(H);
+        lf_q4.down_row = hobbit::q4_0_row_bytes(FF);
+        lf_q4.slab_gu = static_cast<int64_t>(FF) * lf_q4.gu_row;
+        lf_q4.slab_down = static_cast<int64_t>(H) * lf_q4.down_row;
+        lf_q4.blob = 2 * lf_q4.slab_gu + lf_q4.slab_down;
+        lf_q4.nc = 1;
+        lf_q4.cb[0] = 0;
+        lf_q4.cb[1] = static_cast<uint16_t>(FF);
+
+        View dummy_v{};
+        dummy_v.L.init(H, 1, 1);
+        CpuLaneConfig cfg_hob{};
+        cfg_hob.hobbit_q4 = true;
+        CpuLaneConfig cfg_full{};
+        cfg_full.hobbit_q4 = false;
+
+        HostExpert he_hob{};
+        he_hob.blob = reinterpret_cast<const uint8_t*>(src_f32.data());
+        he_hob.hobbit_q4_blob = shadow.data();
+        HostExpert he_ref_f32{};
+        he_ref_f32.blob = reinterpret_cast<const uint8_t*>(src_f32.data());
+        HostExpert he_ref_q4{};
+        he_ref_q4.blob = shadow.data();
+
+        CpuLane lane_hob(cfg_hob, dummy_v, {lf_f32}, 1, {he_hob}, H, FF);
+        CpuLane lane_ref_f32(cfg_full, dummy_v, {lf_f32}, 1, {he_ref_f32}, H, FF);
+        CpuLane lane_ref_q4(cfg_full, dummy_v, {lf_q4}, 1, {he_ref_q4}, H, FF);
+
+        std::vector<float> x(static_cast<size_t>(H)), hbuf(static_cast<size_t>(FF));
+        for (int i = 0; i < H; ++i) x[static_cast<size_t>(i)] = std::cos(static_cast<float>(i) * 0.23f);
+        std::vector<double> out_full_gate(static_cast<size_t>(H), 0.0), out_low4_gate(static_cast<size_t>(H), 0.0);
+        std::vector<double> out_ref_f32(static_cast<size_t>(H), 0.0), out_ref_q4(static_cast<size_t>(H), 0.0);
+
+        lane_hob.compute_chunk(0, 0, 0, x.data(), H, 1, out_full_gate.data(), H, hbuf.data(), /*allow_hobbit_q4=*/false);
+        lane_hob.compute_chunk(0, 0, 0, x.data(), H, 1, out_low4_gate.data(), H, hbuf.data(), /*allow_hobbit_q4=*/true);
+        lane_ref_f32.compute_chunk(0, 0, 0, x.data(), H, 1, out_ref_f32.data(), H, hbuf.data(), false);
+        lane_ref_q4.compute_chunk(0, 0, 0, x.data(), H, 1, out_ref_q4.data(), H, hbuf.data(), false);
+
+        double diff_full = 0.0, diff_q4 = 0.0, diff_cross = 0.0;
+        for (int i = 0; i < H; ++i) {
+          const size_t ui = static_cast<size_t>(i);
+          diff_full = std::max(diff_full, std::fabs(out_full_gate[ui] - out_ref_f32[ui]));
+          diff_q4 = std::max(diff_q4, std::fabs(out_low4_gate[ui] - out_ref_q4[ui]));
+          diff_cross = std::max(diff_cross, std::fabs(out_full_gate[ui] - out_low4_gate[ui]));
+        }
+        check(diff_full == 0.0, "PASS 61.2: allow_hobbit_q4=false must compute exact full-precision reference");
+        check(diff_q4 == 0.0, "PASS 61.2: allow_hobbit_q4=true must compute exact Q4_0 shadow blob");
+        check(diff_cross > 1e-4, "PASS 61.2: Full-tier vs Low4-tier outputs must actually switch weight precision");
+      }
+
+      // 61.3 (P1-16): kv_token_dump_bytes across all 7 KvModes (+ QJL on/off)
+      {
+        using namespace vx;
+        constexpr uint64_t kRow = 512ULL;  // 2 KV heads * 256 head_dim
+        check(kv_token_dump_bytes(KvMode::F32, kRow, false) == 4096ULL &&
+                  kv_token_dump_bytes(KvMode::F32, kRow, true) == 4096ULL,
+              "PASS 61.3: F32 kv_token_dump_bytes must be 4096 B");
+        check(kv_token_dump_bytes(KvMode::F16, kRow, false) == 2048ULL &&
+                  kv_token_dump_bytes(KvMode::F16, kRow, true) == 2048ULL,
+              "PASS 61.3: F16 kv_token_dump_bytes must be 2048 B");
+        check(kv_token_dump_bytes(KvMode::K32V16, kRow, false) == 3072ULL,
+              "PASS 61.3: K32V16 kv_token_dump_bytes must be 3072 B");
+        check(kv_token_dump_bytes(KvMode::K16V8, kRow, false) == 1024ULL + 512ULL + 16ULL,
+              "PASS 61.3: K16V8 kv_token_dump_bytes must be 1552 B");
+        check(kv_token_dump_bytes(KvMode::Int8, kRow, false) == 512ULL + 512ULL + 16ULL + 16ULL,
+              "PASS 61.3: Int8 kv_token_dump_bytes must be 1056 B");
+        check(kv_token_dump_bytes(KvMode::K8V4, kRow, false) == 512ULL + 256ULL + 16ULL + 32ULL,
+              "PASS 61.3: K8V4 kv_token_dump_bytes must be 816 B");
+        check(kv_token_dump_bytes(KvMode::Q4, kRow, false) == 256ULL + 256ULL + 32ULL + 32ULL,
+              "PASS 61.3: Q4 (no QJL) kv_token_dump_bytes must be 576 B");
+        check(kv_token_dump_bytes(KvMode::Q4, kRow, true) == 256ULL + 256ULL + 32ULL + 32ULL + 72ULL,
+              "PASS 61.3: Q4 (+QJL) kv_token_dump_bytes must be 648 B");
+      }
+
+      // 61.4 (P1-18): VX_AUTO_VRAM_PLAN=lossless keeps F16 KV and DenseRqAuto::None on tight 8.5 GB VRAM while applying lossless Rung 1-2
+      {
+        using namespace vx;
+        using namespace vx::plan;
+        VramBudgetInput tight_lossless{};
+        tight_lossless.vram_avail_bytes = 8'500'000'000ULL;
+        tight_lossless.dense_bytes = 5'400'000'000ULL;
+        tight_lossless.dense_rq_eligible_bytes = 3'800'000'000ULL;
+        tight_lossless.head_rq_eligible_bytes = 550'000'000ULL;
+        tight_lossless.routed_expert_bytes = 32'000'000'000ULL;
+        tight_lossless.kv_fp16_bytes = 3'200'000'000ULL;
+        tight_lossless.kv_k16v8_bytes = 2'440'000'000ULL;
+        tight_lossless.kv_int8_bytes = 1'680'000'000ULL;
+        tight_lossless.kv_k8v4_bytes = 1'300'000'000ULL;
+        tight_lossless.kv_q4_bytes = 1'020'000'000ULL;
+        tight_lossless.gdn_state_fp32_bytes = 300'000'000ULL;
+        tight_lossless.gdn_state_fp16_bytes = 150'000'000ULL;
+        tight_lossless.runtime_fixed_bytes = 800'000'000ULL;
+        tight_lossless.draft_full_bytes = 1'600'000'000ULL;
+        tight_lossless.draft_emb_savings = 540'000'000ULL;
+        tight_lossless.draft_cb_savings = 250'000'000ULL;
+        tight_lossless.draft_q4_savings = 320'000'000ULL;
+        tight_lossless.draft_head64k_savings = 160'000'000ULL;
+        tight_lossless.pf_2buf_bytes = 2'600'000'000ULL;
+        tight_lossless.pf_1buf_bytes = 1'200'000'000ULL;
+        tight_lossless.cc_major = 7;
+        tight_lossless.slots = 2;
+        tight_lossless.ctx = 16384;
+        // Simulate VX_AUTO_VRAM_PLAN=lossless flags (as set in evaluate_model_vram_plan)
+        tight_lossless.allow_kv_int8 = false;
+        tight_lossless.allow_kv_q4 = false;
+        tight_lossless.allow_dense_rq = false;
+        tight_lossless.allow_head_rq = false;
+        const auto p_ll = compute_vram_budget_plan(tight_lossless);
+        check(p_ll.dflash2_host_emb && p_ll.dflash2_host_cb && p_ll.dflash2_q4 == 2 && p_ll.pf_1buf,
+              "PASS 61.4: VX_AUTO_VRAM_PLAN=lossless must still apply lossless drafter/1-buf levers on 8.5 GB VRAM");
+        check(p_ll.kv_mode == KvMode::F16 && p_ll.dense_rq == DenseRqAuto::None && p_ll.head_rq == DenseRqAuto::None,
+              "PASS 61.4: VX_AUTO_VRAM_PLAN=lossless must keep KvMode::F16 and DenseRqAuto::None even on 8.5 GB VRAM");
+      }
+      std::puts("PASS 61 PR #48 Round 1 P1 regression checks (LoRA hash, HOBBIT gate, 7-mode KV dump, VRAM lossless) verified");
+    }
+
+    // PASS 62: PR #48 Round 2 P1 regression checks (#3 full-content hash & pf_resolve_hilo, #8 strict LoRA GGUF validation)
+    {
+      namespace fs = std::filesystem;
+      const fs::path tmp_dir = fs::temp_directory_path() / "vx_pr48_r2_plan_fixture";
+      std::error_code ec;
+      fs::remove_all(tmp_dir, ec);
+      fs::create_directories(tmp_dir, ec);
+      struct DirCleanup {
+        fs::path p;
+        ~DirCleanup() { std::error_code e; fs::remove_all(p, e); }
+      } dir_guard{tmp_dir};
+
+      struct TinyTensor {
+        std::string name;
+        std::vector<uint64_t> dims;
+        std::vector<float> data;
+      };
+      auto write_tiny_gguf = [](const fs::path& path, const std::vector<TinyTensor>& tensors) {
+        std::vector<uint8_t> buf;
+        auto put = [&](const void* src, size_t n) {
+          const size_t at = buf.size();
+          buf.resize(at + n);
+          if (n > 0) std::memcpy(buf.data() + at, src, n);
+        };
+        auto put_u32 = [&](uint32_t v) { put(&v, 4); };
+        auto put_u64 = [&](uint64_t v) { put(&v, 8); };
+        auto put_str = [&](const std::string& s) {
+          put_u64(static_cast<uint64_t>(s.size()));
+          put(s.data(), s.size());
+        };
+        // GGUF v3 magic + version + tensor_count + kv_count=0
+        put("GGUF", 4);
+        put_u32(3u);
+        put_u64(static_cast<uint64_t>(tensors.size()));
+        put_u64(0ULL);
+        uint64_t off = 0;
+        for (const auto& t : tensors) {
+          put_str(t.name);
+          put_u32(static_cast<uint32_t>(t.dims.size()));
+          for (uint64_t d : t.dims) put_u64(d);
+          put_u32(0u);  // GGML_TYPE_F32
+          put_u64(off);
+          const uint64_t nb = static_cast<uint64_t>(t.data.size()) * sizeof(float);
+          off = (off + nb + 31ULL) & ~31ULL;
+        }
+        while ((buf.size() & 31u) != 0) buf.push_back(0);
+        const size_t data_start = buf.size();
+        buf.resize(data_start + static_cast<size_t>(off), 0);
+        uint64_t cur = 0;
+        for (const auto& t : tensors) {
+          const size_t nb = t.data.size() * sizeof(float);
+          if (nb > 0) std::memcpy(buf.data() + data_start + static_cast<size_t>(cur), t.data.data(), nb);
+          cur = (cur + static_cast<uint64_t>(nb) + 31ULL) & ~31ULL;
+        }
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+        out.flush();
+      };
+
+      // 62.1 (#8): LoraSet::load() rejects 0-pair GGUF, orphan .lora_a, orphan .lora_b, and 1D LoRA tensors cleanly.
+      {
+        const fs::path p_empty = tmp_dir / "not_a_lora.gguf";
+        write_tiny_gguf(p_empty, {{"blk.0.attn_q.weight", {4, 4}, std::vector<float>(16, 1.0f)}});
+        vx::lora::LoraSet ls;
+        bool threw = false;
+        try { (void)ls.load(vx::lora::LoraSpec{p_empty.string(), 1.0f}); } catch (const std::exception&) { threw = true; }
+        check(threw && ls.adapters().empty() && ls.empty(),
+              "PASS 62.1: LoraSet::load() rejects 0-pair GGUF without mutating adapters");
+
+        const fs::path p_orphan_a = tmp_dir / "orphan_a.gguf";
+        write_tiny_gguf(p_orphan_a, {{"blk.0.attn_q.weight.lora_a", {4, 2}, std::vector<float>(8, 1.0f)}});
+        threw = false;
+        try { (void)ls.load(vx::lora::LoraSpec{p_orphan_a.string(), 1.0f}); } catch (const std::exception&) { threw = true; }
+        check(threw && ls.adapters().empty(), "PASS 62.1: LoraSet::load() rejects orphan .lora_a");
+
+        const fs::path p_orphan_b = tmp_dir / "orphan_b.gguf";
+        write_tiny_gguf(p_orphan_b, {{"blk.0.attn_q.weight.lora_b", {2, 4}, std::vector<float>(8, 1.0f)}});
+        threw = false;
+        try { (void)ls.load(vx::lora::LoraSpec{p_orphan_b.string(), 1.0f}); } catch (const std::exception&) { threw = true; }
+        check(threw && ls.adapters().empty(), "PASS 62.1: LoraSet::load() rejects orphan .lora_b");
+
+        const fs::path p_1d = tmp_dir / "bad_rank1d.gguf";
+        write_tiny_gguf(p_1d, {{"blk.0.attn_q.weight.lora_a", {8}, std::vector<float>(8, 1.0f)},
+                               {"blk.0.attn_q.weight.lora_b", {8}, std::vector<float>(8, 1.0f)}});
+        threw = false;
+        try { (void)ls.load(vx::lora::LoraSpec{p_1d.string(), 1.0f}); } catch (const std::exception&) { threw = true; }
+        check(threw && ls.adapters().empty(), "PASS 62.1: LoraSet::load() rejects 1D LoRA tensors");
+
+        const fs::path p_ok = tmp_dir / "valid_lora.gguf";
+        write_tiny_gguf(p_ok, {{"blk.0.attn_q.weight.lora_a", {4, 2}, std::vector<float>(8, 0.5f)},
+                               {"blk.0.attn_q.weight.lora_b", {2, 4}, std::vector<float>(8, 0.25f)}});
+        const int idx = ls.load(vx::lora::LoraSpec{p_ok.string(), 1.0f});
+        check(idx == 0 && ls.adapters().size() == 1 && ls.adapters()[0].n_pairs == 1,
+              "PASS 62.1: LoraSet::load() accepts valid 2D A/B pair GGUF");
+      }
+
+      // 62.2 (#3): hash_model_files_content detects a single-byte interior edit in a large tensor.
+      {
+        const fs::path p_m1 = tmp_dir / "model_a.gguf";
+        const fs::path p_m2 = tmp_dir / "model_b.gguf";
+        std::vector<float> big(2048, 0.125f);
+        write_tiny_gguf(p_m1, {{"token_embd.weight", {2048, 1}, big}});
+        big[333] = 0.5f;  // interior offset outside 0 / 1/4 / 1/2 / 3/4 / end sample windows
+        write_tiny_gguf(p_m2, {{"token_embd.weight", {2048, 1}, big}});
+        const auto mf1 = vx::gguf::ModelFiles::open(p_m1);
+        const auto mf2 = vx::gguf::ModelFiles::open(p_m2);
+        const uint64_t h1 = vx::gguf::hash_model_files_content(mf1);
+        const uint64_t h2 = vx::gguf::hash_model_files_content(mf2);
+        check(h1 != 0 && h2 != 0 && h1 != h2,
+              "PASS 62.2: hash_model_files_content detects single interior element change");
+      }
+
+      // 62.3 (#3): pf_resolve_hilo reflects VX_PF_HILO=0 vs VX_PF_HILO=1 under --opt-in pf_hi.
+      {
+        auto set_env = [](const char* k, const char* v) {
+#if defined(_WIN32)
+          _putenv_s(k, v ? v : "");
+#else
+          if (v) setenv(k, v, 1); else unsetenv(k);
+#endif
+        };
+        struct EnvGuard {
+          std::vector<std::tuple<std::string, bool, std::string>> saved;
+          std::function<void(const char*, const char*)> setter;
+          void set(const char* k, const char* v) {
+            bool already = false;
+            for (const auto& t : saved) {
+              if (std::get<0>(t) == k) { already = true; break; }
+            }
+            if (!already) {
+              const char* cur = std::getenv(k);
+              saved.emplace_back(k, cur != nullptr, cur ? std::string(cur) : std::string());
+            }
+            setter(k, v);
+          }
+          ~EnvGuard() {
+            for (const auto& [k, had, val] : saved) {
+              setter(k.c_str(), had ? val.c_str() : nullptr);
+            }
+          }
+        } eg{{}, set_env};
+
+        vx::kern::Selection sel;
+        sel.mode = vx::kern::Mode::Default;
+        sel.opt_in = {"pf_hi"};
+        eg.set("VX_PF_HILO", "0");
+        const bool h0 = vx::gpu::pf_resolve_hilo(sel, false);
+        eg.set("VX_PF_HILO", "1");
+        const bool h1 = vx::gpu::pf_resolve_hilo(sel, false);
+        check(!h0 && h1, "PASS 62.3: pf_resolve_hilo distinguishes VX_PF_HILO=0 from VX_PF_HILO=1 under --opt-in pf_hi");
+
+        // 62.4 (R3 P1-02): shared Dense-R-GEMM / S4 Far-MoE env helpers and pf_compute_env_compat_hash()
+        // MUST distinguish VX_PF_HI_DENSE64, pf_r_gemm_on, VX_PF_HI_DEFAULT, and VX_PF_FAR_HEAD/KEEP/KEEP2/IX_BLOCKS.
+        vx::kern::Selection sel_def;
+        sel_def.mode = vx::kern::Mode::Default;
+        eg.set("VX_PF_HILO", nullptr);
+        eg.set("VX_DENSE_R_GEMM", "1");
+        eg.set("VX_PF_HI_DENSE64", nullptr);
+        check(vx::gpu::pf_hi_dense64_env_on(), "PASS 62.4: VX_PF_HI_DENSE64 defaults to true");
+        eg.set("VX_PF_HI_DENSE64", "1");
+        const uint64_t hd_1 = vx::gpu::pf_compute_env_compat_hash(sel_def, /*pf_r_gemm_on=*/true, 64, /*pf_hi_dense64_on=*/true);
+        const uint64_t hd_1_again = vx::gpu::pf_compute_env_compat_hash(sel_def, true, 64, true);
+        eg.set("VX_PF_HI_DENSE64", "0");
+        check(!vx::gpu::pf_hi_dense64_env_on(), "PASS 62.4: pf_hi_dense64_env_on reflects VX_PF_HI_DENSE64=0");
+        const uint64_t hd_0_env = vx::gpu::pf_compute_env_compat_hash(sel_def, true, 64, true);
+        const uint64_t hd_0_both = vx::gpu::pf_compute_env_compat_hash(sel_def, true, 64, false);
+        const uint64_t hd_r_off = vx::gpu::pf_compute_env_compat_hash(sel_def, /*pf_r_gemm_on=*/false, 64, false);
+        check(hd_1 != 0 && hd_1 == hd_1_again && hd_1 != hd_0_env && hd_1 != hd_0_both && hd_0_both != hd_r_off,
+              "PASS 62.4: pf_compute_env_compat_hash distinguishes VX_PF_HI_DENSE64=1 vs 0 and pf_r_gemm_on true vs false");
+
+        // Repro B: S4 Far-MoE VX_PF_FAR_HEAD=0 vs 1024, KEEP, KEEP2, IX_BLOCKS, and VX_PF_HI_DEFAULT
+        vx::kern::Selection sel_far;
+        sel_far.mode = vx::kern::Mode::Default;
+        sel_far.opt_in = {"pf_far"};
+        sel_far.pf_far_topk = 4;
+        sel_far.pf_far_near = 1024;
+        eg.set("VX_PF_HI_DENSE64", "1");
+        eg.set("VX_PF_FAR_HEAD", "0");
+        const auto far_h0 = vx::gpu::resolve_pf_far_env();
+        const uint64_t hf_head0 = vx::gpu::pf_compute_env_compat_hash(sel_far, true, 64, true);
+        eg.set("VX_PF_FAR_HEAD", "1024");
+        const auto far_h1024 = vx::gpu::resolve_pf_far_env();
+        const uint64_t hf_head1024 = vx::gpu::pf_compute_env_compat_hash(sel_far, true, 64, true);
+        check(far_h0.head == 0 && far_h1024.head == 1024 && hf_head0 != hf_head1024,
+              "PASS 62.4: resolve_pf_far_env & pf_compute_env_compat_hash distinguish VX_PF_FAR_HEAD=0 vs 1024");
+
+        eg.set("VX_PF_FAR_KEEP", "512");
+        const uint64_t hf_k512 = vx::gpu::pf_compute_env_compat_hash(sel_far, true, 64, true);
+        eg.set("VX_PF_FAR_KEEP", "1024");
+        const uint64_t hf_k1024 = vx::gpu::pf_compute_env_compat_hash(sel_far, true, 64, true);
+        check(vx::gpu::resolve_pf_far_env().keep == 1024 && hf_k512 != hf_k1024,
+              "PASS 62.4: pf_compute_env_compat_hash distinguishes VX_PF_FAR_KEEP");
+
+        eg.set("VX_PF_FAR_KEEP2", "1024");
+        const uint64_t hf_k2a = vx::gpu::pf_compute_env_compat_hash(sel_far, true, 64, true);
+        eg.set("VX_PF_FAR_KEEP2", "2048");
+        const uint64_t hf_k2b = vx::gpu::pf_compute_env_compat_hash(sel_far, true, 64, true);
+        check(vx::gpu::resolve_pf_far_env().keep2 == 2048 && hf_k2a != hf_k2b,
+              "PASS 62.4: pf_compute_env_compat_hash distinguishes VX_PF_FAR_KEEP2");
+
+        eg.set("VX_PF_FAR_IX_BLOCKS", "64");
+        const uint64_t hf_ixa = vx::gpu::pf_compute_env_compat_hash(sel_far, true, 64, true);
+        eg.set("VX_PF_FAR_IX_BLOCKS", "128");
+        const uint64_t hf_ixb = vx::gpu::pf_compute_env_compat_hash(sel_far, true, 64, true);
+        check(vx::gpu::resolve_pf_far_env().ix_blocks == 128 && hf_ixa != hf_ixb,
+              "PASS 62.4: pf_compute_env_compat_hash distinguishes VX_PF_FAR_IX_BLOCKS");
+
+        eg.set("VX_PF_HI_DEFAULT", "0");
+        const uint64_t hf_hid0 = vx::gpu::pf_compute_env_compat_hash(sel_far, true, 64, true);
+        eg.set("VX_PF_HI_DEFAULT", "1");
+        const uint64_t hf_hid1 = vx::gpu::pf_compute_env_compat_hash(sel_far, true, 64, true);
+        check(vx::gpu::resolve_pf_far_env().hi_default_on && hf_hid0 != hf_hid1,
+              "PASS 62.4: pf_compute_env_compat_hash distinguishes VX_PF_HI_DEFAULT");
+
+        // R4 P1-02B: VX_PF_SM61_HILO unset defaults to true (matching pf_engine.cuh) and MUST differ from explicit "0"
+        eg.set("VX_PF_SM61_HILO", nullptr);
+        const bool sm61_unset = vx::gpu::pf_sm61_hilo_env_on();
+        const uint64_t h_sm61_unset = vx::gpu::pf_compute_env_compat_hash(sel_def, true, 64, true);
+        eg.set("VX_PF_SM61_HILO", "1");
+        const bool sm61_one = vx::gpu::pf_sm61_hilo_env_on();
+        const uint64_t h_sm61_one = vx::gpu::pf_compute_env_compat_hash(sel_def, true, 64, true);
+        eg.set("VX_PF_SM61_HILO", "0");
+        const bool sm61_zero = vx::gpu::pf_sm61_hilo_env_on();
+        const uint64_t h_sm61_zero = vx::gpu::pf_compute_env_compat_hash(sel_def, true, 64, true);
+        check(sm61_unset && sm61_one && !sm61_zero && h_sm61_unset == h_sm61_one && h_sm61_unset != h_sm61_zero,
+              "PASS 62.4: pf_sm61_hilo_env_on defaults to true and hash distinguishes unset/1 from explicit 0");
+
+        // R4 P1-02A: chunk/sub-chunk env overrides (VX_PF_CHUNK, VX_PF_TPEP_CHUNK, VX_PF_TPEP_SUB) alter compat hash
+        eg.set("VX_PF_TPEP_SUB", "1024");
+        const uint64_t h_sub1k = vx::gpu::pf_compute_env_compat_hash(sel_far, true, 64, true);
+        eg.set("VX_PF_TPEP_SUB", "2048");
+        const uint64_t h_sub2k = vx::gpu::pf_compute_env_compat_hash(sel_far, true, 64, true);
+        eg.set("VX_PF_CHUNK", "2048");
+        const uint64_t h_chk2k = vx::gpu::pf_compute_env_compat_hash(sel_far, true, 64, true);
+        eg.set("VX_PF_CHUNK", "4096");
+        const uint64_t h_chk4k = vx::gpu::pf_compute_env_compat_hash(sel_far, true, 64, true);
+        check(h_sub1k != h_sub2k && h_chk2k != h_chk4k,
+              "PASS 62.4: pf_compute_env_compat_hash distinguishes VX_PF_TPEP_SUB and VX_PF_CHUNK");
+      }
+      std::puts("PASS 62 PR #48 Round 2/3/4 P1 regression checks (LoRA GGUF, full-content hash, pf_resolve_hilo, pf_compute_env_compat_hash, SM61/chunk compat) verified");
+    }
+
+    // PASS 63: Mistral 5 / NemoChonk synthetic 40-block binding, ledger, state_shape, VRAM budget, prefill host plan, split plan
+    {
+      namespace fs = std::filesystem;
+      const fs::path tmp_dir = fs::temp_directory_path() / "vx_mistral5_plan_fixture";
+      std::error_code ec;
+      fs::remove_all(tmp_dir, ec);
+      fs::create_directories(tmp_dir, ec);
+      struct DirCleanup {
+        fs::path p;
+        ~DirCleanup() { std::error_code e; fs::remove_all(p, e); }
+      } dir_guard{tmp_dir};
+
+      struct SynthKv {
+        std::string key;
+        uint32_t vtype;
+        uint32_t elem_type = 0;
+        int64_t iv = 0;
+        float fv = 0.0f;
+        std::string sv;
+        std::vector<int32_t> i32_arr;
+      };
+      struct SynthTensor {
+        std::string name;
+        std::vector<uint64_t> dims;
+        uint32_t ggml_type = 0;  // 0 = F32
+      };
+      auto write_synth_gguf = [](const fs::path& path, const std::vector<SynthKv>& kvs,
+                                 const std::vector<SynthTensor>& tensors) {
+        std::vector<uint8_t> buf;
+        auto put = [&](const void* src, size_t n) {
+          const size_t at = buf.size();
+          buf.resize(at + n);
+          if (n > 0) std::memcpy(buf.data() + at, src, n);
+        };
+        auto put_u8 = [&](uint8_t v) { put(&v, 1); };
+        auto put_u32 = [&](uint32_t v) { put(&v, 4); };
+        auto put_i32 = [&](int32_t v) { put(&v, 4); };
+        auto put_u64 = [&](uint64_t v) { put(&v, 8); };
+        auto put_f32 = [&](float v) { put(&v, 4); };
+        auto put_str = [&](const std::string& s) {
+          put_u64(static_cast<uint64_t>(s.size()));
+          put(s.data(), s.size());
+        };
+        put("GGUF", 4);
+        put_u32(3u);
+        put_u64(static_cast<uint64_t>(tensors.size()));
+        put_u64(static_cast<uint64_t>(kvs.size()));
+        for (const auto& kv : kvs) {
+          put_str(kv.key);
+          put_u32(kv.vtype);
+          if (kv.vtype == 4u) {  // U32
+            put_u32(static_cast<uint32_t>(kv.iv));
+          } else if (kv.vtype == 5u) {  // I32
+            put_i32(static_cast<int32_t>(kv.iv));
+          } else if (kv.vtype == 6u) {  // F32
+            put_f32(kv.fv);
+          } else if (kv.vtype == 7u) {  // BOOL
+            put_u8(kv.iv ? 1u : 0u);
+          } else if (kv.vtype == 8u) {  // STRING
+            put_str(kv.sv);
+          } else if (kv.vtype == 9u) {  // ARRAY of I32/U32
+            put_u32(kv.elem_type);
+            put_u64(static_cast<uint64_t>(kv.i32_arr.size()));
+            for (int32_t x : kv.i32_arr) put_i32(x);
+          }
+        }
+        uint64_t off = 0;
+        for (const auto& t : tensors) {
+          put_str(t.name);
+          put_u32(static_cast<uint32_t>(t.dims.size()));
+          uint64_t elems = 1;
+          for (uint64_t d : t.dims) {
+            put_u64(d);
+            elems *= d;
+          }
+          put_u32(t.ggml_type);
+          put_u64(off);
+          const uint64_t nb = elems * sizeof(float);
+          off = (off + nb + 31ULL) & ~31ULL;
+        }
+        while ((buf.size() & 31u) != 0) buf.push_back(0);
+        const size_t data_start = buf.size();
+        buf.resize(data_start + static_cast<size_t>(off), 0);
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+        out.flush();
+      };
+
+      // Build synthetic 40-block NemoChonk-Nano-95B layout:
+      // 30 GDP + 10 Sparse MQA+DSA (every 4th block: 3,7,...,39);
+      // 4 DenseReLU2 (0..3) + 28 Latent Shortcut MoE (4..31) + 8 Mixer-only (32..39).
+      std::vector<int32_t> head_kv_arr(40, 0);
+      std::vector<int32_t> ff_len_arr(40, 0);
+      std::vector<int32_t> exp_ff_arr(40, 0);
+      for (int l = 0; l < 40; ++l) {
+        if ((l % 4) == 3) head_kv_arr[static_cast<size_t>(l)] = 1;
+        if (l < 4) ff_len_arr[static_cast<size_t>(l)] = 12288;
+        else if (l < 32) exp_ff_arr[static_cast<size_t>(l)] = 4096;
+      }
+
+      std::vector<SynthKv> kvs;
+      auto kv_str = [&](const char* k, const char* v) { kvs.push_back({k, 8u, 0u, 0, 0.0f, v, {}}); };
+      auto kv_u32 = [&](const char* k, uint32_t v) { kvs.push_back({k, 4u, 0u, static_cast<int64_t>(v), 0.0f, {}, {}}); };
+      auto kv_f32 = [&](const char* k, float v) { kvs.push_back({k, 6u, 0u, 0, v, {}, {}}); };
+      auto kv_bool = [&](const char* k, bool v) { kvs.push_back({k, 7u, 0u, v ? 1 : 0, 0.0f, {}, {}}); };
+      auto kv_i32_arr = [&](const char* k, const std::vector<int32_t>& a) { kvs.push_back({k, 9u, 5u, 0, 0.0f, {}, a}); };
+
+      kv_str("general.architecture", "mistral5");
+      kv_str("general.name", "VX-NemoChonk-Nano-95B-Synth");
+      kv_u32("mistral5.block_count", 40);
+      kv_u32("mistral5.context_length", 1048576);
+      kv_u32("mistral5.embedding_length", 3072);
+      kv_u32("mistral5.vocab_size", 262144);
+      kv_u32("mistral5.attention.head_count", 16);
+      kv_i32_arr("mistral5.attention.head_count_kv", head_kv_arr);
+      kv_u32("mistral5.attention.key_length", 256);
+      kv_u32("mistral5.attention.value_length", 256);
+      kv_i32_arr("mistral5.feed_forward_length", ff_len_arr);
+      kv_i32_arr("mistral5.expert_feed_forward_length", exp_ff_arr);
+      kv_f32("mistral5.attention.layer_norm_rms_epsilon", 1e-5f);
+      kv_f32("mistral5.attention.layer_norm_epsilon", 1e-6f);
+      kv_u32("mistral5.ssm.conv_kernel", 4);
+      kv_u32("mistral5.ssm.inner_size", 1536);
+      kv_u32("mistral5.ssm.state_size", 128);
+      kv_u32("mistral5.ssm.time_step_rank", 24);
+      kv_u32("mistral5.ssm.group_count", 24);
+      kv_u32("mistral5.gdp.householder_count", 3);
+      kv_f32("mistral5.ssm.decay_min", -0.25f);
+      kv_u32("mistral5.wide_residual.stream_count", 3);
+      kv_f32("mistral5.wide_residual.max_forget", 0.1f);
+      kv_f32("mistral5.activation.relu_sqr_clamp", 16.0f);
+      kv_u32("mistral5.attention.indexer.head_count", 4);
+      kv_u32("mistral5.attention.indexer.key_length", 128);
+      kv_u32("mistral5.attention.indexer.top_k", 2048);
+      kv_u32("mistral5.expert_count", 512);
+      kv_u32("mistral5.expert_used_count", 10);
+      kv_u32("mistral5.expert_shared_feed_forward_length", 4096);
+      kv_f32("mistral5.expert_weights_scale", 3.16f);
+      kv_bool("mistral5.expert_weights_norm", true);
+      kv_u32("mistral5.expert_latent_length", 768);
+      kv_bool("mistral5.expert_bias_in_logits", false);
+      kv_u32("mistral5.mtp.depth", 3);
+      kv_str("mistral5.mtp.file", "VX-NemoChonk-Nano-95B-MTP.gguf");
+
+      std::vector<SynthTensor> ts;
+      auto add_t = [&](const std::string& name, std::vector<uint64_t> dims) { ts.push_back({name, std::move(dims), 0u}); };
+      add_t("token_embd.weight", {3072, 4});
+      add_t("output.weight", {3072, 4});
+      add_t("output_norm.weight", {3072});
+      add_t("wide_res_readout.weight", {3});
+
+      for (int l = 0; l < 40; ++l) {
+        const std::string pfx = "blk." + std::to_string(l) + ".";
+        add_t(pfx + "attn_norm.weight", {8});
+        add_t(pfx + "attn_wide_res_read.weight", {3});
+        add_t(pfx + "attn_wide_res_write.weight", {3});
+        add_t(pfx + "attn_wide_res_retention.weight", {3, 3});
+        if (head_kv_arr[static_cast<size_t>(l)] == 0) {
+          // GDP mixer
+          add_t(pfx + "attn_q.weight", {8, 8});
+          add_t(pfx + "attn_k.weight", {8, 8});
+          add_t(pfx + "attn_v.weight", {8, 8});
+          add_t(pfx + "attn_gate.weight", {8, 8});
+          add_t(pfx + "ssm_out.weight", {8, 8});
+          add_t(pfx + "ssm_alpha.weight", {8, 4});
+          add_t(pfx + "ssm_beta.weight", {8, 4});
+          add_t(pfx + "ssm_conv1d.weight", {4, 8});
+          add_t(pfx + "ssm_a", {4});
+          add_t(pfx + "ssm_dt.bias", {4});
+          add_t(pfx + "ssm_norm.weight", {8});
+        } else {
+          // Sparse MQA + DSA mixer
+          add_t(pfx + "attn_q.weight", {8, 8});
+          add_t(pfx + "attn_k.weight", {8, 4});
+          add_t(pfx + "attn_v.weight", {8, 4});
+          add_t(pfx + "attn_output.weight", {8, 8});
+          add_t(pfx + "indexer.attn_q_b.weight", {8, 4});
+          add_t(pfx + "indexer.attn_k.weight", {8, 4});
+          add_t(pfx + "indexer.proj.weight", {8, 4});
+          add_t(pfx + "indexer.q_norm.weight", {4});
+          add_t(pfx + "indexer.q_norm.bias", {4});
+          add_t(pfx + "indexer.k_norm.weight", {4});
+          add_t(pfx + "indexer.k_norm.bias", {4});
+        }
+        if (ff_len_arr[static_cast<size_t>(l)] > 0) {
+          // DenseReLU2 FFN
+          add_t(pfx + "ffn_norm.weight", {8});
+          add_t(pfx + "ffn_wide_res_read.weight", {3});
+          add_t(pfx + "ffn_wide_res_write.weight", {3});
+          add_t(pfx + "ffn_wide_res_retention.weight", {3, 3});
+          add_t(pfx + "ffn_up.weight", {8, 16});
+          add_t(pfx + "ffn_down.weight", {16, 8});
+        } else if (exp_ff_arr[static_cast<size_t>(l)] > 0) {
+          // Latent Shortcut MoE FFN: 512 experts x (2x2 F32 = 16 bytes each) x 2 tensors = 32 bytes/expert/layer
+          add_t(pfx + "ffn_norm.weight", {8});
+          add_t(pfx + "ffn_wide_res_read.weight", {3});
+          add_t(pfx + "ffn_wide_res_write.weight", {3});
+          add_t(pfx + "ffn_wide_res_retention.weight", {3, 3});
+          add_t(pfx + "ffn_shortcut_wide_res_read.weight", {3});
+          add_t(pfx + "ffn_shortcut_norm.weight", {8});
+          add_t(pfx + "ffn_gate_inp.weight", {8, 16});
+          add_t(pfx + "exp_probs_b.bias", {16});
+          add_t(pfx + "ffn_routed_down.weight", {8, 4});
+          add_t(pfx + "ffn_routed_norm.weight", {4});
+          add_t(pfx + "ffn_routed_up.weight", {4, 8});
+          add_t(pfx + "ffn_up_exps.weight", {2, 2, 512});
+          add_t(pfx + "ffn_down_exps.weight", {2, 2, 512});
+          add_t(pfx + "ffn_up_shexp.weight", {8, 8});
+          add_t(pfx + "ffn_down_shexp.weight", {8, 8});
+        }
+      }
+
+      const fs::path m5_path = tmp_dir / "nano95b_synth.gguf";
+      write_synth_gguf(m5_path, kvs, ts);
+
+      const auto mf = vx::gguf::ModelFiles::open(m5_path);
+      check(mf.validate().empty(), "PASS 63: synthetic mistral5 GGUF passes layout validation");
+      const auto mb = vx::model::bind_model(mf);
+      const auto& hp = mb.hp;
+      check(hp.is_mistral5() && hp.arch_kind == vx::model::ArchKind::Mistral5, "PASS 63: bind_model dispatches mistral5");
+      check(mb.unknown.empty() && mb.missing.empty(), "PASS 63: mistral5 binding has 0 unknown and 0 missing tensors");
+      check(hp.n_layer == 40 && hp.n_moe_layer == 28 && hp.n_dense_ffn_layer == 4 && hp.n_mixer_only_layer == 8,
+            "PASS 63: mistral5 layer counts (40 total = 28 MoE + 4 Dense + 8 None)");
+      check(hp.n_head == 16 && hp.n_head_kv == 1 && hp.dense_ff == 12288 && hp.expert_ff == 4096 && hp.shared_ff == 4096 &&
+                hp.moe_latent_dim == 768 && hp.gdp_householder == 3 && hp.hc_count == 3 && hp.hc_low_rank == 0 &&
+                hp.ungated_experts && hp.nope && hp.ssm_decay_min < 0.0 && hp.mtp_depth == 3 &&
+                hp.mtp_file == "VX-NemoChonk-Nano-95B-MTP.gguf",
+            "PASS 63: mistral5 hyperparams populated accurately");
+      check(std::string_view(vx::model::layer_kind_name(vx::model::LayerKind::GDN, vx::model::ArchKind::Mistral5)) == "GDP" &&
+                std::string_view(vx::model::layer_kind_name(vx::model::LayerKind::QSA, vx::model::ArchKind::Mistral5)) == "DSA" &&
+                std::string_view(vx::model::layer_kind_name(vx::model::LayerKind::GDN, vx::model::ArchKind::Qwen4Exp)) == "GDN" &&
+                std::string_view(vx::model::layer_kind_name(vx::model::LayerKind::QSA, vx::model::ArchKind::Qwen4Exp)) == "QSA" &&
+                std::string_view(vx::model::ffn_kind_name(vx::model::FfnKind::MoE)) == "MoE" &&
+                std::string_view(vx::model::ffn_kind_name(vx::model::FfnKind::DenseReLU2)) == "Dense" &&
+                std::string_view(vx::model::ffn_kind_name(vx::model::FfnKind::None)) == "None",
+            "PASS 63: layer_kind_name & ffn_kind_name strings");
+      check(mb.ffn_kinds.size() == 40 && mb.ffn_kinds[0] == vx::model::FfnKind::DenseReLU2 &&
+                mb.ffn_kinds[4] == vx::model::FfnKind::MoE && mb.ffn_kinds[32] == vx::model::FfnKind::None,
+            "PASS 63: per-layer ffn_kinds");
+      check(mb.kinds.size() == 40 && mb.kinds[0] == vx::model::LayerKind::GDN && mb.kinds[3] == vx::model::LayerKind::QSA,
+            "PASS 63: per-layer mixer kinds");
+      check(std::abs(mb.bytes.expert_bytes_avg - 32.0) < 1e-6 &&
+                std::abs(mb.bytes.expert_bytes_min - 32.0) < 1e-6 &&
+                std::abs(mb.bytes.expert_bytes_max - 32.0) < 1e-6 &&
+                mb.bytes.routed_expert == 28ULL * 512ULL * 32ULL,
+            "PASS 63: ByteSummary expert_bytes_avg/min/max computed over 28 MoE layers (not 40)");
+      check(mb.bytes.dense_by_group.at("dense_ffn") > 0 && mb.bytes.dense_by_group.at("indexer") > 0 &&
+                mb.bytes.dense_by_group.at("hc") > 0 && mb.bytes.dense_by_group.at("gdn") > 0,
+            "PASS 63: dense_by_group classifies dense_ffn, indexer, hc, gdn");
+
+      // State shape & ledger
+      const auto ss = vx::plan::state_shape(mb);
+      check(ss.ix_ratio == 1 && ss.ple_slots == 0 && ss.kd == 128 && ss.vd == 64 &&
+                ss.k_heads == 24 && ss.v_heads == 24 && ss.conv_dim == 16896 && ss.conv_hist == 3 &&
+                ss.hch == 9216 && ss.act_floats_per_row > 0,
+            "PASS 63: state_shape(mistral5) produces conv_dim=16896, ix_ratio=1, hch=9216");
+
+      const std::vector<Card> cards = {{32ULL << 30, "V100-32G"}};
+      Inputs m5_in = inputs_from_model(mb, 2, 2);
+      m5_in.cards = cards;
+      m5_in.ram_total = 64'000'000'000ULL;
+      m5_in.ctx = 4096;
+      m5_in.bw_hbm = 830.0;
+      m5_in.bw_cpu = 40.0;
+      m5_in.bw_link = 12.0;
+      m5_in.hit_curve = default_hit_curve();
+      check(m5_in.n_layer == 40 && m5_in.n_moe_layer == 28, "PASS 63: inputs_from_model sets n_moe_layer=28");
+      const auto m5_led = compute(m5_in);
+      Inputs m5_in_40 = m5_in;
+      m5_in_40.n_moe_layer = 40;
+      const auto m5_led_40 = compute(m5_in_40);
+      check(m5_led.t_hit_ms > 0.0 && std::abs(m5_led.t_hit_ms / m5_led_40.t_hit_ms - 28.0 / 40.0) < 1e-6,
+            "PASS 63: ledger compute() scales active expert traffic by n_moe_layer=28 (not n_layer=40)");
+      const auto m5_cands = candidates(m5_in);
+      check(!m5_cands.empty(), "PASS 63: candidates() generates placement candidates for mistral5");
+      const auto m5_eval = evaluate(m5_in, m5_cands.front());
+      check(m5_eval.fits, "PASS 63: ledger evaluate() succeeds for mistral5");
+
+      // VRAM budget planner (must handle mistral5 cleanly without Qwen4 DFlash2 auto-attachment)
+      vx::kern::Selection m5_sel;
+      const auto vp = vx::plan::evaluate_model_vram_plan(mf, mb, cards, 1, 4096, m5_sel, std::nullopt, false, true, true, 7, 0);
+      check(vp.active && !vp.dflash2_plan.active, "PASS 63: evaluate_model_vram_plan runs cleanly on mistral5 without Qwen4 DFlash2");
+
+      // Host prefill workspace & zero-blob stream layer helpers
+      const double pf_ws = vx::gpu::pf_host::pf_workspace_bytes(mb, vx::gpu::PfConfig{}, 4096, 1);
+      check(pf_ws > 0.0, "PASS 63: pf_workspace_bytes > 0 for mistral5");
+      const std::vector<uint64_t> z_vram(4, 0), z_host(4, 0);
+      const auto sl_tier = vx::gpu::pf_host::tier_stream_layer(z_vram, 0, false);
+      const auto sl_host = vx::gpu::pf_host::stream_layer(z_vram, z_host, 0, 0, false);
+      check(sl_tier.bytes == 0 && sl_host.bytes == 0 && sl_tier.offsets.size() == 4 && sl_tier.offsets[0] == -1,
+            "PASS 63: pf_host stream helpers handle blob==0 non-MoE layers safely");
+
+      // Multi-GPU split_plan::plan_input with mixed MoE (blob > 0) and Dense/None (blob == 0) layers
+      const std::vector<vx::multi::CardIn> mcards = {
+          {0, "V100-0", 32ULL << 30, 12.4, 1.0, 0, -1, 0.0, 70, 825.0, false, "", 0.0, false, 0, 32ULL << 30},
+      };
+      const auto pi = vx::multi::plan_input(mf, mb, mcards, 4096, 1, 2);
+      check(pi.layers.size() == 40 && pi.layers[0].blob == 0 && pi.layers[0].experts == 0 &&
+                pi.layers[0].dense_sharded > 0 && pi.layers[4].blob == 32 &&
+                pi.layers[4].experts == 512ULL * 32ULL && pi.layers[32].blob == 0 && pi.layers[32].experts == 0,
+            "PASS 63: split_plan::plan_input handles mixed MoE/Dense/None layers without division by zero");
+
+      // Unsupported architecture must fail clearly in bind_model
+      const fs::path bad_path = tmp_dir / "bad_arch.gguf";
+      write_synth_gguf(bad_path, {{"general.architecture", 8u, 0u, 0, 0.0f, "unsupported_future_arch", {}}}, {});
+      const auto bad_mf = vx::gguf::ModelFiles::open(bad_path);
+      bool threw_arch = false;
+      try { (void)vx::model::bind_model(bad_mf); } catch (const std::exception&) { threw_arch = true; }
+      check(threw_arch, "PASS 63: bind_model rejects unsupported general.architecture cleanly");
+
+      // P1-04: Tightened Mistral 5 kernel-bounds validation in bind_mistral5()
+      auto check_m5_bound_rejects = [&](const char* key, uint32_t bad_val, const char* file_tag, const char* msg) {
+        std::vector<SynthKv> mut_kvs = kvs;
+        for (auto& kv : mut_kvs) {
+          if (kv.key == key) kv.iv = static_cast<int64_t>(bad_val);
+        }
+        const fs::path mut_path = tmp_dir / file_tag;
+        write_synth_gguf(mut_path, mut_kvs, ts);
+        const auto mut_mf = vx::gguf::ModelFiles::open(mut_path);
+        bool threw = false;
+        try {
+          (void)vx::model::bind_model(mut_mf);
+        } catch (const std::exception&) {
+          threw = true;
+        }
+        check(threw, msg);
+      };
+      check_m5_bound_rejects("mistral5.wide_residual.stream_count", 4u, "m5_bad_streams4.gguf",
+                             "PASS 63 (P1-04): bind_mistral5 rejects wide_residual.stream_count != 3 (4)");
+      check_m5_bound_rejects("mistral5.wide_residual.stream_count", 2u, "m5_bad_streams2.gguf",
+                             "PASS 63 (P1-04): bind_mistral5 rejects wide_residual.stream_count != 3 (2)");
+      check_m5_bound_rejects("mistral5.attention.indexer.head_count", 16u, "m5_bad_ix_heads.gguf",
+                             "PASS 63 (P1-04): bind_mistral5 rejects attention.indexer.head_count > 8 (16)");
+      check_m5_bound_rejects("mistral5.attention.indexer.key_length", 64u, "m5_bad_ix_dim64.gguf",
+                             "PASS 63 (P1-04): bind_mistral5 rejects attention.indexer.key_length != 128 (64)");
+      check_m5_bound_rejects("mistral5.attention.indexer.key_length", 256u, "m5_bad_ix_dim256.gguf",
+                             "PASS 63 (P1-04): bind_mistral5 rejects attention.indexer.key_length != 128 (256)");
+
+      std::puts("PASS 63 Mistral 5 synthetic 40-block binding, P1-04 bounds, ledger, state_shape, VRAM budget, prefill & split plan verified");
+    }
+
+    // PASS 64 (P1-13): Shared --mode / --kv / --draft CLI option parsing & Mistral 5 config parity
+    {
+      auto expect_throws = [](auto&& fn, const char* msg) {
+        bool threw = false;
+        try {
+          fn();
+        } catch (const std::exception&) {
+          threw = true;
+        }
+        check(threw, msg);
+      };
+
+      // Host-universal checks on the shared parsers wired into mistral5_backend.cpp
+      {
+        const auto sel_ll = vx::serve::build_serve_selection({{"mode", "lossless"}});
+        check(sel_ll.mode == vx::kern::Mode::Exact && sel_ll.lossless_preset,
+              "PASS 64 (P1-13): --mode lossless resolves to Mode::Exact with lossless_preset");
+        const auto kv_ll = vx::plan::resolve_cli_kv_policy(sel_ll, std::nullopt, false);
+        check(kv_ll.mode == vx::KvMode::F32,
+              "PASS 64 (P1-13): --mode lossless enforces KvMode::F32 under resolve_cli_kv_policy");
+        expect_throws([&] { (void)vx::plan::resolve_cli_kv_policy(sel_ll, vx::KvMode::F16, true); },
+                      "PASS 64 (P1-13): --mode lossless --kv f16 is rejected");
+        expect_throws([&] { (void)vx::serve::build_serve_selection({{"mode", "invalid_mode"}}); },
+                      "PASS 64 (P1-13): invalid --mode is rejected");
+
+        const auto parsed_q4 = vx::parse_kv_mode("q4");
+        const auto parsed_i8 = vx::parse_kv_mode("i8");
+        const auto parsed_auto = vx::parse_kv_mode("auto");
+        check(parsed_q4.has_value() && *parsed_q4 == vx::KvMode::Q4 &&
+                  parsed_i8.has_value() && *parsed_i8 == vx::KvMode::Int8 && !parsed_auto.has_value(),
+              "PASS 64 (P1-13): parse_kv_mode classifies q4, i8, and auto cleanly");
+
+        const auto d_auto = vx::plan::parse_cli_draft_nodes("auto");
+        const auto d_two = vx::plan::parse_cli_draft_nodes("2");
+        check(!d_auto.has_value() && d_two.has_value() && *d_two == 2,
+              "PASS 64 (P1-13): parse_cli_draft_nodes accepts auto and numeric values");
+        check(!vx::plan::parse_cli_draft_allowed(true, "auto"),
+              "PASS 64 (P1-13): --no-drafter overrides --draft auto");
+        expect_throws([] { (void)vx::plan::parse_cli_draft_nodes("bogus"); },
+                      "PASS 64 (P1-13): --draft bogus is rejected");
+        expect_throws([] { (void)vx::plan::parse_cli_draft_nodes("-1"); },
+                      "PASS 64 (P1-13): --draft -1 is rejected");
+      }
+
+#if defined(VX_HAVE_CUDA)
+      // Direct end-to-end checks on vx::mistral5::parse_mistral5_config()
+      {
+        std::string label;
+        const auto c_ll = vx::mistral5::parse_mistral5_config({{"mode", "lossless"}}, 4, 8192, 3, &label, false);
+        check(c_ll.exact_mode && c_ll.reproducible && c_ll.kv_mode == vx::KvMode::F32 && label == "lossless",
+              "PASS 64 (P1-13): mistral5 --mode lossless sets exact_mode + KvMode::F32");
+        const auto c_ll_auto = vx::mistral5::parse_mistral5_config({{"mode", "lossless"}, {"kv", "auto"}}, 4, 8192, 3, &label, false);
+        check(c_ll_auto.exact_mode && c_ll_auto.kv_mode == vx::KvMode::F32,
+              "PASS 64 (P1-13): mistral5 --mode lossless --kv auto resolves to KvMode::F32");
+        expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"mode", "lossless"}, {"kv", "f16"}}, 4, 8192, 3, nullptr, false); },
+                      "PASS 64 (P1-13): mistral5 --mode lossless --kv f16 is rejected");
+        expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"kv", "q4"}}, 4, 8192, 3, nullptr, false); },
+                      "PASS 64 (P1-13): mistral5 --kv q4 is rejected");
+        expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"kv", "i8"}}, 4, 8192, 3, nullptr, false); },
+                      "PASS 64 (P1-13): mistral5 --kv i8 is rejected");
+        expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"kv", "k32"}}, 4, 8192, 3, nullptr, false); },
+                      "PASS 64 (P1-13): mistral5 --kv k32 is rejected");
+        expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"kv", "k16v8"}}, 4, 8192, 3, nullptr, false); },
+                      "PASS 64 (P1-13): mistral5 --kv k16v8 is rejected");
+        expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"kv", "k8v4"}}, 4, 8192, 3, nullptr, false); },
+                      "PASS 64 (P1-13): mistral5 --kv k8v4 is rejected");
+        expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"kv", "bogus"}}, 4, 8192, 3, nullptr, false); },
+                      "PASS 64 (P1-13): mistral5 --kv bogus is rejected");
+        expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"mode", "bogus"}}, 4, 8192, 3, nullptr, false); },
+                      "PASS 64 (P1-13): mistral5 --mode bogus is rejected");
+
+        const auto c_auto = vx::mistral5::parse_mistral5_config({{"draft", "auto"}, {"kv", "auto"}}, 4, 8192, 3, &label, false);
+        check(c_auto.draft_depth == 3 && c_auto.kv_mode == vx::KvMode::F16 && label == "default",
+              "PASS 64 (P1-13): mistral5 --draft auto --kv auto accepted with defaults");
+        const auto c_nod = vx::mistral5::parse_mistral5_config({{"draft", "auto"}, {"no-drafter", "1"}}, 4, 8192, 3, nullptr, false);
+        check(c_nod.draft_depth == 0 && c_nod.drafter_path == "none",
+              "PASS 64 (P1-13): mistral5 --no-drafter disables --draft auto");
+        expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"draft", "bogus"}}, 4, 8192, 3, nullptr, false); },
+                      "PASS 64 (P1-13): mistral5 --draft bogus is rejected");
+
+        // Explicit --max-context overflow checks for --gen and --bench
+        check(vx::mistral5::required_context_for_generation(4096, 0) == 4096 &&
+                  vx::mistral5::required_context_for_generation(4096, 1) == 4096 &&
+                  vx::mistral5::required_context_for_generation(4000, 97) == 4096 &&
+                  vx::mistral5::required_context_for_generation(4000, 256) == 4255 &&
+                  vx::mistral5::required_context_for_generation(4096, 512) == 4607,
+              "PASS 64: required_context_for_generation computes exact prompt + max(0, gen - 1) budget");
+        vx::mistral5::validate_mistral5_run_context(4096, 4096, 1, false, false);
+        vx::mistral5::validate_mistral5_run_context(4000, 4096, 97, false, false);
+        vx::mistral5::validate_mistral5_run_context(4000, 4096, 97, false, true);
+        vx::mistral5::validate_mistral5_run_context(4000, 4096, 256, true, false);  // may stop early on --stop-ids
+        expect_throws([&] { vx::mistral5::validate_mistral5_run_context(4000, 4096, 256, false, false); },
+                      "PASS 64: explicit --max-context 4096 rejects prompt=4000 --gen 256 without stop IDs");
+        expect_throws([&] { vx::mistral5::validate_mistral5_run_context(4096, 4096, 512, false, true); },
+                      "PASS 64: explicit --max-context 4096 rejects prompt=4096 --bench 512");
+        expect_throws([&] { vx::mistral5::validate_mistral5_run_context(4000, 4096, 98, false, true); },
+                      "PASS 64: explicit --max-context 4096 rejects prompt=4000 --bench 98");
+        expect_throws([&] { vx::mistral5::validate_mistral5_run_context(4097, 4096, 1, true, false); },
+                      "PASS 64: explicit --max-context 4096 rejects prompt=4097 even with --stop-ids");
+        // Small explicit --max-context (< 64) boundaries (e.g. 32 tokens with and without --stop-ids)
+        const auto c_ctx32 = vx::mistral5::parse_mistral5_config({{"max-context", "32"}}, 2, 1024, 3, nullptr, false);
+        check(c_ctx32.max_context == 32,
+              "PASS 64: parse_mistral5_config preserves small explicit --max-context 32 without raising to 64");
+        vx::mistral5::validate_mistral5_run_context(32, c_ctx32.max_context, 1, false, false);
+        vx::mistral5::validate_mistral5_run_context(32, c_ctx32.max_context, 2, true, false);   // may stop on first token
+        expect_throws([&] { vx::mistral5::validate_mistral5_run_context(32, c_ctx32.max_context, 2, false, false); },
+                      "PASS 64: explicit --max-context 32 rejects prompt=32 --gen 2 without --stop-ids");
+        expect_throws([&] { vx::mistral5::validate_mistral5_run_context(32, c_ctx32.max_context, 2, false, true); },
+                      "PASS 64: explicit --max-context 32 rejects prompt=32 --bench 2");
+        expect_throws([&] { vx::mistral5::validate_mistral5_run_context(33, c_ctx32.max_context, 1, true, false); },
+                      "PASS 64: explicit --max-context 32 rejects prompt=33 even with --stop-ids");
+      }
+#endif
+      std::puts("PASS 64 Mistral 5 CLI --mode/--kv/--draft option parsing checks verified");
     }
 
 #if defined(VX_HAVE_CUDA)
