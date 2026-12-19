@@ -1,0 +1,214 @@
+#pragma once
+// Volta sm_70 native execution engine and serving backend for Mistral 5 / NemoChonk
+// (GGUF general.architecture = "mistral5" + optional sidecar "mistral5_mtp").
+//
+// Host-only header (no CUDA runtime includes) so both CUDA and host-only translation units
+// can include it cleanly on Linux (GCC/Clang) and Windows (MSVC).
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "core/kv_mode.h"
+
+namespace vx::gguf {
+class ModelFiles;
+}
+namespace vx::model {
+struct ModelBinding;
+}
+namespace vx::serve {
+class Backend;
+}
+
+namespace vx::mistral5 {
+
+struct Mistral5Config {
+  std::vector<int> devices = {0};   // CUDA device ordinals for TP+EP (1, 2, 3, 4, 6, ...)
+  int max_requests = 4;             // concurrent request slots
+  int max_context = 8192;           // max tokens per slot
+  int max_rows = 64;                // max rows per batched decode/verify window
+  int prefill_chunk = 512;          // chunk size for chunked prefill
+  KvMode kv_mode = KvMode::F16;     // F16 (default) or F32 (exact mode)
+  double expert_vram_gb = -1.0;     // < 0: auto-size per GPU from free VRAM minus margin
+  double vram_margin_gb = 0.35;     // VRAM safety margin left free per GPU (lazy prefill scratch needs ~0.1 GB)
+  std::string drafter_path;         // "" = auto-discover via mistral5.mtp.file; "none"/"off" = disable
+  int draft_depth = 3;              // native mistral5_mtp draft depth (0 = disable)
+  int load_threads = 0;             // 0 = auto CPU thread count for parallel loading + VTQ swizzle
+  bool exact_mode = false;          // FP32 KV, FP32 VTQ dequant, FP32 AllReduce, sequential GDP
+  bool reproducible = false;        // deterministic reductions and exact greedy/sampling replay
+  bool timing = false;              // collect per-phase timing counters
+  bool trace_layers = false;        // print per-layer L2 norms and s0_head4 (also via VX_M5_TRACE=1)
+};
+
+// Exact per-row Top-K (val, token_id) pairs extracted directly on GPU (descending val, lowest-id tie-break).
+struct TopKRow {
+  std::vector<int32_t> ids;
+  std::vector<float> vals;
+};
+
+// Optional per-row GPU logit shaping (grammar bitmask + <=64 token repeat/presence/frequency penalties)
+// used by zero-copy GPU argmax & Top-K paths so full-vocab [R, V] logits never cross PCIe.
+struct LogitShapeRow {
+  std::vector<uint32_t> mask_words;  // empty = unmasked; otherwise (V + 31) / 32 bitset words (1 = allowed)
+  std::vector<int32_t> pen_ids;      // <= 64 unique token ids in penalty window
+  std::vector<int32_t> pen_cnts;     // occurrence counts matching pen_ids
+  float repeat_penalty = 1.0f;
+  float presence_penalty = 0.0f;
+  float frequency_penalty = 0.0f;
+  bool has_mask() const { return !mask_words.empty(); }
+  bool has_penalties() const {
+    return !pen_ids.empty() &&
+           (repeat_penalty != 1.0f || presence_penalty != 0.0f || frequency_penalty != 0.0f);
+  }
+};
+
+struct StepRowIn {
+  int slot = -1;
+  int32_t token = 0;
+  bool want_logits = false;
+  int top_k = 0;            // 0 = argmax only; 1..128 = return exact global top-K in StepOut::topk
+  LogitShapeRow shape{};    // optional GPU grammar mask / <=64 penalty shaping (ignored if want_logits)
+};
+
+struct StepOut {
+  std::vector<int32_t> argmax;
+  std::vector<std::vector<float>> logits;  // populated for rows with want_logits == true
+  std::vector<TopKRow> topk;               // populated for rows with !want_logits && top_k > 0
+};
+
+struct ChainVerifyIn {
+  int slot = -1;
+  std::vector<int32_t> tokens;      // [root, draft_1, ..., draft_d] (length >= 1)
+  bool want_logits = true;          // compute and return full vocab logits for every token in chain
+  int top_k = 0;                    // when !want_logits: 0 = argmax only; 1..128 = exact global top-K per token
+  std::vector<LogitShapeRow> shapes;  // optional per-token GPU shaping (empty or size == tokens.size())
+};
+
+struct ChainVerifyOut {
+  std::vector<int32_t> argmax;             // [chain_len]
+  std::vector<std::vector<float>> logits;  // [chain_len][V] if want_logits
+  std::vector<TopKRow> topk;               // [chain_len] if !want_logits && top_k > 0
+};
+
+struct ChainCommitIn {
+  int slot = -1;
+  std::vector<int32_t> tokens;  // exact same chain passed to verify_chains
+  int n_accept_total = 1;       // committed count in [1, tokens.size()] (root + accepted drafts)
+};
+
+struct EngineInfo {
+  int n_vocab = 0;
+  int n_layer = 0;
+  int n_embd = 0;
+  int max_requests = 0;
+  int max_context = 0;
+  int max_rows = 0;
+  int world_size = 1;
+  int mtp_depth = 0;
+  bool has_mtp = false;
+  bool offloading = false;
+  bool tp_ep = false;
+  bool p2p_nvlink = false;
+  double expert_residency = 1.0;
+  uint64_t kv_bytes_per_token = 0;
+  uint64_t snapshot_bytes = 0;
+  KvMode kv_mode = KvMode::F16;
+  std::string drafter_path;
+  std::string load_report;
+};
+
+struct EngineStats {
+  uint64_t prefill_tokens = 0;
+  uint64_t decode_tokens = 0;
+  uint64_t decode_windows = 0;
+  uint64_t expert_cells = 0;
+  uint64_t expert_misses = 0;
+  uint64_t expert_miss_bytes = 0;
+  uint64_t mtp_drafted = 0;
+  uint64_t mtp_accepted = 0;
+  uint64_t mtp_windows = 0;
+  double prefill_ms = 0.0;
+  double decode_ms = 0.0;
+  double load_s = 0.0;
+};
+
+class Mistral5Engine {
+ public:
+  Mistral5Engine(const gguf::ModelFiles& mf, const model::ModelBinding& mb, const Mistral5Config& cfg);
+  ~Mistral5Engine();
+  Mistral5Engine(const Mistral5Engine&) = delete;
+  Mistral5Engine& operator=(const Mistral5Engine&) = delete;
+
+  const EngineInfo& info() const;
+  EngineStats stats() const;
+  void reset_stats();
+
+  int open_slot();
+  void close_slot(int slot);
+  int position(int slot) const;
+
+  // Chunked prefill for one slot (appending after slot's committed position).
+  void prefill(int slot, const std::vector<int32_t>& tokens, bool want_last_logits,
+               std::vector<float>* logits_out, int32_t* argmax_out = nullptr,
+               bool want_all_logits = false, std::vector<std::vector<float>>* all_logits_out = nullptr);
+
+  // Standard 1-token-per-slot batched decode (commits immediately).
+  void decode_batch(const std::vector<StepRowIn>& rows, StepOut& out);
+
+  // Native mistral5_mtp speculative drafting + batched target verification + exact rollback.
+  bool can_draft(int slot) const;
+  int max_verify_chains() const;
+  // Runs one single-stream MTP draft step for one or more slots in parallel.
+  // `use_trunk_h`: true for draft step 0 (reads slot's committed trunk h_final);
+  //                false for draft steps 1..depth-1 (reads slot's previous h_mtp).
+  void mtp_draft_batch(const std::vector<int>& slots, const std::vector<int32_t>& tokens,
+                       bool use_trunk_h, bool want_logits,
+                       std::vector<std::vector<float>>& logits_out,
+                       std::vector<int32_t>& argmax_out);
+  // Zero-copy GPU-shaped MTP draft step (masked argmax when top_k == 0, or exact global top-K when 1..128).
+  void mtp_draft_batch_shaped(const std::vector<int>& slots, const std::vector<int32_t>& tokens,
+                              bool use_trunk_h, int top_k,
+                              const std::vector<LogitShapeRow>& shapes,
+                              std::vector<TopKRow>& topk_out,
+                              std::vector<int32_t>& argmax_out);
+  // Verifies speculative chains for one or more slots in a single batched trunk forward pass
+  // without mutating committed GDP/conv states until commit_chains() is called.
+  void verify_chains(const std::vector<ChainVerifyIn>& chains, std::vector<ChainVerifyOut>& out);
+  // Commits the accepted prefix [0, n_accept_total) of each verified chain, restoring the exact
+  // post-accept GDP S + conv1d states, KV length, last_h_final, and exact MTP KV positions.
+  void commit_chains(const std::vector<ChainCommitIn>& commits);
+
+  // Host-RAM slot snapshots (GDP S, conv state, KV cache, Indexer K cache, MTP KV cache, h_final).
+  int64_t snapshot_slot(int slot);
+  bool restore_slot(int64_t snap_id, int slot);
+  void drop_snapshot(int64_t snap_id);
+  int snapshot_position(int64_t snap_id) const;
+
+  // Quick kernel self-check on loaded model weights (returns 0 on pass).
+  int run_kcheck();
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+// Serving backend factory for vx serve / vx chat / vx bench.
+std::unique_ptr<serve::Backend> make_gpu_backend(
+    const gguf::ModelFiles& mf, const model::ModelBinding& mb,
+    const std::map<std::string, std::string>& opt, std::string& notes);
+
+// CLI dispatch helpers for vx run, vx prefill / vx-prefill, and vx gpu-kcheck.
+int run_cli_run(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
+                const std::map<std::string, std::string>& opt);
+int run_cli_prefill(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
+                    const std::map<std::string, std::string>& opt);
+int run_cli_kcheck(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
+                   const std::map<std::string, std::string>& opt);
+
+// Fast persistent-pool AVX2/F16C host-pinned AllReduce helpers (in-place into bufs[0]).
+void m5_host_allreduce_f16(uint16_t* const* bufs, int world, int64_t n_elems, int max_threads);
+void m5_host_allreduce_f32(float* const* bufs, int world, int64_t n_elems, int max_threads);
+
+}  // namespace vx::mistral5
