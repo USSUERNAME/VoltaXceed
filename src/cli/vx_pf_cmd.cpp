@@ -13,6 +13,7 @@
 // each alone; --decode-check N prefills all but the last N tokens and teacher-forces those N through the decode path
 // (Engine::step) to check the state hand-off. --bench measures TTFT (tokens in -> first token out) per prompt.
 // --kl-ref and --logits-out also work with multi-GPU --stages (one all-logits read pass per prompt).
+// A reference must hold exactly the prompt's positions (a shorter or longer file fails) and must not be a --logits-out file of the same run.
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -39,6 +40,7 @@
 #include "platform/platform.h"
 #include "prefill/prefill.h"
 #include "prefill/host_plan.h"
+#include "prefill/pf_kl_ref.h"
 #include "probe/probe.h"
 #include "serve/selection_opts.h"
 
@@ -179,32 +181,8 @@ std::vector<int32_t> read_ids(const std::string& path) {
 }
 double now() { return static_cast<double>(platform::now_ns()) * 1e-9; }
 
-// KL(ref || this) over the whole vocabulary in double + both argmaxes (the formula of vx run --kl-ref)
-struct Kl {
-  double kl = 0;
-  size_t am = 0, ar = 0;
-  double lr = 0, lt = 0;  // log-sum-exp of the reference / tested logits
-};
-Kl kl_ref(const float* ref, const float* lg, size_t V) {
-  if (V == 0) return {};
-  auto lse = [&](const float* v, size_t& am) {
-    double m = v[0];
-    am = 0;
-    for (size_t j = 1; j < V; ++j)
-      if (v[j] > m) m = v[j], am = j;
-    double s = 0;
-    for (size_t j = 0; j < V; ++j) s += std::exp(static_cast<double>(v[j]) - m);
-    return m + std::log(s);
-  };
-  Kl k;
-  const double lr = lse(ref, k.ar), lt = lse(lg, k.am);
-  k.lr = lr, k.lt = lt;
-  for (size_t j = 0; j < V; ++j) {
-    const double a = static_cast<double>(ref[j]) - lr;
-    k.kl += std::exp(a) * (a - (static_cast<double>(lg[j]) - lt));
-  }
-  return k;
-}
+using gpu::pf_host::Kl;
+using gpu::pf_host::kl_ref;
 
 bool s3_repro_requested(const gpu::Config& c, std::string_view track_off_csv = "") {
   return cli::track_opts_s3_repro(c.track_opts, track_off_csv);
@@ -379,7 +357,7 @@ int cmd_pf_kcheck(const std::vector<std::string>& pos, const Opt& o) {
 }
 
 void write_logits_out(const std::string& prefix, size_t i, const std::vector<std::vector<float>>& logits) {
-  const std::string out_p = std::format("{}.{}.f32", prefix, i);
+  const std::string out_p = gpu::pf_host::logits_out_path(prefix, i);
   std::ofstream f(platform::utf8_path(out_p), std::ios::binary);
   if (!f) fail("cannot write {}", out_p);
   for (const auto& r : logits) f.write(reinterpret_cast<const char*>(r.data()), static_cast<std::streamsize>(r.size() * 4));
@@ -388,16 +366,8 @@ void write_logits_out(const std::string& prefix, size_t i, const std::vector<std
 
 bool kl_ref_report(const std::string& ref_path, const std::string& prompt_name, const std::vector<int32_t>& ids,
                    const std::vector<std::vector<float>>& lg, size_t seg, std::ofstream& dump) {
-  std::ifstream f(platform::utf8_path(ref_path), std::ios::binary);
-  if (!f) fail("cannot read {}", ref_path);
   const size_t V = lg.empty() ? 0 : lg[0].size();
-  std::vector<float> rb(V);
-  double sum = 0, mx = 0;
-  size_t n = 0, agree = 0, first_dis = SIZE_MAX;
-  std::vector<double> kls;
-  for (size_t p = 0; p < lg.size(); ++p) {
-    if (V == 0 || !f.read(reinterpret_cast<char*>(rb.data()), static_cast<std::streamsize>(V * 4))) break;
-    const Kl k = kl_ref(rb.data(), lg[p].data(), V);
+  const gpu::pf_host::KlRefStats s = gpu::pf_host::kl_ref_compare(ref_path, lg, [&](size_t p, const Kl& k, const std::vector<float>& rb) {
     if (dump && p + 1 < ids.size()) {
       const int32_t nx = ids[p + 1];
       if (nx < 0 || static_cast<size_t>(nx) >= V)
@@ -405,25 +375,26 @@ bool kl_ref_report(const std::string& ref_path, const std::string& prompt_name, 
       dump << std::format("{}\t{}\t{:.7f}\t{}\t{:.9g}\t{}\t{:.7f}\n", seg, p, k.lt - lg[p][static_cast<size_t>(nx)], k.am, k.kl, k.ar,
                           k.lr - rb[static_cast<size_t>(nx)]);
     }
-    sum += k.kl, mx = std::max(mx, k.kl), ++n;
-    kls.push_back(k.kl);
-    if (k.am == k.ar) ++agree;
-    else if (first_dis == SIZE_MAX) first_dis = p;
-  }
+  });
   std::string b;
-  for (size_t p0 = 0; p0 < kls.size(); p0 += 32) {
+  for (size_t p0 = 0; p0 < s.kls.size(); p0 += 32) {
     double sb = 0;
     size_t nb = 0;
-    for (size_t p = p0; p < std::min(kls.size(), p0 + 32); ++p) sb += kls[p], ++nb;
+    for (size_t p = p0; p < std::min(s.kls.size(), p0 + 32); ++p) sb += s.kls[p], ++nb;
     b += std::format(" [{}-{}] {:.2e}", p0, p0 + nb - 1, sb / static_cast<double>(nb));
   }
   std::printf("     KL by position:%s\n", b.c_str());
+  std::vector<double> kls = s.kls;
   std::sort(kls.begin(), kls.end());
   const double p99 = kls.empty() ? 0 : kls[std::min(kls.size() - 1, static_cast<size_t>(0.99 * kls.size()))];
-  const bool ok = n > 0 && sum / n <= 1e-3;
-  std::printf("%s kl-ref %s vs prefill of %s: %zu positions, KL mean %.3g p99 %.3g max %.3g, argmax agree %zu/%zu%s\n",
-              ok ? "ok  " : "FAIL", ref_path.c_str(), prompt_name.c_str(), n, n ? sum / n : 0.0, p99, mx, agree, n,
-              first_dis == SIZE_MAX ? "" : std::format(" (first disagreement at position {})", first_dis).c_str());
+  const bool ok = s.ok();
+  const std::string dis_str = s.first_dis == SIZE_MAX ? "" : std::format(" (first disagreement at position {})", s.first_dis);
+  const std::string inc_str =
+      s.complete() ? "" : std::format(" (reference incomplete: {} bytes, expected {} = {} positions x {} vocab x 4)", s.ref_bytes,
+                                      s.want_bytes, lg.size(), V);
+  std::printf("%s kl-ref %s vs prefill of %s: %zu positions, KL mean %.3g p99 %.3g max %.3g, argmax agree %zu/%zu%s%s\n",
+              ok ? "ok  " : "FAIL", ref_path.c_str(), prompt_name.c_str(), s.n, s.n ? s.sum / static_cast<double>(s.n) : 0.0, p99, s.mx,
+              s.agree, s.n, dis_str.c_str(), inc_str.c_str());
   return ok;
 }
 
@@ -445,6 +416,12 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
     ps.push_back(std::move(p));
   }
   if (ps.empty()) fail("prefill: no prompt files specified");
+  if (has(o, "kl-ref") || has(o, "kl-dump")) {
+    const auto refs = has(o, "kl-ref") ? split(get(o, "kl-ref"), ',') : std::vector<std::string>{};
+    if (has(o, "kl-ref") && refs.size() != ps.size()) fail("--kl-ref needs one file per prompt");
+    gpu::pf_host::check_ref_not_logits_out(refs, get(o, "logits-out"), has(o, "logits-out") ? ps.size() : 0,
+                                          get(o, "kl-dump"));
+  }
   gpu::Config c = engine_config(o, longest, ps.size());
   gpu::PfConfig pc = pf_config(o, c.sel);
   if (!has(o, "bufs")) {
@@ -484,7 +461,6 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
       }
       const bool keep_m = has(o, "kl-ref") || has(o, "logits-out");
       const auto refs_m = has(o, "kl-ref") ? split(get(o, "kl-ref"), ',') : std::vector<std::string>{};
-      if (has(o, "kl-ref") && refs_m.size() != ps.size()) fail("--kl-ref needs one file per prompt");
       std::ofstream dump_m;
       if (has(o, "kl-dump")) {
         dump_m.open(platform::utf8_path(get(o, "kl-dump")));
@@ -634,7 +610,6 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
   // 1. reference comparison (TF KL + argmax agreement per position)
   if (has(o, "kl-ref")) {
     const auto refs = split(get(o, "kl-ref"), ',');
-    if (refs.size() != ps.size()) fail("--kl-ref needs one file per prompt");
     // --kl-dump F: per-position evaluation format (matching src/cli/vx_gpu_cmd.cpp): positions with a next
     // token, NLL of that token, argmax, KL(ref || prefill), and the reference's argmax and NLL.
     std::ofstream dump;
