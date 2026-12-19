@@ -1,10 +1,12 @@
 #pragma once
 // Memory capacity ledger and analytical per-window bandwidth floor across VRAM, host RAM, and SSD tiers.
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "core/kv_mode.h"
 #include "model/qwen4exp.h"
 
 namespace vx::plan {
@@ -18,8 +20,8 @@ struct Card {
 struct Inputs {
   // model
   uint64_t dense = 0, routed_expert = 0, ple_table = 0, token_embd = 0;
-  double expert_avg = 0;            // bytes of one expert (gate+up+down)
-  int n_layer = 0, n_expert = 0, n_expert_used = 0, n_qsa = 0, n_gdn = 0;
+  double expert_avg = 0;            // bytes of one expert (gate+up+down, or up+down for ungated MoE)
+  int n_layer = 0, n_moe_layer = 0, n_expert = 0, n_expert_used = 0, n_qsa = 0, n_gdn = 0;
   uint64_t kv_bytes_per_token = 0;  // fp16 KV + indexer keys, from ledger v2 (state_bytes below)
   uint64_t state_bytes = 0;         // per-request recurrent state (GDN + conv + PLE + indexer ring), from ledger v2
   int requests = 1;                 // concurrent requests the KV and state are counted for
@@ -140,8 +142,15 @@ struct StateConfig {
   int ctx = 4096;              // positions per request
   int requests = 1;            // concurrent request slots
   int kv_page = 64;            // KV allocation granularity (tokens)
-  int kv_k_bytes = 2, kv_v_bytes = 2;  // KV element sizes in bytes: 2 = fp16 (default), 4 = fp32 (exact mode / K of k32)
-  int kv_group_scale_bytes = 0;  // scale bytes per 64 K or V values (int8 KV store: 2; kern/kv_q8.cuh)
+  int kv_k_bytes = 2, kv_v_bytes = 2;  // KV element sizes in bytes: 2 = fp16 (default), 4 = fp32 (exact mode / K of k32), 0 = sub-byte Q4
+  int kv_group_scale_bytes = 0;  // scale bytes per 64 K or V values (int8: 2, q4: 4)
+  std::optional<KvMode> kv_mode;  // exact mode when set (supports sub-byte KvMode::Q4)
+  void set_kv(KvMode m) {
+    kv_mode = m;
+    kv_k_bytes = vx::kv_k_bytes(m);
+    kv_v_bytes = vx::kv_v_bytes(m);
+    kv_group_scale_bytes = vx::kv_group_scale_bytes(m);
+  }
   IndexerStore indexer = IndexerStore::PooledF32;
   int gdn_state_bytes = 4;     // committed recurrent state dtype (fp32)
   // S2 tree windows (0 in S1): widest per-layer frontier of a window, and nodes whose GDN inputs are kept for the replay
@@ -200,6 +209,7 @@ std::string describe(const StateBytes& b, const StateConfig& c);
 
 // kv_k_bytes / kv_v_bytes: KV element sizes in bytes (2 = fp16 default, 4 = fp32)
 Inputs inputs_from_model(const model::ModelBinding& mb, int kv_k_bytes = 2, int kv_v_bytes = 2);
+Inputs inputs_from_model(const model::ModelBinding& mb, KvMode kv_mode);
 Result compute(const Inputs& in);
 void print(const Inputs& in, const Result& r);
 

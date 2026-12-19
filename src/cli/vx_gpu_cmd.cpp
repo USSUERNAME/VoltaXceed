@@ -40,6 +40,7 @@
 #include "gguf/gguf.h"
 #include "gpu/engine.h"
 #include "kern/registry.h"
+#include "mistral5/mistral5_engine.h"
 #include "model/qwen4exp.h"
 #include "platform/platform.h"
 #include "probe/probe.h"
@@ -468,7 +469,7 @@ int cmd_stage_plan(const std::vector<std::string>& pos, const Opt& o) {
   if (has(o, "kv")) {
     const std::string kv = get(o, "kv");
     plan_kv = parse_kv_mode(kv);
-    if (!plan_kv && kv != "auto") fail("unknown --kv mode '{}': expected f16, k32, f32, or i8", kv);
+    if (!plan_kv && kv != "auto") fail("unknown --kv mode '{}': expected f16, k32, f32, k16v8, i8, k8v4, or q4", kv);
   }
   const KvMode plan_km = gpu::resolve_kv_mode(plan_sel, plan_kv);
   const int kvb = (kv_k_bytes(plan_km) + kv_v_bytes(plan_km)) / 2;
@@ -476,7 +477,7 @@ int cmd_stage_plan(const std::vector<std::string>& pos, const Opt& o) {
   const int sp_req = parse_strict_int(get(o, "max-requests", "4"), "--max-requests");
   if (sp_ctx < 2) fail("--max-context {}: expected >= 2", sp_ctx);
   if (sp_req < 1 || sp_req > 4096) fail("--max-requests {}: expected in [1, 4096]", sp_req);
-  multi::PlanIn in = multi::plan_input(mf, mb, cards, sp_ctx, sp_req, kvb);
+  multi::PlanIn in = multi::plan_input(mf, mb, cards, sp_ctx, sp_req, kvb, plan_km);
   in.topo_pairs = std::move(pairs);
   if (has(o, "bw-cpu")) {
     in.host_cpu_bw_gbs = std::max(0.0, parse_strict_double(get(o, "bw-cpu"), "--bw-cpu"));
@@ -511,7 +512,9 @@ int cmd_stage_trial(const std::vector<std::string>& pos, const Opt& o) {
   if (pos.empty() || !has(o, "cards") || !has(o, "prompts"))
     fail("usage: vx stage-trial <model.gguf> --cards D0,D1,.. --prompts FILE[,..] [--bench N] [--keep K] [--choice-out FILE] [run options]");
   const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
-  const auto mb = model::bind_qwen4exp(mf);
+  const auto mb = model::bind_model(mf);
+  if (mb.hp.is_mistral5())
+    fail("stage-trial is for qwen4exp PP splits; for mistral5 use `vx run` or `vx serve` with --stages D0,D1,.. (native TP+EP)");
   std::vector<Seq> seqs;
   size_t longest = 0;
   for (const auto& f : split(get(o, "prompts"), ',')) {
@@ -530,7 +533,7 @@ int cmd_stage_trial(const std::vector<std::string>& pos, const Opt& o) {
   const auto cards = cards_of(get(o, "cards"), &pairs);
   const KvMode trial_km = gpu::resolve_kv_mode(c);
   const int kvb = (kv_k_bytes(trial_km) + kv_v_bytes(trial_km)) / 2;
-  multi::PlanIn in = multi::plan_input(mf, mb, cards, c.max_context, c.max_requests, kvb);
+  multi::PlanIn in = multi::plan_input(mf, mb, cards, c.max_context, c.max_requests, kvb, trial_km);
   in.topo_pairs = std::move(pairs);
   in.host_physical_cores = platform::cpu_info().physical_cores;
   if (has(o, "bw-cpu")) {
@@ -624,7 +627,8 @@ int cmd_kcheck(const std::vector<std::string>& pos, const Opt& o) {
     return gpu::kernel_check(mf, mb, dev, rows, has(o, "timing")) == 0 ? 0 : 2;
   }
   const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
-  const auto mb = model::bind_qwen4exp(mf);
+  const auto mb = model::bind_model(mf);
+  if (mb.hp.is_mistral5()) return mistral5::run_cli_kcheck(mf, mb, o);
   return gpu::kernel_check(mf, mb, dev, rows, has(o, "timing")) == 0 ? 0 : 2;
 }
 
@@ -668,7 +672,7 @@ gpu::Config run_config(const Opt& o, size_t slots, size_t ctx_default) {
     if (has(o, "kv")) {
       const std::string kv = get(o, "kv");
       const auto km = parse_kv_mode(kv);
-      if (!km && kv != "auto") fail("unknown --kv mode '{}': expected f16, k32, f32, or i8", kv);
+      if (!km && kv != "auto") fail("unknown --kv mode '{}': expected f16, k32, f32, k16v8, i8, k8v4, or q4", kv);
       c.kv_mode = km;
     }
     const std::string dis = get(o, "disable", "");
@@ -772,7 +776,8 @@ int cmd_run(const std::vector<std::string>& pos, const Opt& o) {
   if (pos.empty() || (!has(o, "prompts") && !has(o, "prompts-list")))
     fail("usage: vx run <model.gguf> --prompts FILE[,FILE..] | --prompts-list FILE [options] (see src/cli/vx_gpu_cmd.cpp)");
   const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
-  const auto mb = model::bind_qwen4exp(mf);
+  const auto mb = model::bind_model(mf);
+  if (mb.hp.is_mistral5()) return mistral5::run_cli_run(mf, mb, o);
   std::vector<Seq> seqs;
   std::vector<std::string> files = has(o, "prompts") ? split(get(o, "prompts"), ',') : std::vector<std::string>{};
   if (has(o, "prompts-list")) {  // one prompt file per line (blank lines and # comments skipped)
@@ -807,10 +812,13 @@ int cmd_run(const std::vector<std::string>& pos, const Opt& o) {
   if (seqs.empty()) fail("run: no prompt files provided");
   const int gen = parse_strict_int(get(o, "gen", "32"), "--gen");
   if (gen < 0) fail("--gen must be >= 0, got {}", gen);
+  const bool has_bench = has(o, "bench");
+  const int bench_n = has_bench ? parse_strict_int(get(o, "bench"), "--bench") : 0;
+  if (bench_n < 0) fail("--bench must be >= 0, got {}", bench_n);
   size_t longest = 0;
   for (const auto& s : seqs) longest = std::max(longest, s.prompt.size());
   const size_t slots = lim.max_active != SIZE_MAX ? lim.max_active : std::max<size_t>(2, seqs.size());  // a queue needs max_active slots
-  gpu::Config c = run_config(o, slots, longest + static_cast<size_t>(gen) + 8);
+  gpu::Config c = run_config(o, slots, longest + static_cast<size_t>(std::max(gen, bench_n)) + 8);
   // run_seqs feeds both prompts and generation through Engine::step (Decode).
   // Keeping the S4 track registered does not make this caller use its executor.
   c.prefill_allowed = false;
@@ -1011,9 +1019,8 @@ int cmd_run(const std::vector<std::string>& pos, const Opt& o) {
 
   // 4. decode benchmark: --bench N greedy tokens after each prompt, production graphs; then a timed pass for the
   // per-layer, per-lane breakdown (GPU timestamps; the stamps cost ~6 x 48 small kernels per token)
-  if (has(o, "bench")) {
-    const int nb = parse_strict_int(get(o, "bench"), "--bench");
-    if (nb < 0) fail("--bench must be >= 0, got {}", nb);
+  if (has_bench) {
+    const int nb = bench_n;
     std::vector<Seq> b = seqs;
     eng.reset_counters();
     double bs = 0;

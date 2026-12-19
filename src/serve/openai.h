@@ -52,6 +52,7 @@ struct ApiConfig {
   int max_think_tokens = 0;         // default reasoning budget inside <think>...</think> (0 = unlimited)
   // sampling defaults when the request has none (OpenAI: temperature 1, top_p 1)
   float temperature = 1.f, top_p = 1.f, min_p = 0.f, repeat_penalty = 1.f, dry_multiplier = 0.f;
+  float top_nsigma = 0.f, xtc_probability = 0.f, xtc_threshold = 0.1f;
   float relax_r = 0.f, relax_r_prose = -1.f;  // lossy DefaultOn (R=0.30, prose=0.10) on greedy in CLI default mode; 0 = exact
   float relax_min_r = 0.30f;                  // gated floor unless server started with --opt-in relax
   bool relax_disabled = false;
@@ -99,6 +100,8 @@ class Api {
     HttpReply reply;                       // the whole reply (non-streaming, or an error)
     std::shared_ptr<EventQueue> stream;    // set for streaming: pull SSE payloads ("[DONE]" last)
     uint64_t request = 0;                  // scheduler request id
+    int64_t prompt_tokens = 0;             // tokenized prompt length
+    std::shared_ptr<const std::atomic<int64_t>> reused_tokens;  // populated by Sink::on_admit() before first token
   };
   Result chat(const std::string& body, std::function<bool()> is_closed = {});
   Result completions(const std::string& body, std::function<bool()> is_closed = {});
@@ -111,9 +114,12 @@ class Api {
   HttpReply detokenize(const std::string& body) const;
   HttpReply cancel(const std::string& body);
   HttpReply sleep_wake(bool sleep);
+  HttpReply lora_list() const;
+  HttpReply lora_update(const std::string& body);
 
-  // The prompt a chat body renders to (tests, vx chat --show-prompt).
+  // The prompt a chat body renders to (tests, vx chat --show-prompt) and exact input token count (/v1/messages/count_tokens).
   std::string render_chat(const std::string& body) const;
+  int64_t count_chat_tokens(const std::string& body) const;
   std::string render_tool_gbnf(const std::string& tools_json, const std::string& only = "", bool parallel = true) const;
   const std::string& model_id() const;
   ModelMeta model_meta() const;
