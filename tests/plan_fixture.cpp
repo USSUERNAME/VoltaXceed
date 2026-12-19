@@ -7041,6 +7041,28 @@ int main(int argc, char** argv) {
       std::puts("PASS 61 PR #48 Round 1 P1 regression checks (LoRA hash, HOBBIT gate, 7-mode KV dump, VRAM lossless) verified");
     }
 
+    {
+      using namespace vx::multi::numa;
+      const std::vector<StageNumaInfo> mixed{{2, 1}, {0, 0}, {1, 0}};
+      check(pick_majority_numa_node(mixed) == 0 && pick_majority_numa_device(mixed) == 0 &&
+                is_cross_socket_group(mixed),
+            "NUMA: majority overrides the first GPU on a 2+1 topology");
+      const std::vector<StageNumaInfo> tied{{9, -1}, {7, 3}, {4, 0}, {5, 0}, {6, 3}};
+      check(pick_majority_numa_node(tied) == 3 && pick_majority_numa_device(tied) == 7,
+            "NUMA: ties favor the earliest known stage");
+      const std::vector<StageNumaInfo> unknown{{8, -1}, {2, -1}};
+      check(pick_majority_numa_node(unknown) == -1 && pick_majority_numa_device(unknown) == 8 &&
+                !is_cross_socket_group(unknown),
+            "NUMA: unknown topology falls back to the first device");
+      const std::vector<StageNumaInfo> local{{2, -1}, {1, 0}, {0, 0}};
+      check(pick_majority_numa_device(local) == 1 && !is_cross_socket_group(local),
+            "NUMA: ignore unknown nodes in a single-socket group");
+      check(pick_majority_numa_node({}) == -1 && pick_majority_numa_device({}) == -1 &&
+                !is_cross_socket_group({}),
+            "NUMA: empty stage group");
+      std::puts("PASS NUMA NUMA majority-node selection, fallback and cross-socket detection verified");
+    }
+
     // PASS 62: PR #48 Round 2 P1 regression checks (#3 full-content hash & pf_resolve_hilo, #8 strict LoRA GGUF validation)
     {
       namespace fs = std::filesystem;
@@ -7740,27 +7762,6 @@ int main(int argc, char** argv) {
       std::puts("PASS 64 Mistral 5 CLI --mode/--kv/--draft option parsing checks verified");
     }
 
-    {
-      using namespace vx::multi::numa;
-      const std::vector<StageNumaInfo> mixed{{2, 1}, {0, 0}, {1, 0}};
-      check(pick_majority_numa_node(mixed) == 0 && pick_majority_numa_device(mixed) == 0 &&
-                is_cross_socket_group(mixed),
-            "NUMA: majority overrides the first GPU on a 2+1 topology");
-      const std::vector<StageNumaInfo> tied{{9, -1}, {7, 3}, {4, 0}, {5, 0}, {6, 3}};
-      check(pick_majority_numa_node(tied) == 3 && pick_majority_numa_device(tied) == 7,
-            "NUMA: ties favor the earliest known stage");
-      const std::vector<StageNumaInfo> unknown{{8, -1}, {2, -1}};
-      check(pick_majority_numa_node(unknown) == -1 && pick_majority_numa_device(unknown) == 8 &&
-                !is_cross_socket_group(unknown),
-            "NUMA: unknown topology falls back to the first device");
-      const std::vector<StageNumaInfo> local{{2, -1}, {1, 0}, {0, 0}};
-      check(pick_majority_numa_device(local) == 1 && !is_cross_socket_group(local),
-            "NUMA: ignore unknown nodes in a single-socket group");
-      check(pick_majority_numa_node({}) == -1 && pick_majority_numa_device({}) == -1 &&
-                !is_cross_socket_group({}),
-            "NUMA: empty stage group");
-      std::puts("PASS NUMA NUMA majority-node selection, fallback and cross-socket detection verified");
-    }
 
 #if defined(VX_HAVE_CUDA)
     {
