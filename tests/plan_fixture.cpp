@@ -7060,7 +7060,7 @@ int main(int argc, char** argv) {
       check(pick_majority_numa_node({}) == -1 && pick_majority_numa_device({}) == -1 &&
                 !is_cross_socket_group({}),
             "NUMA: empty stage group");
-      std::puts("PASS NUMA NUMA majority-node selection, fallback and cross-socket detection verified");
+      std::puts("PASS NUMA majority-node selection, fallback and cross-socket detection verified");
     }
 
     // PASS 62: PR #48 Round 2 P1 regression checks (#3 full-content hash & pf_resolve_hilo, #8 strict LoRA GGUF validation)
@@ -7761,7 +7761,6 @@ int main(int argc, char** argv) {
 #endif
       std::puts("PASS 64 Mistral 5 CLI --mode/--kv/--draft option parsing checks verified");
     }
-
 
 #if defined(VX_HAVE_CUDA)
     {
