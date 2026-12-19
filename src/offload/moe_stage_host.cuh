@@ -227,7 +227,9 @@ namespace vx::offload {
         for (int l = 0; l < NL; ++l) total_exp_b += static_cast<uint64_t>(L[l].blob) * static_cast<uint64_t>(E);
         const double rev_gb =
             (std::isfinite(cfg.vram_reserve_gb) && cfg.vram_reserve_gb > 0.0) ? std::min(cfg.vram_reserve_gb, 1e6) : 0.0;
-        const uint64_t reserve = static_cast<uint64_t>(rev_gb * 1e9);
+        const uint64_t d2_res =
+            std::min<uint64_t>(cfg.dflash2_reserve_bytes, tb_now > 0 ? static_cast<uint64_t>(tb_now) : (uint64_t{1} << 52));
+        const uint64_t reserve = static_cast<uint64_t>(rev_gb * 1e9) + d2_res;
         const uint64_t need_margin = reserve ? (reserve + 140000000ull) : 620000000ull;
         if (total_exp_b + need_margin <= fb_now) D.n_stage = 1;
       }
@@ -486,8 +488,11 @@ namespace vx::offload {
       return static_cast<uint64_t>(capped);
     };
     const bool low_vram = total_b > 0 && total_b <= 13'500'000'000ULL;
-    // what other tracks allocate after placement (S4's prefill workspace): left free
-    const uint64_t reserve = clamp_u64(cfg.vram_reserve_gb * 1e9, total_b > 0 ? total_b : (1ull << 52));
+    // what other tracks allocate after placement: S4 prefill workspace + co-resident DFlash2/DMTP draft engine
+    const uint64_t s4_reserve = clamp_u64(cfg.vram_reserve_gb * 1e9, total_b > 0 ? static_cast<uint64_t>(total_b) : (uint64_t{1} << 52));
+    const uint64_t d2_reserve =
+        std::min<uint64_t>(cfg.dflash2_reserve_bytes, total_b > 0 ? static_cast<uint64_t>(total_b) : (uint64_t{1} << 52));
+    const uint64_t reserve = s4_reserve + d2_reserve;
 #if defined(_WIN32)
     // wddm_proc_cap_bytes already reserves ~13.5% (~1.16 GB on 8 GiB) for Windows DWM/WDDM non-paging headroom.
     // Deduct what wddm_proc_cap already shaved off raw_free_b so we do not subtract the 1.05 GB WDDM margin twice,
@@ -559,7 +564,8 @@ namespace vx::offload {
     prepared.device = device; prepared.global_layer_begin = cfg.global_layer_begin;
     prepared.layers = NL; prepared.experts = E;
     prepared.placement_budget_bytes = budget; prepared.workspace_bytes = dev_bytes;
-    prepared.deferred_reserve_bytes = reserve;
+    prepared.deferred_reserve_bytes = s4_reserve;
+    prepared.dflash2_reserve_bytes = d2_reserve;
     prepared.ram_budget_bytes = cfg.tier ? cfg.tier->planned_ram_bytes() :
         ((cfg.uma_zerocopy || cfg.ram_budget_gb < 0) ? total_experts : clamp_u64(cfg.ram_budget_gb * 1e9));
     prepared.planned_global_ids.reserve(placed_order.size());
@@ -900,6 +906,23 @@ namespace vx::offload {
     seeds.reserve(placed_order.size());
     for (size_t i : placed_order)
       seeds.push_back({static_cast<int>(i / E), static_cast<int>(i % E), p_use[i] * static_cast<double>(L[i / E].blob) / link_Bpus, is_static[i] != 0});
+    // Configure VRAM L1 dynamic eviction policy (S3-FIFO default in non-repro mode; VX_S3_EVICT=s3fifo|lrfu|val).
+    if (!cfg.reproducible) {
+      EvictPolicy ep = EvictPolicy::S3Fifo;
+      if (const char* s = std::getenv("VX_S3_EVICT"); s && *s) {
+        if (std::strcmp(s, "val") == 0 || std::strcmp(s, "0") == 0) ep = EvictPolicy::Value;
+        else if (std::strcmp(s, "lrfu") == 0 || std::strcmp(s, "2") == 0) ep = EvictPolicy::Lrfu;
+        else ep = EvictPolicy::S3Fifo;
+      } else if (const char* sf = std::getenv("VX_S3_FIFO"); sf && *sf && std::atoi(sf) == 0) {
+        ep = EvictPolicy::Value;
+      }
+      double lam = 0.02;
+      if (const char* sl = std::getenv("VX_S3_LRFU_LAMBDA"); sl && *sl) {
+        const double v = std::atof(sl);
+        if (std::isfinite(v) && v > 0.0 && v <= 1.0) lam = v;
+      }
+      mk->set_evict_policy(ep, lam);
+    }
     const auto landed = mk->seed(seeds);
     const char* env_fl = std::getenv("VX_FAST_LOAD");
     const bool fast_load = !env_fl || !*env_fl || std::atoi(env_fl) != 0;
@@ -1451,6 +1474,7 @@ namespace vx::offload {
     // CPU lane
     if (!cfg.reproducible && !all_vram_static && !cfg.cpu.p_cpus.empty()) {
       bool any_e2_q8_fmt = false;
+      bool any_fitq_q8_fmt = false;
       for (int l = 0; l < NL; ++l) {
         bool layer_has_offload = cfg.tier != nullptr;
         if (!layer_has_offload) {
@@ -1465,7 +1489,9 @@ namespace vx::offload {
         const uint32_t bt = static_cast<uint32_t>(kern::lane::base(static_cast<int>(L[l].t_gu)));
         if (e2_q8_gu(bt, cfg.cpu.act_q8_nl3, cfg.cpu.act_q8_b32) && e2_q8_dn(L[l].t_down)) {
           any_e2_q8_fmt = true;
-          break;
+        }
+        if (fitq_q8_layer(bt, L[l].t_down, H)) {
+          any_fitq_q8_fmt = true;
         }
       }
 #if defined(__x86_64__) || defined(_M_X64)
@@ -1473,10 +1499,9 @@ namespace vx::offload {
 #else
       const bool e2_q8_built = false;
 #endif
-      if (cfg.cpu.act_q8 && (!e2_q8_built || !host_cpu_has_avx2() || !cpu::is_x86_simd(cpu::select_isa()) || !any_e2_q8_fmt)) {
-        cfg.cpu.act_q8 = false;
-      }
-      if (cfg.cpu.act_q8) {
+      const bool simd_ok = host_cpu_has_avx2() && cpu::is_x86_simd(cpu::select_isa());
+      finalize_cpu_act_q8(cfg.cpu, e2_q8_built, simd_ok, any_e2_q8_fmt, any_fitq_q8_fmt);
+      if (cfg.cpu.act_q8 || cfg.cpu.act_q8_fitq) {
         q2_note += ", cpu_act=int8 (lossy)";
       }
       std::vector<LayerFmt> lf(NL);
@@ -1485,6 +1510,28 @@ namespace vx::offload {
                  L[l].fitq_sp_gu, L[l].fitq_sp_dn};
         lf[l].nc = geom.n[l];
         for (int c = 0; c <= geom.n[l]; ++c) lf[l].cb[c] = geom.b[l][c];
+      }
+      // HOBBIT: when opted in (--opt-in hobbit), build compact Q4_0 (4.5 bpw) shadow blobs for
+      // non-resident high-bit experts (>5 bpw, >= 15% savings, skipping VTQ/FITQ) to cut CPU DRAM BW on tail misses.
+      if (cfg.cpu.hobbit_q4 && !cfg.reproducible && !cfg.tier) {
+        size_t hobbit_cnt = 0;
+        uint64_t hobbit_src_b = 0, hobbit_dst_b = 0;
+        hobbit_shadows.resize(hex.size());
+        for (size_t i = 0; i < hex.size(); ++i) {
+          if (!hex[i].blob) continue;
+          const int l = static_cast<int>(i / static_cast<size_t>(E));
+          if (hobbit::build_q4_shadow_blob(L[l].t_gu, L[l].t_down, hex[i].blob, H, FF, hobbit_shadows[i])) {
+            hex[i].hobbit_q4_blob = hobbit_shadows[i].data();
+            ++hobbit_cnt;
+            hobbit_src_b += static_cast<uint64_t>(L[l].blob);
+            hobbit_dst_b += static_cast<uint64_t>(hobbit_shadows[i].size());
+          }
+        }
+        if (hobbit_cnt > 0) {
+          place_note += std::format("hobbit Q4_0 shadow {} experts ({:.2f} -> {:.2f} GB, -{:.0f}% DRAM BW); ",
+                                    hobbit_cnt, hobbit_src_b / 1e9, hobbit_dst_b / 1e9,
+                                    100.0 * (1.0 - static_cast<double>(hobbit_dst_b) / std::max<double>(1.0, static_cast<double>(hobbit_src_b))));
+        }
       }
       {
 #if defined(__linux__)
@@ -1506,6 +1553,7 @@ namespace vx::offload {
       lane->start();
     } else {
       cfg.cpu.act_q8 = false;
+      cfg.cpu.act_q8_fitq = false;
     }
     if (D.dq && !lane) fail("s3: defer_cpu needs the CPU lane (s3:cpus=...)");
     if (prewarm_on()) {
@@ -1736,15 +1784,32 @@ namespace vx::offload {
     ++pre_redos;
   }
 
-  // Workspace lending: after a prefill run (S4's buffers idle until its next run_begin): open the lent slots and fill them at once with
-  // the prefill's most routed experts that have a RAM copy, so the first decode windows start warm
-  void ws_lend(const std::vector<std::pair<void*, size_t>>& regions, const std::vector<std::pair<int, int>>& hints) {
+  std::vector<std::pair<void*, size_t>> ws_combined_regions() const {
+    std::vector<std::pair<void*, size_t>> out;
+    if (ws_pf_active) out.insert(out.end(), ws_pf_regions.begin(), ws_pf_regions.end());
+    out.insert(out.end(), ws_slot_regions.begin(), ws_slot_regions.end());
+    return out;
+  }
+
+  void ws_open_combined(const std::vector<std::pair<int, int>>& hints) {
     if (cfg.uma_zerocopy || !cfg.ws_lend || ws_open) return;
     if (held > 0) fail("s3: ws_lend under a placement hold");
+    const auto combined = ws_combined_regions();
+    if (combined.empty()) return;
     pre_quiesce();  // add_lent, open_lent, and place_lent require the market to be between windows
     pre_cancel_window();
     if (!pre.live) flush_deferred();  // a live job flushed the deferred rest before its before_launch
-    if (!ws_carved) ws_carve(regions);
+    if (ws_carved && combined != ws_carved_regions) {
+      mk->clear_lent();
+      ws_carved = false;
+      ws_slots = 0;
+      ws_bytes_lent = 0;
+      ws_carved_regions.clear();
+    }
+    if (!ws_carved) {
+      ws_carve(combined);
+      ws_carved_regions = combined;
+    }
     if (!ws_slots) {
       pre_redo_window();
       return;
@@ -1825,6 +1890,54 @@ namespace vx::offload {
     pre_redo_window();  // Re-prepare the cancelled pre-launched window with the lent slots open and populated
   }
 
+  // Workspace lending: after a prefill run (S4's buffers idle until its next run_begin): open the lent slots and fill them at once with
+  // the prefill's most routed experts that have a RAM copy, so the first decode windows start warm
+  void ws_lend(const std::vector<std::pair<void*, size_t>>& regions, const std::vector<std::pair<int, int>>& hints) {
+    if (cfg.uma_zerocopy || !cfg.ws_lend) return;
+    if (!regions.empty()) ws_pf_regions = regions;
+    if (ws_open && ws_pf_active) return;
+    if (ws_open && !ws_pf_active) ws_reclaim();
+    ws_pf_active = true;
+    ws_open_combined(hints);
+  }
+
+  // Dynamic idle-slot VRAM lending (M3): lend idle request-slot GDN/Conv/KV-tail buffers into S3 dynamic
+  // expert slots and safely reclaim/re-carve whenever concurrency grows or shrinks.
+  void ws_set_slot_regions(const std::vector<std::pair<void*, size_t>>& extra_regions, bool allow_open_now) {
+    if (cfg.uma_zerocopy || !cfg.ws_lend || !mk) return;
+    if (extra_regions == ws_slot_regions) {
+      if (allow_open_now && !ws_open && held == 0 && !extra_regions.empty()) ws_open_combined({});
+      return;
+    }
+    uint64_t new_b = 0;
+    for (const auto& r : extra_regions) new_b += static_cast<uint64_t>(r.second);
+    const uint64_t prev_b = ws_slot_bytes_now;
+    if (held > 0) {
+      if (ws_open && !ws_slot_regions.empty()) fail("s3: slot_lend: slot region update under a placement hold");
+      // S4 prefill reclaimed ws_open=false and holds the market while yielded/interleaved: record the updated
+      // slot regions immediately so ws_open_combined() re-carves safely after hold(false) instead of overwriting
+      // newly reclaimed live request GDN/Conv/KV buffers with stale regions.
+      ws_slot_regions = extra_regions;
+      ws_slot_bytes_now = new_b;
+      if (new_b > ws_slot_bytes_peak) ws_slot_bytes_peak = new_b;
+      if (new_b > prev_b) ++ws_slot_lends;
+      else if (new_b < prev_b) ++ws_slot_reclaims;
+      return;
+    }
+    const bool was_open = ws_open;
+    const bool was_pf_active = ws_pf_active;
+    if (ws_open || ws_carved) ws_uncarve();
+    ws_slot_regions = extra_regions;
+    ws_slot_bytes_now = new_b;
+    if (new_b > ws_slot_bytes_peak) ws_slot_bytes_peak = new_b;
+    if (new_b > prev_b) ++ws_slot_lends;
+    else if (new_b < prev_b) ++ws_slot_reclaims;
+    ws_pf_active = was_pf_active;
+    if ((was_open || allow_open_now) && !ws_combined_regions().empty()) {
+      ws_open_combined({});
+    }
+  }
+
   // Runtime static fast-path switch with workspace lending: a stage whose experts all fit in VRAM once the deferred
   // prefill workspace is lent loads in dynamic mode, then switches to the static fast path whenever lent slots hold
   // every remaining expert. Captured CUDA Graphs retain the dynamic kernel nodes, which early-exit while avs_rt_on
@@ -1859,6 +1972,7 @@ namespace vx::offload {
 
   // Workspace reclaim: before a prefill run touches its workspace: no decode kernel, demand pull or g2 copy may still use a lent slot
   void ws_reclaim() {
+    ws_pf_active = false;
     if (!ws_open) {
       wait_async_after();
       return;
@@ -1927,7 +2041,43 @@ namespace vx::offload {
     ws_carved = false;
     ws_slots = 0;
     ws_bytes_lent = 0;
+    ws_carved_regions.clear();
     if (deferred_err) std::rethrow_exception(deferred_err);
+  }
+
+  // S4 Prefill -> S3 dynamic VRAM expert cache reuse.
+  // Feeds the prompt's observed per-layer routing distribution into S3's p_use/p_short and MovingMarket
+  // S3-FIFO/LRFU warmth immediately after prefill so token 0 of decode starts warm on the prompt's domain.
+  void warm_from_prefill(const std::vector<uint64_t>& route_counts) {
+    if (cfg.reproducible || !mk || !sc || route_counts.size() != static_cast<size_t>(NL) * static_cast<size_t>(E)) return;
+    static const bool pf_reuse_on = [] {
+      const char* s = std::getenv("VX_S3_PF_REUSE");
+      return !s || !*s || std::atoi(s) != 0;
+    }();
+    if (!pf_reuse_on) return;
+    const uint32_t ep = mk->last_epoch() + 1u;
+    const bool has_short = p_short.size() >= static_cast<size_t>(NL) * static_cast<size_t>(E);
+    const double blend = 0.40;
+    for (int l = 0; l < NL; ++l) {
+      uint64_t layer_tot = 0;
+      const size_t row_off = static_cast<size_t>(l) * static_cast<size_t>(E);
+      for (int e = 0; e < E; ++e) layer_tot += route_counts[row_off + static_cast<size_t>(e)];
+      if (layer_tot == 0) continue;
+      const double inv_tok = static_cast<double>(NU) / static_cast<double>(layer_tot);
+      const double lu = sc->link_us(l) * sc->exposure(l);
+      for (int e = 0; e < E; ++e) {
+        const size_t i = row_off + static_cast<size_t>(e);
+        const uint64_t cnt = route_counts[i];
+        if (cnt == 0) continue;
+        const double pf_p = std::min(1.0, static_cast<double>(cnt) * inv_tok);
+        const double next_pu = std::max(p_use[i], (1.0 - blend) * p_use[i] + blend * pf_p);
+        p_use[i] = next_pu;
+        if (has_short) p_short[i] = std::max(p_short[i], pf_p);
+        if (pf_p >= 0.15) mk->note_access(l, e, ep);
+        const double eff_p = has_short ? std::max(next_pu, 0.70 * next_pu + 0.30 * p_short[i]) : next_pu;
+        mk->set_value(l, e, eff_p * lu);
+      }
+    }
   }
 
   void upload_full_table() {
@@ -2460,11 +2610,14 @@ namespace vx::offload {
       VX_CK(cudaEventRecord(ev_def[static_cast<size_t>(sl)], def_st));
     }
   }
+  bool can_route_plan() const {
+    return (cfg.a6 & 1) && !cfg.tier && cfg.p1_rank < 0 && !cfg.tail_defer && (!cfg.pf_slots || pf_route_plan);
+  }
   // Fuse bit 1: the engine's route and this plan in one launch (k_route_plan); false = the caller keeps both launches
   bool route_plan(int l, int R, cudaStream_t st, const DeviceView& v, const MoeStage::RouteArgs& ra) {
     // tail_defer: its cell decisions live in k_plan only (not ported to k_route_plan): the two launches
     // Dedicated PF lists are closed, joined and promoted by k_plan; VX_PF_ROUTE_PLAN=1 enables k_route_plan's port.
-    if (!(cfg.a6 & 1) || cfg.tier || cfg.p1_rank >= 0 || cfg.tail_defer || (cfg.pf_slots && !pf_route_plan)) return false;
+    if (!can_route_plan()) return false;
     if (!ra.logits || !ra.sh_logit || !ra.sg || !ra.dims || !ra.chosen || !ra.wts || ra.chosen != v.chosen || ra.wts != v.wts)
       fail("s3: route_plan needs the router logits, the shared gate and the view's chosen / wts buffers");
     if (((cfg.tail_rank >= 0 && cfg.tail_mode != 0) || cfg.tail_depth >= 0) && !v.rows)
@@ -2483,7 +2636,8 @@ namespace vx::offload {
     const auto& dims = *static_cast<const vx::kern::Dims*>(ra.dims);
     // Fuse bit 8: the two-barrier top-k (same bits) where its shape holds: 16 warps, <= 512 experts, <= 16 used
     const int rv2 = (cfg.a6 & 8) && dims.n_expert <= 512 && dims.n_used <= 16 ? 1 : 0;
-    const gpu::RouteK rk{ra.logits, ra.sh_logit, ra.chosen, ra.wts, ra.sg, dims, rv2};
+    const gpu::RouteK rk{ra.logits, ra.sh_logit, ra.chosen, ra.wts, ra.sg, dims, rv2,
+                         ra.sh_logit_mut, ra.shg_w, ra.shg_type, ra.fitq_xq, ra.xq_kind};
     // Select the lean kernel instance (omitting Tree pruning, dynamic pruning rules, drain records, tier gates, and tail_where)
     // whenever none of them is on for this launch
     const bool lean_rest = cfg.union_cap < 0 && !(cfg.mass_k > 0.f) && !(cfg.route_tau > 0.f) && cfg.tail_where == 0 &&

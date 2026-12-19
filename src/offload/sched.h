@@ -93,6 +93,7 @@ struct SchedConfig {
   int pf_max = 4;                  // prefetch slots per layer (cap N, WiSP)
   bool pf_on = true;
   bool pf_no_rent = false;         // StageConfig::pf_slots: a wrong prefetch evicts nothing, the slot gate leaves out the rent
+  double pf_min_prec = 0.20;       // M6.1: minimum EWMA prefetch precision (after warmup) to avoid saturating PCIe with unused copies
   int g2_max = 8;                  // grade-2 refills per window at most
   bool g2_any = false;             // A/B: the g2 budget is g2_max, not what the link moves in the window tail
   double g2_hyst = 1.25;           // a refill must beat its class's rent (value per byte) by this factor
@@ -225,6 +226,7 @@ class Scheduler {
   double join_floor_base_us_ = 35.0, pred_win_base_ms_ = 0.0;
   double pred_win_ms_ = 0.0, ewma_win_ms_ = 0.0;
   double cpu_ewma_us_ = 0.0, pull_ewma_us_ = 0.0, stall_ewma_us_ = 0.0;
+  double cpu_wait_ewma_us_ = 0.0, cpu_items_ewma_ = 1.0;
   uint32_t drift_windows_ = 0, calm_windows_ = 0, replan_cooldown_ = 0;
   uint64_t replan_count_ = 0;
 };

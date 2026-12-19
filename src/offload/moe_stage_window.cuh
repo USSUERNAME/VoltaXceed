@@ -847,7 +847,10 @@
         }
         const double back = (cfg.tier && !cfg.tier->in_ram(i)) ? ssd_lu : 0.0;
         if (has_prior) pu = std::max(pu, pf * p_prior[i]);
-        if (u) last_use[i] = ep1;
+        if (u) {
+          last_use[i] = ep1;
+          mk->note_access(l, e, epoch);
+        }
         if (rec_w && last_use[i] && ep1 - last_use[i] < rec_w) pu = std::max(pu, rec_p);
         mk->set_value(l, e, pu * (lu + back));
       }
@@ -1439,11 +1442,15 @@
     const MarketStats ms = mk->stats();
     s += std::format("\n  market: landings {} promoted {} victims used {} returned {} rent {:.3g} us/B", ms.landings, ms.promotions, ms.victims_used,
                      ms.victims_returned, ms.rent_per_byte);
-    if (cfg.ws_lend)
+    if (cfg.ws_lend) {
       s += std::format("\n  ws_lend: {} lent slots ({:.2f} GB, {}), lends {} reclaims {} (dropped {} copies, {:.1f} ms each), "
                        "fill {} experts {:.2f} GB in {:.2f} s each", ws_slots, ws_bytes_lent / 1e9, ws_open ? "open" : "closed",
                        ws_lends, ws_reclaims, ws_dropped, ws_reclaims ? 1e3 * ws_reclaim_s / static_cast<double>(ws_reclaims) : 0.0,
                        ws_fill_items, ws_fill_bytes / 1e9, ws_lends ? ws_fill_s / static_cast<double>(ws_lends) : 0.0);
+      if (ws_slot_bytes_peak > 0 || ws_slot_lends > 0 || ws_slot_reclaims > 0)
+        s += std::format("\n  slot_lend: peak {:.2f} GB (now {:.2f} GB), lends {} reclaims {}",
+                         ws_slot_bytes_peak / 1e9, ws_slot_bytes_now / 1e9, ws_slot_lends, ws_slot_reclaims);
+    }
     if (cfg.ws_lend && cfg.pre_launch) {
       s += std::format("\n  ws_lend x pre_launch: pre-launched windows cancelled at a reclaim / lend {}, prepared again {}",
                        pre_cancels, pre_redos);
@@ -1479,14 +1486,19 @@
     if (lane) {
       const CpuLaneStats ls = lane->stats();
       bool any_e2_q8_fmt = false;
+      bool any_fitq_q8_fmt = false;
       for (const auto& lb : L) {
         const uint32_t bt = static_cast<uint32_t>(kern::lane::base(static_cast<int>(lb.t_gu)));
         if (e2_q8_gu(bt, cfg.cpu.act_q8_nl3, cfg.cpu.act_q8_b32) && e2_q8_dn(lb.t_down)) {
           any_e2_q8_fmt = true;
-          break;
+        }
+        if (fitq_q8_layer(bt, lb.t_down, H)) {
+          any_fitq_q8_fmt = true;
         }
       }
-      const char* act_str = (cfg.cpu.act_q8 && cpu::is_x86_simd(lane->isa()) && any_e2_q8_fmt) ? "int8" : "fp32";
+      const bool act_i8_on = cpu::is_x86_simd(lane->isa()) &&
+                             ((cfg.cpu.act_q8 && any_e2_q8_fmt) || (cfg.cpu.act_q8_fitq && any_fitq_q8_fmt));
+      const char* act_str = act_i8_on ? "int8" : "fp32";
       s += std::format("\n  {} (act={}): chunks {} skipped {} items summed {} late writes {} busy {:.1f} ms",
                        lane->describe(), act_str, ls.chunks, ls.skipped, ls.items_summed, ls.late_writes, ls.busy_us * 1e-3);
       s += std::format("\n  cpu lane paths: int8 {} R4 {} down copy {} of {} computed", ls.q8_chunks, ls.r4_chunks, ls.cc_chunks, ls.chunks);
@@ -1720,6 +1732,7 @@ void MoeStage::window_begin(cudaStream_t st) { impl_->window_begin(st); }
 void MoeStage::attn_begin(int l, int R, cudaStream_t st, const DeviceView& v) { impl_->attn_begin(l, R, st, v); }
 void MoeStage::ffn_mixed(int l, int R, cudaStream_t st, const DeviceView& v) { impl_->ffn_mixed(l, R, st, v); }
 void MoeStage::plan(int l, int R, cudaStream_t st, const DeviceView& v) { impl_->plan(l, R, st, v); }
+bool MoeStage::can_route_plan() const { return impl_->can_route_plan(); }
 bool MoeStage::route_plan(int l, int R, cudaStream_t st, const DeviceView& v, const RouteArgs& ra) {
   return impl_->route_plan(l, R, st, v, ra);
 }
@@ -1791,6 +1804,15 @@ bool MoeStage::ws_lend_enabled() const { return impl_->cfg.ws_lend; }
 void MoeStage::ws_lend(const std::vector<std::pair<void*, size_t>>& regions, const std::vector<std::pair<int, int>>& hints) {
   impl_->wait_async_after();
   impl_->ws_lend(regions, hints);
+}
+void MoeStage::ws_set_slot_regions(const std::vector<std::pair<void*, size_t>>& regions, bool allow_open_now) {
+  impl_->wait_async_after();
+  impl_->ws_set_slot_regions(regions, allow_open_now);
+}
+uint64_t MoeStage::ws_slot_lent_bytes() const { return impl_->ws_slot_bytes_now; }
+void MoeStage::warm_from_prefill(const std::vector<uint64_t>& route_counts) {
+  impl_->wait_async_after();
+  impl_->warm_from_prefill(route_counts);
 }
 void MoeStage::ws_reclaim() {
   impl_->ws_reclaim();
@@ -1944,6 +1966,7 @@ std::string MoeStage::grow_after_capture() {
   VX_CK(cudaSetDevice(impl_->device));  // a pipeline stage's S2 attach may leave another card current
   return impl_->grow_after_capture();
 }
+void MoeStage::note_dflash2_allocated() { impl_->dflash2_allocated = true; }
 const uint8_t* MoeStage::layer_topk_device() const { return impl_->D.topk; }
 SsdRegime MoeStage::regime() const {
   const auto& s = *impl_;
