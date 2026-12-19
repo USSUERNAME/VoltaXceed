@@ -24,6 +24,7 @@
 #include "core/ggml_types.h"
 #include "gpu/arch_policy.cuh"
 #include "offload/defer_queue.h"
+#include "offload/hobbit.h"
 #include "offload/moe_stage.h"
 #include "offload/loss_policy.h"
 #include "offload/p1_leased_policy.h"
@@ -35,6 +36,8 @@
 #include "quant/nl4.h"  // NL3 (formats 51-53) gate / up dequantization in the GPU fallback
 #include "quant/vtq.h"
 #include "kern/expert_lane_layout.h"  // L4 lane-interleaved gate / up layout support in the GPU fallback
+#include "kern/fitq_common.cuh"       // FitqAct128 + quant_act128_in_reg for fused k_route_plan FITQ x quantization
+#include "kern/vtq_common.cuh"        // VtqAct128 + quant_vtq_act128_in_reg for fused k_route_plan VTQ x quantization
 #include "tier/expert_tier.h"  // S5 prefetch ring layout (s3:ssd_pf)
 #include "tier/ssd_gate.cuh"   // S5 intra-layer async gate (VX_S5_ASYNC_GATE=1)
 
@@ -1077,7 +1080,7 @@ __global__ void __launch_bounds__(512) k_plan(Dev D, const exec::WindowHeader* h
   __shared__ loss::Reason s_reason[kMaxRows * 16];  // one numerical decision per active cell, after pruning/P1
   __shared__ int wsum[16], wsum_ok[16];
   __shared__ int s_free[kMaxItems];
-  __shared__ int s_nfree, s_k, s_area_ok, s_m, s_pfh, s_inplace, s_rows_cpu[kMaxRows], s_duplicate, s_source_ready;
+  __shared__ int s_nfree, s_k, s_area_ok, s_m, s_pfh, s_inplace, s_stage_used, s_rows_cpu[kMaxRows], s_duplicate, s_source_ready;
   __shared__ int s_ndf;                   // tail-only experts this layer hands to the defer stream
   __shared__ int8_t s_inl[512];           // 1 = the expert's deferred cells are computed in this layer (s_ptr / CPU item)
   __shared__ int8_t s_dsk[512];           // 1 = the expert's tail cells keep the skip (smallest tail rank >= tdef_skip)
@@ -1124,7 +1127,7 @@ __global__ void __launch_bounds__(512) k_plan(Dev D, const exec::WindowHeader* h
   }
   if (e < kMaxRows) s_rows_cpu[e] = 0;
   if (e < 16) fetched[e] = 0u;
-  if (e == 0) s_pfh = 0, s_inplace = 0, s_ndf = 0;
+  if (e == 0) s_pfh = 0, s_inplace = 0, s_stage_used = 0, s_ndf = 0;
   if (e == 0) {
     s_pfn = 0;
     if (D.pf_slots) {  // close the layer's prefetch list: a select that has not started issues nothing, one writing finishes
@@ -1519,6 +1522,7 @@ __global__ void __launch_bounds__(512) k_plan(Dev D, const exec::WindowHeader* h
       it->pub = P;
       D.items[a * kMaxItems + j] = ItemDev{e, ncl[e]};
       exec::WorkRow* wr = D.hv.rows(a, j);
+      bool all_low4 = (ncl[e] > 0);
       for (int q = 0; q < ncl[e]; ++q) {
         const int c = mycl[q];
         exec::WorkRow r;
@@ -1527,12 +1531,16 @@ __global__ void __launch_bounds__(512) k_plan(Dev D, const exec::WindowHeader* h
         r.reserved = 0;
         r.weight = wts[c];
         wr[q] = r;
+        if (all_low4 && hobbit::pick_tier(wts + static_cast<size_t>(r.row) * NU, NU, r.rank) == hobbit::PrecisionTier::Full) {
+          all_low4 = false;
+        }
         cell_ptr[c] = 0ull;
         D.cell_item[c] = static_cast<int16_t>(j);
         D.cell_krow[c] = static_cast<int16_t>(q);
         s_rows_cpu[r.row] = 1;
         if (D.flags->count_sums) D.exp_cnt[l * D.MR * NU + c] = 1u;
       }
+      it->flags = all_low4 ? kItemFlagHobbitLow4 : 0u;
       for (int ch = 0; ch < NC; ++ch) {
         exec::WorkDesc* d = D.hv.desc(a, j, ch);
         d->kind = exec::WorkKind::ExpertCompute;
@@ -1558,54 +1566,66 @@ __global__ void __launch_bounds__(512) k_plan(Dev D, const exec::WindowHeader* h
       D.hv.hdr(a)->slot[ce] = static_cast<uint8_t>(j);
       s_cpu[e] = 1;
       s_ptr[e] = 0ull;
-    } else {
-      // demand pull (grade 0): into a victim slot of the layer's class (promoted at the window end), else a staging
-      // slot, else (more misses than slots: Tree windows, R2 (i)) read in place from pinned RAM - correct, slow, counted
-      const int jl = mi - min(ce, k);  // rank among the misses that go to the link
-      const uint64_t hsrc = ssd_pend ? 0ull : D.host_ptr[static_cast<int64_t>(l) * E + e];
-      uint64_t dst = 0;
-      int li = -1;
-      const int c = D.cls_of_layer[l];
-      const bool ip = D.flags->in_place != 0;
-      if ((hsrc || ssd_pend) && !pending && !ip && !D.no_demand_land) {
-        const int top = pop_victim_atomic(&D.vic_top[c]);
-        if (top >= 0) {
-          dst = D.vic_ptr[c * kMaxVic + top];
-          li = atomicAdd(&D.land_n[l], 1);
-          if (li < kMaxLand) {
-            LandEntry le;
-            le.expert = e;
-            le.cls = static_cast<int16_t>(c);
-            le.kind = 0;
-            le.slot = D.vic_slot[c * kMaxVic + top];
-            le.flag = ep;  // the pull runs before the experts on this stream
-            le.ptr = dst;
-            le.layer = l;
-            le.pad = 0;
-            D.land[l * kMaxLand + li] = le;
-          } else {
-            atomicSub(&D.land_n[l], 1);  // log full: keep the bytes, do not promote (slot was popped -> lost this window)
-            li = -1;
+    }
+  }
+  if (s_m > 0) {
+    // Demand pull (grade 0): 2-phase allocation prioritizes multi-row experts (ncl[e] >= 2) into VRAM victims/staging
+    // before single-row misses so speculative verify overflow never amplifies zero-copy PCIe reads 2-4x, and tracks
+    // staging slot consumption independently via s_stage_used so victim landings never waste staging slots.
+    // Uniform fast-path: skip the entire demand-pull loop and extra barrier when s_m == 0 (all-VRAM hits).
+    (void)mi;
+    const bool link_miss = miss && !(cpu_ok && ce < k);
+    for (int pass = 0; pass < 2; ++pass) {
+      if (link_miss && ((pass == 0) ? (ncl[e] >= 2) : (ncl[e] < 2))) {
+        const uint64_t hsrc = ssd_pend ? 0ull : D.host_ptr[static_cast<int64_t>(l) * E + e];
+        uint64_t dst = 0;
+        int li = -1;
+        const int c = D.cls_of_layer[l];
+        const bool ip = D.flags->in_place != 0;
+        if ((hsrc || ssd_pend) && !pending && !ip && !D.no_demand_land) {
+          const int top = pop_victim_atomic(&D.vic_top[c]);
+          if (top >= 0) {
+            dst = D.vic_ptr[c * kMaxVic + top];
+            li = atomicAdd(&D.land_n[l], 1);
+            if (li < kMaxLand) {
+              LandEntry le;
+              le.expert = e;
+              le.cls = static_cast<int16_t>(c);
+              le.kind = 0;
+              le.slot = D.vic_slot[c * kMaxVic + top];
+              le.flag = ep;  // the pull runs before the experts on this stream
+              le.ptr = dst;
+              le.layer = l;
+              le.pad = 0;
+              D.land[l * kMaxLand + li] = le;
+            } else {
+              atomicSub(&D.land_n[l], 1);  // log full: keep the bytes, do not promote (slot was popped -> lost this window)
+              li = -1;
+            }
           }
         }
+        if ((hsrc || ssd_pend) && !dst && !ip) {
+          const int st_idx = atomicAdd(&s_stage_used, 1);
+          if (st_idx < D.n_stage) dst = D.staging + static_cast<uint64_t>(st_idx) * D.slot_bytes;
+        }
+        if (dst) {
+          const int pj = atomicAdd(D.n_pulls, 1);
+          PullJob pjb;
+          pjb.src = hsrc;
+          pjb.dst = dst;
+          pjb.bytes = D.blob[l];
+          pjb.land = li;
+          pjb.layer = l;
+          pjb.expert = e;
+          D.pulls[pj] = pjb;
+          s_pl[e] = 1;
+        } else {
+          dst = hsrc;
+          if (hsrc) atomicAdd(&s_inplace, 1);
+        }
+        s_ptr[e] = dst;
       }
-      if ((hsrc || ssd_pend) && !dst && jl < D.n_stage && !ip) dst = D.staging + static_cast<uint64_t>(jl) * D.slot_bytes;
-      if (dst) {
-        const int pj = atomicAdd(D.n_pulls, 1);
-        PullJob pjb;
-        pjb.src = hsrc;
-        pjb.dst = dst;
-        pjb.bytes = D.blob[l];
-        pjb.land = li;
-        pjb.layer = l;
-        pjb.expert = e;
-        D.pulls[pj] = pjb;
-        s_pl[e] = 1;
-      } else {
-        dst = hsrc;
-        if (hsrc) atomicAdd(&s_inplace, 1);
-      }
-      s_ptr[e] = dst;
+      if (pass == 0) __syncthreads();
     }
   }
   if (dfetch) {  // a defer slot (copied on the defer stream after this plan), else read in place by the defer stream
@@ -1720,8 +1740,12 @@ __global__ void __launch_bounds__(512) k_plan(Dev D, const exec::WindowHeader* h
       const uint32_t tg = D.dq_ctag[qb + c];
       DqSlot* q = D.dq + s;
       volatile DqSlot* vq = q;
+      const int row = c / NU;
+      const int rank = c % NU;
+      const auto hob_tier = hobbit::pick_tier(wts + static_cast<size_t>(row) * NU, NU, rank);
       vq->layer = l, vq->expert = chosen[c], vq->nch = NC;
       vq->cancel = 0u, vq->done = 0u;
+      vq->flags = (hob_tier != hobbit::PrecisionTier::Full) ? static_cast<uint32_t>(kItemFlagHobbitLow4) : 0u;
       vq->agg = static_cast<uint64_t>(tg) << 32;
       vq->fin = static_cast<uint64_t>(tg) << 32;
       __threadfence_system();
@@ -1814,6 +1838,11 @@ struct RouteK {
   float* sg;
   vx::kern::Dims d;
   int v2;  // Fuse bit 8: vx::kern::moe_route_row_v2 (same bits, 2 block barriers); the host sets it only when it applies
+  float* sh_logit_mut;
+  const uint8_t* shg_w;
+  int shg_type;
+  void* fitq_xq;
+  int xq_kind;  // 0 = none, 1 = FITQ FitqAct128 (1xR_128), 2 = VTQ VtqAct128 (2xR_64 quadpair)
 };
 // a6 bit 16: out-of-line miss-aware Tree pruning helper invoked by the lean route+plan kernel when a prune view is attached,
 // out of line (it runs only when prune_n > 0, an `@lambda` policy): the same rule on the cells in shared memory, the
@@ -1901,23 +1930,90 @@ __global__ void __launch_bounds__(512) k_route_plan(Dev D, const exec::WindowHea
   __shared__ uint32_t s_lf[kMaxLand];
   __shared__ int wsum[16], wsum_ok[16];
   __shared__ int s_free[kMaxItems];
-  __shared__ int s_nfree, s_k, s_area_ok, s_m, s_pfh, s_inplace, s_rows_cpu[kMaxRows], s_duplicate, s_source_ready;
+  __shared__ int s_nfree, s_k, s_area_ok, s_m, s_pfh, s_inplace, s_stage_used, s_rows_cpu[kMaxRows], s_duplicate, s_source_ready;
   __shared__ int s_nland, s_force, s_ipf, s_cs, s_topk, s_nc, s_last;
   __shared__ LandEntry s_pfl[kMaxPf];
   __shared__ int s_pfn;
   __shared__ uint32_t s_ep;
   __shared__ unsigned int fetched[16];
   __shared__ uint32_t s_hist[16];  // cells per loss::Reason (the policy counters: one shared add per cell)
+  __shared__ float s_shg_red[16];
   const unsigned long long tr0 = gtime();
   const int e = threadIdx.x, lane = e & 31, w = e >> 5;
+  const int r_blk = static_cast<int>(blockIdx.x);
+  const int R = hdr->n_rows;
+  // M5.1a: Optional inline 1xH shared-gate dot product (F32 / F16 / BF16) across all 512 threads (16 warps),
+  // eliminating a separate 1-row gemv(shg) kernel launch on every S3 MoE layer.
+  if (rk.shg_w && r_blk < R) {
+    const int n4 = rk.d.H >> 2;
+    const float4* xr4 = reinterpret_cast<const float4*>(mixed + static_cast<int64_t>(r_blk) * rk.d.H);
+    float dot = 0.f;
+    if (rk.shg_type == vx::kern::T_F32) {
+      const float4* wr4 = reinterpret_cast<const float4*>(rk.shg_w);
+      for (int k4 = e; k4 < n4; k4 += 512) {
+        const float4 w4 = __ldg(wr4 + k4);
+        const float4 xv = __ldg(xr4 + k4);
+        dot = fmaf(w4.x, xv.x, fmaf(w4.y, xv.y, fmaf(w4.z, xv.z, fmaf(w4.w, xv.w, dot))));
+      }
+    } else if (rk.shg_type == vx::kern::T_F16) {
+      const uint2* wr2 = reinterpret_cast<const uint2*>(rk.shg_w);
+      for (int k4 = e; k4 < n4; k4 += 512) {
+        const uint2 wh = __ldg(wr2 + k4);
+        const float4 xv = __ldg(xr4 + k4);
+        dot = fmaf(vx::kern::f16f(wh.x & 0xffffu), xv.x, dot);
+        dot = fmaf(vx::kern::f16f(wh.x >> 16), xv.y, dot);
+        dot = fmaf(vx::kern::f16f(wh.y & 0xffffu), xv.z, dot);
+        dot = fmaf(vx::kern::f16f(wh.y >> 16), xv.w, dot);
+      }
+    } else {
+      const uint2* wr2 = reinterpret_cast<const uint2*>(rk.shg_w);
+      for (int k4 = e; k4 < n4; k4 += 512) {
+        const uint2 wb = __ldg(wr2 + k4);
+        const float4 xv = __ldg(xr4 + k4);
+        dot = fmaf(__uint_as_float(wb.x << 16), xv.x, dot);
+        dot = fmaf(__uint_as_float(wb.x & 0xffff0000u), xv.y, dot);
+        dot = fmaf(__uint_as_float(wb.y << 16), xv.z, dot);
+        dot = fmaf(__uint_as_float(wb.y & 0xffff0000u), xv.w, dot);
+      }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+    if (lane == 0) s_shg_red[w] = dot;
+    __syncthreads();
+    if (w == 0) {
+      float s = (lane < 16) ? s_shg_red[lane] : 0.f;
+#pragma unroll
+      for (int o = 8; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+      if (lane == 0) rk.sh_logit_mut[r_blk] = s;
+    }
+    __syncthreads();
+  }
   // the plan's VRAM entry of expert e, read before the route (the table changes only in the window-begin kernel)
   const uint64_t vres = (e < D.E) ? D.vram_ptr[static_cast<int64_t>(l) * D.E + e] : 0ull;
   if (rk.v2)
-    vx::kern::moe_route_row_v2(hdr, rk.logits, rk.sh_logit, rk.d, rk.chosen, rk.wts, rk.sg, static_cast<int>(blockIdx.x));
+    vx::kern::moe_route_row_v2(hdr, rk.logits, rk.sh_logit, rk.d, rk.chosen, rk.wts, rk.sg, r_blk);
   else
-    vx::kern::moe_route_row(hdr, rk.logits, rk.sh_logit, rk.d, rk.chosen, rk.wts, rk.sg, static_cast<int>(blockIdx.x));
-  const int R = hdr->n_rows;
-  if (static_cast<int>(blockIdx.x) >= R) return;
+    vx::kern::moe_route_row(hdr, rk.logits, rk.sh_logit, rk.d, rk.chosen, rk.wts, rk.sg, r_blk);
+  if (r_blk >= R) return;
+  // M5.1b: Optional inline 16-warp Act128 quantization of mixed[r_blk] (shared read-only by both c.st and pull_st
+  // hc3 launches). Strictly separates FITQ (FitqAct128, 1xR_128) and Volta VTQ (VtqAct128, 2xR_64 quadpair)!
+  if (rk.fitq_xq && rk.xq_kind == 1) {
+    const int nb = rk.d.H >> 7;
+    const float* xr = mixed + static_cast<int64_t>(r_blk) * rk.d.H;
+    auto* dst = reinterpret_cast<vx::kern::fitq_k::FitqAct128*>(rk.fitq_xq) + static_cast<int64_t>(r_blk) * nb;
+    for (int b = w; b < nb; b += 16) {
+      const float4 xv = __ldg(reinterpret_cast<const float4*>(xr + b * 128 + lane * 4));
+      vx::kern::fitq_k::quant_act128_in_reg(xv.x, xv.y, xv.z, xv.w, lane, dst + b);
+    }
+  } else if (rk.fitq_xq && rk.xq_kind == 2) {
+    const int nb = rk.d.H >> 7;
+    const float* xr = mixed + static_cast<int64_t>(r_blk) * rk.d.H;
+    auto* dst = reinterpret_cast<vx::kern::vtq_k::VtqAct128*>(rk.fitq_xq) + static_cast<int64_t>(r_blk) * nb;
+    for (int b = w; b < nb; b += 16) {
+      const float4 xv = __ldg(reinterpret_cast<const float4*>(xr + b * 128 + lane * 4));
+      vx::kern::vtq_k::quant_vtq_act128_in_reg(xv.x, xv.y, xv.z, xv.w, lane, dst + b);
+    }
+  }
   if ((D.all_vram_static || avs_rt_on(D)) && (!tp.n || *tp.n == 0)) {
     const int r = static_cast<int>(blockIdx.x);
     const int e = static_cast<int>(threadIdx.x);
@@ -2051,7 +2147,7 @@ __global__ void __launch_bounds__(512) k_route_plan(Dev D, const exec::WindowHea
     s_cs = D.flags->count_sums;
     s_topk = D.topk ? D.topk[l] : -1;
     s_nland = min(D.land_n[l], kMaxLand);
-    s_pfh = 0, s_inplace = 0;
+    s_pfh = 0, s_inplace = 0, s_stage_used = 0;
     s_pfn = 0;
     if (D.pf_slots) {
       const int was = atomicCAS(&D.pfl_open[l], 0, 2);
@@ -2455,6 +2551,7 @@ __global__ void __launch_bounds__(512) k_route_plan(Dev D, const exec::WindowHea
       exec::WorkRow* wr = D.hv.rows(a, j);
       // (F7 v3 tried `#pragma unroll 1` here and on the descriptor loop: the mapped-memory stores then left more slowly
       // and the system fence of the next phase waited for them - misses + cells+x 21.0 -> 24.5 us per CPU layer, 82)
+      bool all_low4 = (n_e > 0);
       for (int q = 0; q < n_e; ++q) {
         const int c = mycl[q];
         exec::WorkRow r;
@@ -2463,12 +2560,16 @@ __global__ void __launch_bounds__(512) k_route_plan(Dev D, const exec::WindowHea
         r.reserved = 0;
         r.weight = s_wt[c];
         wr[q] = r;
+        if (all_low4 && hobbit::pick_tier(s_wt + static_cast<size_t>(r.row) * NU, NU, r.rank) == hobbit::PrecisionTier::Full) {
+          all_low4 = false;
+        }
         cell_ptr[c] = 0ull;
         D.cell_item[c] = static_cast<int16_t>(j);
         D.cell_krow[c] = static_cast<int16_t>(q);
         s_rows_cpu[r.row] = 1;
         if (s_cs) D.exp_cnt[l * D.MR * NU + c] = 1u;
       }
+      it->flags = all_low4 ? kItemFlagHobbitLow4 : 0u;
       for (int ch = 0; ch < NC; ++ch) {
         exec::WorkDesc* d = D.hv.desc(a, j, ch);
         d->kind = exec::WorkKind::ExpertCompute;
@@ -2494,53 +2595,65 @@ __global__ void __launch_bounds__(512) k_route_plan(Dev D, const exec::WindowHea
       D.hv.hdr(a)->slot[ce] = static_cast<uint8_t>(j);
       s_cpu[e] = 1;
       s_ptr[e] = 0ull;
-    } else {
-      // demand pull (grade 0): k_plan's victim / staging / in-place order
-      const int jl = mi - min(ce, k);
-      const uint64_t hsrc = D.host_ptr[static_cast<int64_t>(l) * E + e];
-      uint64_t dst = 0;
-      int li = -1;
-      const int c = D.cls_of_layer[l];
-      const bool ip = s_ipf != 0;
-      if (hsrc && !pending && !ip && !D.no_demand_land) {
-        const int top = pop_victim_atomic(&D.vic_top[c]);
-        if (top >= 0) {
-          dst = D.vic_ptr[c * kMaxVic + top];
-          li = atomicAdd(&D.land_n[l], 1);
-          if (li < kMaxLand) {
-            LandEntry le;
-            le.expert = e;
-            le.cls = static_cast<int16_t>(c);
-            le.kind = 0;
-            le.slot = D.vic_slot[c * kMaxVic + top];
-            le.flag = ep;
-            le.ptr = dst;
-            le.layer = l;
-            le.pad = 0;
-            D.land[l * kMaxLand + li] = le;
-          } else {
-            atomicSub(&D.land_n[l], 1);
-            li = -1;
+    }
+  }
+  if (s_m > 0) {
+    // Demand pull (grade 0): 2-phase allocation prioritizes multi-row experts (n_e >= 2) into VRAM victims/staging
+    // before single-row misses, and tracks staging slots independently via s_stage_used.
+    // Uniform fast-path: skip the entire demand-pull loop and extra barrier when s_m == 0 (all-VRAM hits).
+    (void)mi;
+    const bool link_miss = miss && !(cpu_ok && ce < k);
+    for (int pass = 0; pass < 2; ++pass) {
+      if (link_miss && ((pass == 0) ? (n_e >= 2) : (n_e < 2))) {
+        const uint64_t hsrc = D.host_ptr[static_cast<int64_t>(l) * E + e];
+        uint64_t dst = 0;
+        int li = -1;
+        const int c = D.cls_of_layer[l];
+        const bool ip = s_ipf != 0;
+        if (hsrc && !pending && !ip && !D.no_demand_land) {
+          const int top = pop_victim_atomic(&D.vic_top[c]);
+          if (top >= 0) {
+            dst = D.vic_ptr[c * kMaxVic + top];
+            li = atomicAdd(&D.land_n[l], 1);
+            if (li < kMaxLand) {
+              LandEntry le;
+              le.expert = e;
+              le.cls = static_cast<int16_t>(c);
+              le.kind = 0;
+              le.slot = D.vic_slot[c * kMaxVic + top];
+              le.flag = ep;
+              le.ptr = dst;
+              le.layer = l;
+              le.pad = 0;
+              D.land[l * kMaxLand + li] = le;
+            } else {
+              atomicSub(&D.land_n[l], 1);
+              li = -1;
+            }
           }
         }
+        if (hsrc && !dst && !ip) {
+          const int st_idx = atomicAdd(&s_stage_used, 1);
+          if (st_idx < D.n_stage) dst = D.staging + static_cast<uint64_t>(st_idx) * D.slot_bytes;
+        }
+        if (dst) {
+          const int pj = atomicAdd(D.n_pulls, 1);
+          PullJob pjb;
+          pjb.src = hsrc;
+          pjb.dst = dst;
+          pjb.bytes = D.blob[l];
+          pjb.land = li;
+          pjb.layer = l;
+          pjb.expert = e;
+          D.pulls[pj] = pjb;
+          s_pl[e] = 1;
+        } else {
+          dst = hsrc;
+          if (hsrc) atomicAdd(&s_inplace, 1);
+        }
+        s_ptr[e] = dst;
       }
-      if (hsrc && !dst && jl < D.n_stage && !ip) dst = D.staging + static_cast<uint64_t>(jl) * D.slot_bytes;
-      if (dst) {
-        const int pj = atomicAdd(D.n_pulls, 1);
-        PullJob pjb;
-        pjb.src = hsrc;
-        pjb.dst = dst;
-        pjb.bytes = D.blob[l];
-        pjb.land = li;
-        pjb.layer = l;
-        pjb.expert = e;
-        D.pulls[pj] = pjb;
-        s_pl[e] = 1;
-      } else {
-        dst = hsrc;
-        if (hsrc) atomicAdd(&s_inplace, 1);
-      }
-      s_ptr[e] = dst;
+      if (pass == 0) __syncthreads();
     }
   }
   __syncthreads();

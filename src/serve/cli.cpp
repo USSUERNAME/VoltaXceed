@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <iterator>
 #include <map>
@@ -48,12 +49,16 @@ extern char** environ;
 #include "gguf/gguf.h"
 #include "gpu/engine.h"
 #include "kern/registry.h"
+#include "lora/lora.h"
 #include "core/kv_mode.h"
 #include "model/qwen4exp.h"
 #include "platform/platform.h"
 #include "platform/ram_probe.h"
 #include "plan/hw_profile.h"
 #include "plan/ledger.h"
+#include "plan/vram_budget.h"
+#include "plan/vram_plan_cli.h"
+#include "spec/drafter_file.h"
 #include "probe/probe.h"
 #include "serve/chat_template.h"
 #include "serve/grammar.h"
@@ -64,6 +69,7 @@ extern char** environ;
 #include "serve/selection_opts.h"
 #include "serve/sha256.h"
 #include "serve/tokenizer.h"
+#include "spec/lang_guard.h"
 #include "spec/prose.h"
 
 namespace vx::serve {
@@ -163,12 +169,12 @@ void parse_cpu_list(const std::string& cs, const char* flag, std::vector<int>& o
 }
 
 const std::set<std::string> kFlags = {
-    "remeasure", "no-reuse", "no-think", "yes", "check", "check-invariance", "no-gpu",
+    "remeasure", "no-reuse", "no-async-overlap", "no-think", "yes", "check", "check-invariance", "no-gpu",
     "show-reasoning", "no-share", "json", "probe", "no-probe", "stream", "verbose", "no-mem", "no-link",
-    "ignore-driver", "notice", "no-drafter", "raw", "think", "each-item", "list", "all", "help"};
+    "ignore-driver", "notice", "raw", "think", "each-item", "list", "all", "help"};
 
 const std::set<std::string> kBooleanOr01Flags = {
-    "verify", "reproducible", "no-prefill", "allow-hdd", "snapshots-off", "ple-map", "ple-direct",
+    "verify", "reproducible", "no-prefill", "no-drafter", "allow-hdd", "snapshots-off", "ple-map", "ple-direct",
     "main-head", "mtp-attn-c16", "mtp-in-fuse", "mtp-miss-skip", "topk-mapped", "qsa-short",
     "qsa-long", "after-late", "commit-sync", "s3-prune", "commit-pass0", "dsampler", "no-relax",
     "no-hf-token", "allow-custom-manifest-hashes", "pf-lastdead"};
@@ -179,14 +185,15 @@ const std::set<std::string> kValueOpts = {
     "mock-prefill-ms", "mock-eos-after", "mock-lanes", "mock-miss-ms", "mock-kv-pages", "stages", "device",
     "replicas", "parallel", "n", "concurrency", "max-active", "max-queue", "queue-timeout-s", "ram-guard-gb",
     "repeat-stop", "max-think-tokens", "mix", "decode-gap-ms", "chunk-min", "chunk-max", "debug-prefill-path",
-    "min-reuse", "snapshots", "park", "idle-sleep", "draft", "draft-conf", "depth-rule", "debug-stagger",
-    "model-id", "default-max-tokens", "temperature", "top-p", "top-k", "min-p", "repeat-penalty", "dry-multiplier", "kv", "mode", "disable",
+    "min-reuse", "snapshots", "park", "idle-sleep", "prefix-cache-dir", "prefix-cache-ram", "prefix-cache-max-gb",
+    "lora", "draft", "draft-conf", "depth-rule", "debug-stagger",
+    "model-id", "default-max-tokens", "temperature", "top-p", "top-k", "min-p", "top-nsigma", "xtc-probability", "xtc-threshold", "repeat-penalty", "dry-multiplier", "kv", "mode", "disable",
     "opt-in", "track-off", "track-opt", "prefill-ws-mb", "expert-vram-gb", "expert-ram-gb", "vram-margin-gb",
     "ple-cache-gb", "ple-qd", "popularity", "pull-ctas", "load-threads", "load-cpus", "cpus", "link-bw-gbs",
     "host-bw-gbs", "hbm-bw-gbs", "stage-load-gap", "stage-stop-gap", "stage-link", "stage-cpus",
     "stage-load-cpus", "stage-expert-vram-gb", "stage-expert-ram-gb", "split", "drafter", "draft-vocab",
     "draft-pph", "mtp-norm", "draft-topk", "prune", "gdn-fork", "qsa-fork", "shared-fork", "qsa-fold",
-    "mtp-resident", "ple-ahead", "batch-adapt", "fuse-chain", "lang-guard", "lang-profile", "ban-mask", "arm", "host", "port", "api-key",
+    "mtp-resident", "ple-ahead", "batch-adapt", "fuse-chain", "lang-guard", "lang-profile", "ban-mask", "ko-en-penalty", "arm", "host", "port", "api-key",
     "cors-allow-origin", "threads", "access-log", "port-file", "url", "system", "max-tokens", "set", "relax",
     "relax-prose", "route-tau", "pf-far-topk", "pf-far-near", "seed", "item-idx", "reps", "cancel-after", "turns",
     "turns-items", "out", "python", "conns", "tool", "dir", "rev", "ram", "mtp-gb", "bw-cpu", "cards", "what-if",
@@ -218,26 +225,36 @@ Args parse(int argc, char** argv, int from) {
           else fail("--{}: invalid boolean value '{}' (expected 1|0|true|false|on|off)", key, *eq_val);
         }
       } else if (kBooleanOr01Flags.count(key)) {
+        auto set_bool01 = [&](const std::string& v) {
+          if (key == "no-drafter" && v == "0") a.opt.erase(key);
+          else a.opt[key] = v;
+        };
         if (eq_val.has_value()) {
-          if (auto nb = vx::cli::norm_bool01(*eq_val)) a.opt[key] = *nb;
+          if (auto nb = vx::cli::norm_bool01(*eq_val)) set_bool01(*nb);
           else fail("--{}: invalid boolean value '{}' (expected 1|0|true|false|on|off)", key, *eq_val);
         } else if (k + 1 < argc) {
           if (auto nb = vx::cli::norm_bool01(argv[k + 1])) {
-            a.opt[key] = *nb;
+            set_bool01(*nb);
             ++k;
           } else {
-            a.opt[key] = "1";
+            set_bool01("1");
           }
         } else {
-          a.opt[key] = "1";
+          set_bool01("1");
         }
       } else if (kValueOpts.count(key)) {
+        std::string val;
         if (eq_val.has_value()) {
-          a.opt[key] = *eq_val;
+          val = *eq_val;
         } else if (k + 1 < argc && std::string_view(argv[k + 1]).rfind("--", 0) != 0) {
-          a.opt[key] = argv[++k];
+          val = argv[++k];
         } else {
           fail("--{} needs a value", key);
+        }
+        if (key == "lora" && a.opt.count(key) && !a.opt[key].empty()) {
+          a.opt[key] += "," + val;
+        } else {
+          a.opt[key] = std::move(val);
         }
       } else {
         fail("unknown option --{}", key);
@@ -246,6 +263,7 @@ Args parse(int argc, char** argv, int from) {
       a.pos.push_back(s);
     }
   }
+  plan::normalize_cli_gpu_selection_opts(a.opt);
   return a;
 }
 
@@ -254,19 +272,17 @@ kern::Selection parse_selection(const Args& a) {
 }
 
 bool cli_prefill_allowed(const Args& a) {
-  if (a.get("no-prefill", "0") != "0") return false;
-  const auto off = cli::parse_track_off_csv(a.get("track-off", "none"));
-  return std::find(off.begin(), off.end(), "s4") == off.end();
+  return plan::prefill_allowed_from_flags(a.get("no-prefill", "0") != "0", a.get("track-off", "none"));
 }
 
-KvMode resolve_cli_kv_mode(const Args& a, std::string_view mode_str) {
+plan::ResolvedCliKv resolve_cli_kv(const Args& a, std::string_view mode_str) {
   std::optional<KvMode> explicit_kv;
   if (a.has("kv")) {
     const std::string kv_str = a.get("kv");
     if (!kv_str.empty() && kv_str != "auto") {
       explicit_kv = parse_kv_mode(kv_str);
       if (!explicit_kv.has_value()) {
-        fail("--kv {}: expected f16, k32, f32, i8, or auto", kv_str);
+        fail("--kv {}: expected f16, k32, f32, k16v8, i8, k8v4, q4, or auto", kv_str);
       }
     }
   }
@@ -280,13 +296,11 @@ KvMode resolve_cli_kv_mode(const Args& a, std::string_view mode_str) {
     const std::string dis = a.get("disable");
     if (dis != "none") sel.disable = kern::split_selection_csv(dis, "--disable");
   }
-  if (!explicit_kv.has_value() && sel.mode != kern::Mode::Exact) {
-    const bool has_kv_opt = (sel.has_opt_in("kv_int8") && !sel.has_disable("kv_int8")) ||
-                            (sel.has_opt_in("kv_k32") && !sel.has_disable("kv_k32"));
-    const bool dis_fp16 = sel.has_disable("kv_fp16");
-    if (!has_kv_opt && dis_fp16) explicit_kv = KvMode::F32;
-  }
-  return gpu::resolve_kv_mode(sel, explicit_kv);
+  return plan::resolve_cli_kv_policy(sel, explicit_kv, explicit_kv.has_value());
+}
+
+KvMode resolve_cli_kv_mode(const Args& a, std::string_view mode_str) {
+  return resolve_cli_kv(a, mode_str).mode;
 }
 
 int resolve_gpu_index(const std::string& raw, const std::vector<probe::GpuInfo>& gpus) {
@@ -329,96 +343,34 @@ int resolve_gpu_index(const std::string& raw, const std::vector<probe::GpuInfo>&
   return -1;
 }
 
-template <typename ProbeRes>
-int resolve_cli_dev_id(const ProbeRes& inv, const std::string& tok) {
-  if constexpr (requires { resolve_device_id(tok, inv.gpus); }) {
-    return resolve_device_id(tok, inv.gpus);
-  } else if constexpr (requires { resolve_device_id(inv.gpus, tok); }) {
-    return resolve_device_id(inv.gpus, tok);
-  } else if constexpr (requires { resolve_device_id(inv, tok); }) {
-    return resolve_device_id(inv, tok);
-  } else if constexpr (requires { resolve_device_id(tok, inv); }) {
-    return resolve_device_id(tok, inv);
-  } else {
-    const int id = resolve_gpu_index(tok, inv.gpus);
-    if (id < 0) fail("unknown GPU specifier '{}' in --device/--stages", tok);
-    return id;
-  }
-}
-
 std::string strip_stage_layers_suffix(std::string tok) {
-  while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t')) tok.erase(tok.begin());
-  while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t')) tok.pop_back();
-  const size_t c1 = tok.find(':');
-  if (c1 != std::string::npos && tok.find(':', c1 + 1) == std::string::npos && tok.find('.', c1 + 1) == std::string::npos) {
-    tok.erase(c1);
-  }
-  return tok;
+  return plan::split_stage_token(tok).dev_tok;
 }
 
 std::vector<int> resolve_cli_probe_devices(const Args& a, const GpuHooks* gpu) {
   if (a.has("no-gpu")) return {};
-  auto trim_ws = [](std::string s) {
+  if (!a.has("stages") && !a.has("device")) return {};
+  if (!gpu || !gpu->probe_gpus) return {};
+  const std::string st_s = a.get("stages", "");
+  const std::string dv_s = a.get("device", "");
+  const auto trim_low = [](std::string s) {
     while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.erase(s.begin());
     while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back();
+    for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     return s;
   };
-  std::vector<std::string> toks;
-  if (a.has("stages")) {
-    const std::string st = trim_ws(a.get("stages"));
-    if (st.empty() || st == "auto") return {};
-    size_t p = 0;
-    while (p < st.size()) {
-      size_t q = st.find_first_of(",;", p);
-      if (q == std::string::npos) q = st.size();
-      std::string part = strip_stage_layers_suffix(st.substr(p, q - p));
-      if (!part.empty()) toks.push_back(std::move(part));
-      p = q + 1;
-    }
-  } else if (a.has("device")) {
-    const std::string dv = trim_ws(a.get("device"));
-    if (dv.empty() || dv == "auto") return {};
-    toks.push_back(dv);
-  } else {
-    return {};
-  }
-  if (toks.empty()) return {};
-  auto is_nonneg_int = [](const std::string& s) {
-    if (s.empty()) return false;
-    for (char ch : s)
-      if (ch < '0' || ch > '9') return false;
-    return true;
-  };
-  bool need_inventory = false;
-  for (const auto& t : toks) {
-    if (!is_nonneg_int(t)) {
-      need_inventory = true;
-      break;
-    }
-  }
-  std::optional<probe::Result> inv;
-  if (need_inventory) {
-    if (!gpu || !gpu->probe_gpus) return {};
-    inv.emplace();
-    probe::Options inv_o;
-    inv_o.measure_memory = false;
-    inv_o.measure_links = false;
-    gpu->probe_gpus(*inv, inv_o);
-  }
-  std::vector<int> out;
-  for (const auto& t : toks) {
-    int id = -1;
-    if (is_nonneg_int(t)) {
-      try {
-        id = std::stoi(t);
-      } catch (const std::exception&) {
-        fail("invalid GPU index '{}' in --device/--stages", t);
-      }
-    } else if (inv) {
-      id = resolve_cli_dev_id(*inv, t);
-    }
-    if (id >= 0 && std::find(out.begin(), out.end(), id) == out.end()) out.push_back(id);
-  }
+  const bool stages_active = a.has("stages") && !trim_low(st_s).empty() && trim_low(st_s) != "auto";
+  const bool device_active = a.has("device") && !trim_low(dv_s).empty() && trim_low(dv_s) != "auto";
+  if (!stages_active && !device_active) return {};
+  probe::Result inv;
+  probe::Options inv_o;
+  inv_o.measure_memory = false;
+  inv_o.measure_links = false;
+  gpu->probe_gpus(inv, inv_o);
+  std::vector<int> out = plan::resolve_cli_selected_gpu_indices(
+      a.has("stages") ? std::optional<std::string_view>(st_s) : std::nullopt,
+      a.has("device") ? std::optional<std::string_view>(dv_s) : std::nullopt,
+      inv.gpus);
   std::sort(out.begin(), out.end());
   return out;
 }
@@ -584,7 +536,7 @@ void load_model(const Args& a, ModelCtx& m, bool need_model) {
   if (!a.pos.empty() || a.has("model")) {
     const std::string mpath = !a.pos.empty() ? a.pos[0] : a.get("model");
     m.mf.emplace(gguf::ModelFiles::open(utf8_path(mpath)));
-    m.mb.emplace(model::bind_qwen4exp(*m.mf));
+    m.mb.emplace(model::bind_model(*m.mf));
     v = load_vocab_gguf(*m.mf);
   } else if (a.has("tok-dir")) {
     if (need_model) fail("this backend needs the model file (give the .gguf path)");
@@ -624,7 +576,7 @@ void load_model(const Args& a, ModelCtx& m, bool need_model) {
 std::vector<int32_t> end_tokens(const Tokenizer& t, int32_t max_vocab = 0) {
   const int32_t lim = (max_vocab > 0 && max_vocab < t.n_vocab()) ? max_vocab : t.n_vocab();
   std::vector<int32_t> e;
-  for (const char* s : {"<|im_end|>", "<|endoftext|>"})
+  for (const char* s : {"<|im_end|>", "<|endoftext|>", "</s>"})
     if (int32_t id = t.find(s); id >= 0 && id < lim) e.push_back(id);
   if (t.data().eos >= 0 && t.data().eos < lim &&
       std::find(e.begin(), e.end(), t.data().eos) == e.end())
@@ -688,22 +640,7 @@ uint64_t tier_card_vram_for_plan(const probe::GpuInfo& g, int sim_idx) {
 }
 
 uint64_t effective_card_vram_for_plan(const probe::GpuInfo& g, int sim_idx) {
-  const uint64_t sim_v = gpu::sim_vram_bytes_for_device(sim_idx, g.vram_total);
-  const bool sim_applied = (sim_v > 0 && sim_v != g.vram_total);
-  if (sim_applied) return sim_v;
-  constexpr uint64_t kPreCtxMargin = 250'000'000ULL;
-  uint64_t budget = g.vram_total;
-  if (g.vram_free > 0) {
-    const uint64_t after_ctx = g.vram_free > kPreCtxMargin ? (g.vram_free - kPreCtxMargin) : g.vram_free;
-    budget = std::min(budget, after_ctx);
-  }
-#if defined(_WIN32)
-  if (g.driver_model != "TCC") {
-    const uint64_t wddm_cap = static_cast<uint64_t>(gpu::wddm_proc_cap_bytes(static_cast<size_t>(g.vram_total), false));
-    budget = std::min(budget, wddm_cap);
-  }
-#endif
-  return budget;
+  return plan::effective_card_vram_budget(g.vram_total, g.vram_free, g.driver_model, sim_idx);
 }
 
 ReplicaPlan resolve_replica_plan(const Args& a, const ModelCtx& m, const GpuHooks* gpu, int par_override = -1) {
@@ -1116,14 +1053,29 @@ SchedConfig sched_config(const Args& a, const Backend& b, const ModelCtx* m = nu
   c.max_snapshots = a.geti("snapshots", 32);
   c.park_slots = a.geti("park", 2);
   c.idle_sleep_s = a.getd("idle-sleep", 0);
+  if (a.has("prefix-cache-dir")) c.prefix_cache_dir = a.get("prefix-cache-dir");
+  if (a.has("prefix-cache-ram")) {
+    c.hicache_ram_mb = a.geti("prefix-cache-ram", -1);
+    if (c.hicache_ram_mb < 0 || c.hicache_ram_mb > 1048576)
+      fail("--prefix-cache-ram {}: expected in [0, 1048576] MB", c.hicache_ram_mb);
+  }
+  if (a.has("prefix-cache-max-gb")) {
+    c.prefix_cache_max_gb = a.getd("prefix-cache-max-gb", 16.0);
+    if (!std::isfinite(c.prefix_cache_max_gb) || c.prefix_cache_max_gb < 0.0 || c.prefix_cache_max_gb > 1e6)
+      fail("--prefix-cache-max-gb {}: expected in [0, 1000000] GB", c.prefix_cache_max_gb);
+  }
+  if (a.has("no-async-overlap")) c.async_overlap = false;
   if (c.min_reuse_tokens < 0) fail("--min-reuse {}: expected >= 0", c.min_reuse_tokens);
   if (c.max_snapshots < 0) fail("--snapshots {}: expected >= 0", c.max_snapshots);
   if (c.park_slots < 0) fail("--park {}: expected >= 0", c.park_slots);
   if (c.idle_sleep_s < 0.0) fail("--idle-sleep {}: expected >= 0", c.idle_sleep_s);
   const int dflt_draft = (!c.reproducible && b.info().drafter) ? b.info().auto_draft_nodes : 0;
   const double dflt_conf = (!c.reproducible && b.info().drafter) ? static_cast<double>(b.info().auto_draft_conf) : 0.0;
-  c.policy.max_nodes = a.geti("draft", dflt_draft);
-  if (c.policy.max_nodes < 0) fail("--draft {}: expected >= 0", c.policy.max_nodes);
+  const std::string draft_raw = a.get("draft", "");
+  const std::optional<int> parsed_draft =
+      a.has("draft") ? plan::parse_cli_draft_nodes(std::string_view(draft_raw)) : std::nullopt;
+  c.draft_explicit = parsed_draft.has_value();
+  c.policy.max_nodes = parsed_draft.value_or(dflt_draft);
   c.policy.max_depth = std::max(c.policy.max_nodes, 1);
   const double draft_conf = a.getd("draft-conf", dflt_conf);
   if (draft_conf < 0.0 || draft_conf > 1.0) fail("--draft-conf {}: expected in [0, 1]", draft_conf);
@@ -1168,7 +1120,16 @@ ApiConfig api_config(const Args& a, const ModelCtx* m = nullptr) {
   std::string def_model_id = c.model_id;
   if (m && m->mb) {
     const auto& hp = m->mb->hp;
-    if (hp.n_embd == 2048 && hp.n_layer == 40) {
+    if (hp.is_mistral5()) {
+      def_model_id = (hp.n_embd == 3072 && hp.n_layer == 40) ? "mistral5-nano-95b" : "mistral5";
+      if (hp.n_embd == 3072 && hp.n_layer == 40) c.model_meta.parameter_size = "95B";
+      if (m->mf) {
+        if (const auto* gname = m->mf->kv("general.name");
+            gname && gname->type == gguf::ValueType::STRING && !gname->s.empty()) {
+          def_model_id = gname->s;
+        }
+      }
+    } else if (hp.n_embd == 2048 && hp.n_layer == 40) {
       def_model_id = "qwen4-35b-a3b";
       c.model_meta.parameter_size = "35B";
     } else if (hp.n_embd == 2560 && hp.n_layer == 48) {
@@ -1200,22 +1161,34 @@ ApiConfig api_config(const Args& a, const ModelCtx* m = nullptr) {
   }
   c.max_think_tokens = a.geti("max-think-tokens", 0);
   if (c.max_think_tokens < 0) fail("--max-think-tokens {}: expected >= 0", c.max_think_tokens);
-  const double temp_d = a.getd("temperature", 1.0);
-  const double top_p_d = a.getd("top-p", 1.0);
-  const int top_k_i = a.geti("top-k", 0);
-  const double min_p_d = a.getd("min-p", 0.0);
+  // Quality-safe default sampling for `vx serve` / `vx chat` when requests omit sampling parameters:
+  // unfiltered T=1.0 / top_p=1.0 / top_k=0 / min_p=0.0 samples low-probability multilingual tail tokens
+  // (CJK/Cyrillic leaks & gibberish words). All fields remain 100% overridable via CLI or per-request JSON.
+  const double temp_d = a.getd("temperature", 0.7);
+  const double top_p_d = a.getd("top-p", 0.95);
+  const int top_k_i = a.geti("top-k", 20);
+  const double min_p_d = a.getd("min-p", 0.05);
+  const double top_nsigma_d = a.getd("top-nsigma", 0.0);
+  const double xtc_prob_d = a.getd("xtc-probability", 0.0);
+  const double xtc_thr_d = a.getd("xtc-threshold", 0.1);
   const double rep_pen_d = a.getd("repeat-penalty", 1.0);
   const double dry_mult_d = a.getd("dry-multiplier", 0.0);
   if (temp_d < 0.0 || temp_d > 1e6) fail("--temperature {}: expected in [0, 1e6]", temp_d);
   if (top_p_d < 0.0 || top_p_d > 1.0) fail("--top-p {}: expected in [0, 1]", top_p_d);
   if (top_k_i < -1) fail("--top-k {}: expected >= -1", top_k_i);
   if (min_p_d < 0.0 || min_p_d > 1.0) fail("--min-p {}: expected in [0, 1]", min_p_d);
+  if (top_nsigma_d < 0.0 || top_nsigma_d > 100.0) fail("--top-nsigma {}: expected in [0, 100]", top_nsigma_d);
+  if (xtc_prob_d < 0.0 || xtc_prob_d > 1.0) fail("--xtc-probability {}: expected in [0, 1]", xtc_prob_d);
+  if (xtc_thr_d <= 0.0 || xtc_thr_d > 0.5) fail("--xtc-threshold {}: expected in (0, 0.5]", xtc_thr_d);
   if (rep_pen_d <= 0.0 || rep_pen_d > 100.0) fail("--repeat-penalty {}: expected in (0, 100]", rep_pen_d);
   if (dry_mult_d < 0.0 || dry_mult_d > 100.0) fail("--dry-multiplier {}: expected in [0, 100]", dry_mult_d);
   c.temperature = static_cast<float>(temp_d);
   c.top_p = static_cast<float>(top_p_d);
   c.top_k = top_k_i;
   c.min_p = static_cast<float>(min_p_d);
+  c.top_nsigma = static_cast<float>(top_nsigma_d);
+  c.xtc_probability = static_cast<float>(xtc_prob_d);
+  c.xtc_threshold = static_cast<float>(xtc_thr_d);
   c.repeat_penalty = static_cast<float>(rep_pen_d);
   c.dry_multiplier = static_cast<float>(dry_mult_d);
   resolve_cli_relax_defaults(a, c.relax_r, c.relax_r_prose);
@@ -1234,18 +1207,20 @@ ApiConfig api_config(const Args& a, const ModelCtx* m = nullptr) {
 
 plan::Inputs plan_inputs(const ModelCtx& m, const probe::Result* p, const Args& a, const BackendInfo* bi) {
   plan::Inputs in;
+  const std::string fallback_mode = (bi && !bi->mode.empty() && bi->mode != "mock") ? bi->mode : "default";
   const std::string mode_str =
       kern::resolve_mode_string(a.has("mode") ? std::optional<std::string>(a.get("mode")) : std::nullopt,
-                                bi && !bi->mode.empty() ? bi->mode : "default");
-  const KvMode km = resolve_cli_kv_mode(a, mode_str);
+                                fallback_mode);
+  const KvMode km = (bi && bi->kv_mode.has_value()) ? *bi->kv_mode : resolve_cli_kv_mode(a, mode_str);
   if (m.mb) {
-    in = plan::inputs_from_model(*m.mb, kv_k_bytes(km), kv_v_bytes(km));
+    in = plan::inputs_from_model(*m.mb, km);
     plan::StateConfig kc;
-    kc.kv_k_bytes = kv_k_bytes(km);
-    kc.kv_v_bytes = kv_v_bytes(km);
-    kc.kv_group_scale_bytes = kv_group_scale_bytes(km);
+    kc.set_kv(km);
     const plan::StateBytes sb = plan::state_bytes(plan::state_shape(*m.mb), kc);
     if (sb.kv_per_token > 0) in.kv_bytes_per_token = sb.kv_per_token;
+    if (bi && bi->dense_rq_savings_bytes > 0) {
+      in.dense = (in.dense > bi->dense_rq_savings_bytes) ? (in.dense - bi->dense_rq_savings_bytes) : 0ULL;
+    }
   }
   in.ctx = a.geti("ctx", bi ? bi->max_context : 32768);
   in.requests = std::max(1, bi ? bi->max_slots : 1);
@@ -1283,9 +1258,17 @@ extern "C" void on_signal(int) { g_stop = true; }
 int cmd_serve(const Args& a, const GpuHooks* gpu) {
   const kern::Selection sel = parse_selection(a);
   kern::validate_lossy_env_gates(sel, cli_prefill_allowed(a));
-  ModelCtx m;
+  struct ServeRuntime {
+    ModelCtx m;
+    std::vector<std::unique_ptr<Backend>> backends;
+    std::unique_ptr<Scheduler> sched;
+    std::unique_ptr<Api> api;
+  };
   const bool want_gpu = a.get("backend", gpu && gpu->make_backend ? "gpu" : "mock") == "gpu";
-  load_model(a, m, want_gpu);
+  // Allocate ServeRuntime on the heap BEFORE load_model/make_backends so GpuBackend::mf_/mb_
+  // always hold permanently address-stable pointers into rt->m (never a moved-from stack ModelCtx).
+  auto init_rt = std::make_unique<ServeRuntime>();
+  load_model(a, init_rt->m, want_gpu);
   bool cached = false;
   std::optional<probe::Result> pr;
   const std::vector<int> serve_devs = want_gpu ? resolve_cli_probe_devices(a, gpu) : std::vector<int>{};
@@ -1329,8 +1312,8 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       fail("driver check failed: {}", dv.message);
     }
   }
-  if (want_gpu && active_pr && active_pr->model_storage.kind == platform::StorageKind::Hdd && m.mb) {
-    const plan::Inputs pin = plan_inputs(m, &*active_pr, a, nullptr);
+  if (want_gpu && active_pr && active_pr->model_storage.kind == platform::StorageKind::Hdd && init_rt->m.mb) {
+    const plan::Inputs pin = plan_inputs(init_rt->m, &*active_pr, a, nullptr);
     const plan::Result pres = plan::compute(pin);
     if ((pres.expert_ssd > 0 || pres.ple_ssd > 0) && a.get("allow-hdd", "0") == "0") {
       fail("storage check failed: model is on HDD ({}) and RAM cannot hold all offloaded weights (expert SSD {:.2f} GB, PLE SSD {:.2f} GB); "
@@ -1361,37 +1344,61 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       if (min_hbm > 0.0 && !a_serve.has("hbm-bw-gbs")) a_serve.opt["hbm-bw-gbs"] = std::to_string(min_hbm);
     }
   }
-  std::string notes;
-  auto backends = make_backends(a_serve, m, gpu, notes);
-  auto& backend = backends[0];
-  NoticeInput ni;
-  ni.probe = active_pr ? &*active_pr : nullptr;
-  ni.plan_in = plan_inputs(m, ni.probe, a, &backend->info());
-  ni.backend = &backend->info();
-  ni.backend_notes = notes;
-  ni.mtp_found = backend->info().drafter;
-  ni.mtp_path = a.get("drafter", backend->info().drafter_path);
-  ni.mode = backend->info().mode;
-  if (m.mb) {
-    const KvMode km = resolve_cli_kv_mode(a, ni.mode);
-    plan::StateConfig sc;
-    sc.ctx = ni.plan_in.ctx;
-    sc.kv_k_bytes = kv_k_bytes(km);
-    sc.kv_v_bytes = kv_v_bytes(km);
-    sc.kv_group_scale_bytes = kv_group_scale_bytes(km);
-    const plan::StateBytes sb = plan::state_bytes(plan::state_shape(*m.mb), sc);
-    uint64_t vram = 0;
-    for (const auto& c : ni.plan_in.cards) vram += c.vram;
-    if (vram > m.mb->bytes.dense) ni.max_requests = sb.max_requests((vram - m.mb->bytes.dense) / 2);  // half of the VRAM remaining after dense weights
-  }
-  const Notice n = startup_notice(ni);
-  std::printf("%s", n.text.c_str());
-  if (pr) std::printf("  probe     %s (%.2f s, fingerprint %s)\n", cached ? "from cache" : "measured", pr->seconds, pr->fingerprint.c_str());
-  if (n.refuse && want_gpu && !a.has("ignore-driver")) fail("driver check failed: {}", n.driver.message);
-  Scheduler sched(*backend, sched_config(a, *backend, &m));
-  for (size_t r = 1; r < backends.size(); ++r) sched.add_replica(*backends[r]);
-  const ApiConfig serve_ac = api_config(a, &m);
-  Api api(sched, *m.tok, m.tmpl.get(), m.trie, serve_ac);
+  // Unified ServeRuntime builder used by initial startup, live hot-swap, and swap failure rollback.
+  auto build_runtime = [&](const Args& runtime_args,
+                           std::unique_ptr<ServeRuntime> target,
+                           bool model_loaded,
+                           const std::function<void(ServeRuntime&, const std::string&)>& after_backends = {},
+                           ApiConfig* out_ac = nullptr) -> std::unique_ptr<ServeRuntime> {
+    if (!target) target = std::make_unique<ServeRuntime>();
+    if (!model_loaded) {
+      load_model(runtime_args, target->m, want_gpu);
+    }
+    std::string notes;
+    target->backends = make_backends(runtime_args, target->m, gpu, notes);
+    if (after_backends) after_backends(*target, notes);
+    target->sched = std::make_unique<Scheduler>(
+        *target->backends[0], sched_config(runtime_args, *target->backends[0], &target->m));
+    for (size_t r = 1; r < target->backends.size(); ++r) {
+      target->sched->add_replica(*target->backends[r]);
+    }
+    const ApiConfig ac = api_config(runtime_args, &target->m);
+    if (out_ac) *out_ac = ac;
+    target->api = std::make_unique<Api>(
+        *target->sched, *target->m.tok, target->m.tmpl.get(), target->m.trie, ac);
+    return target;
+  };
+
+  ApiConfig serve_ac;
+  auto rt = build_runtime(
+      a_serve, std::move(init_rt), /*model_loaded=*/true,
+      [&](ServeRuntime& cur_rt, const std::string& notes) {
+        auto& backend = cur_rt.backends[0];
+        NoticeInput ni;
+        ni.probe = active_pr ? &*active_pr : nullptr;
+        ni.plan_in = plan_inputs(cur_rt.m, ni.probe, a, &backend->info());
+        ni.backend = &backend->info();
+        ni.backend_notes = notes;
+        ni.mtp_found = backend->info().drafter;
+        ni.mtp_path = a.get("drafter", backend->info().drafter_path);
+        ni.mode = backend->info().mode;
+        if (cur_rt.m.mb) {
+          const KvMode km = backend->info().kv_mode.has_value() ? *backend->info().kv_mode : resolve_cli_kv_mode(a, ni.mode);
+          plan::StateConfig sc;
+          sc.ctx = ni.plan_in.ctx;
+          sc.set_kv(km);
+          const plan::StateBytes sb = plan::state_bytes(plan::state_shape(*cur_rt.m.mb), sc);
+          uint64_t vram = 0;
+          for (const auto& c : ni.plan_in.cards) vram += c.vram;
+          const uint64_t eff_dense = ni.plan_in.dense;
+          if (vram > eff_dense) ni.max_requests = sb.max_requests((vram - eff_dense) / 2);  // half of the VRAM remaining after dense weights
+        }
+        const Notice n = startup_notice(ni);
+        std::printf("%s", n.text.c_str());
+        if (pr) std::printf("  probe     %s (%.2f s, fingerprint %s)\n", cached ? "from cache" : "measured", pr->seconds, pr->fingerprint.c_str());
+        if (n.refuse && want_gpu && !a.has("ignore-driver")) fail("driver check failed: {}", n.driver.message);
+      },
+      &serve_ac);
   HttpConfig hc;
   hc.host = a.get("host", "127.0.0.1");
   hc.port = a.geti("port", 8080);
@@ -1401,10 +1408,238 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   hc.threads = a.geti("threads", 32);
   if (hc.threads < 1 || hc.threads > 1024) fail("--threads {}: expected integer in [1, 1024]", hc.threads);
   hc.access_log = a.get("access-log", "");
-  HttpServer http(api, hc);
+  HttpServer http(*rt->api, hc);
+  // Live Model Hot-Swap (`POST /v1/models/swap`): pre-validate JSON + model load before tearing down `rt`,
+  // and roll back to `cur_args` if backend/scheduler/API construction fails after teardown.
+  Args cur_args = a_serve;
+  http.set_swap_handler([&](const std::string& body, std::function<void(Api*)> publish) -> HttpReply {
+    const auto t0 = std::chrono::steady_clock::now();
+    auto swap_err = [](int status, const std::string& msg, const char* type) -> HttpReply {
+      return HttpReply{status, "application/json",
+                       json{{"error", {{"message", msg}, {"type", type}}}}.dump(-1, ' ', false, json::error_handler_t::replace)};
+    };
+    // Phase 1: Parse and pre-validate request JSON before touching the running server.
+    json j;
+    try {
+      check_json_nesting_depth(body);
+      j = json::parse(body);
+    } catch (const std::exception& e) {
+      return swap_err(400, std::format("invalid JSON body: {}", e.what()), "invalid_request_error");
+    }
+    if (!j.is_object() || !j.contains("model") || !j["model"].is_string() || j["model"].get<std::string>().empty()) {
+      return swap_err(400, "swap requires non-empty string 'model'", "invalid_request_error");
+    }
+    const std::string new_model = j["model"].get<std::string>();
+    if (want_gpu && !fs::exists(utf8_path(new_model))) {
+      return swap_err(400, std::format("model file not found: {}", new_model), "invalid_request_error");
+    }
+    Args next_a = cur_args;
+    next_a.opt.erase("model");
+    if (next_a.pos.empty()) next_a.pos.push_back(new_model);
+    else next_a.pos[0] = new_model;
+    next_a.opt.erase("model-id");
+    if (j.contains("model_id") && !j["model_id"].is_null()) {
+      if (!j["model_id"].is_string() || j["model_id"].get<std::string>().empty()) {
+        return swap_err(400, "'model_id' must be a non-empty string", "invalid_request_error");
+      }
+      next_a.opt["model-id"] = j["model_id"].get<std::string>();
+    }
+    if (j.contains("kv") && !j["kv"].is_null()) {
+      if (!j["kv"].is_string()) {
+        return swap_err(400, "'kv' must be a string", "invalid_request_error");
+      }
+      const std::string kv_str = j["kv"].get<std::string>();
+      if (kv_str.empty()) {
+        next_a.opt.erase("kv");
+      } else {
+        if (kv_str != "auto" && !parse_kv_mode(kv_str).has_value()) {
+          return swap_err(400, std::format("invalid 'kv' '{}': expected f16, k32, f32, k16v8, i8, k8v4, q4, or auto", kv_str),
+                          "invalid_request_error");
+        }
+        next_a.opt["kv"] = kv_str;
+      }
+    }
+    if (j.contains("drafter") && !j["drafter"].is_null()) {
+      if (!j["drafter"].is_string()) {
+        return swap_err(400, "'drafter' must be a string", "invalid_request_error");
+      }
+      const std::string d = j["drafter"].get<std::string>();
+      if (d.empty() || d == "none" || d == "off") {
+        next_a.opt.erase("drafter");
+        next_a.opt["no-drafter"] = "1";
+      } else {
+        if (want_gpu && !spec::is_embedded_drafter_spec(d) && !fs::exists(utf8_path(d))) {
+          return swap_err(400, std::format("drafter file not found: {}", d), "invalid_request_error");
+        }
+        next_a.opt.erase("no-drafter");
+        next_a.opt["drafter"] = d;
+      }
+    }
+    if (j.contains("lora") && !j["lora"].is_null()) {
+      std::vector<std::string> raw_specs;
+      auto push_csv = [&](const std::string& raw) {
+        std::stringstream ss(raw);
+        std::string item;
+        while (std::getline(ss, item, ',')) {
+          if (!item.empty()) raw_specs.push_back(item);
+        }
+      };
+      if (j["lora"].is_string()) {
+        push_csv(j["lora"].get<std::string>());
+      } else if (j["lora"].is_array()) {
+        for (const auto& it : j["lora"]) {
+          if (!it.is_string()) {
+            return swap_err(400, "'lora' array elements must be strings", "invalid_request_error");
+          }
+          push_csv(it.get<std::string>());
+        }
+      } else {
+        return swap_err(400, "'lora' must be a string or array of strings", "invalid_request_error");
+      }
+      std::string joined;
+      for (const auto& sp_raw : raw_specs) {
+        lora::LoraSpec sp;
+        try {
+          sp = lora::parse_lora_spec(sp_raw);
+        } catch (const std::exception& e) {
+          return swap_err(400, std::format("invalid 'lora' spec '{}': {}", sp_raw, e.what()), "invalid_request_error");
+        }
+        if (sp.path.empty()) {
+          return swap_err(400, std::format("invalid 'lora' spec '{}': empty path", sp_raw), "invalid_request_error");
+        }
+        if (want_gpu && !fs::exists(utf8_path(sp.path))) {
+          return swap_err(400, std::format("lora file not found: {}", sp.path), "invalid_request_error");
+        }
+        if (!joined.empty()) joined += ",";
+        joined += sp_raw;
+      }
+      if (joined.empty()) next_a.opt.erase("lora");
+      else next_a.opt["lora"] = joined;
+    }
+    auto parse_swap_int = [](const json& v, const char* key, int64_t lo, int64_t hi, int64_t& out, std::string& err) -> bool {
+      if (!v.is_number_integer()) {
+        err = std::format("'{}' must be an integer", key);
+        return false;
+      }
+      if (v.is_number_unsigned()) {
+        const uint64_t u = v.get<uint64_t>();
+        if (u < static_cast<uint64_t>(std::max<int64_t>(0, lo)) || u > static_cast<uint64_t>(hi)) {
+          err = std::format("'{}' {}: expected in [{}, {}]", key, u, lo, hi);
+          return false;
+        }
+        out = static_cast<int64_t>(u);
+        return true;
+      }
+      const int64_t iv = v.get<int64_t>();
+      if (iv < lo || iv > hi) {
+        err = std::format("'{}' {}: expected in [{}, {}]", key, iv, lo, hi);
+        return false;
+      }
+      out = iv;
+      return true;
+    };
+    if (j.contains("slots") && !j["slots"].is_null()) {
+      int64_t sv = 0;
+      std::string err;
+      if (!parse_swap_int(j["slots"], "slots", 1, 4096, sv, err)) {
+        return swap_err(400, err, "invalid_request_error");
+      }
+      next_a.opt["slots"] = std::to_string(sv);
+      next_a.opt.erase("requests");
+    }
+    if (j.contains("ctx") && !j["ctx"].is_null()) {
+      int64_t cv = 0;
+      std::string err;
+      if (!parse_swap_int(j["ctx"], "ctx", 2, std::numeric_limits<int>::max(), cv, err)) {
+        return swap_err(400, err, "invalid_request_error");
+      }
+      next_a.opt["ctx"] = std::to_string(cv);
+      next_a.opt.erase("max-context");
+    }
+
+    // Phase 2: Pre-load candidate model metadata/tokenizer & validate api_config/embedded drafter BEFORE tearing down `rt`.
+    auto next_rt = std::make_unique<ServeRuntime>();
+    try {
+      load_model(next_a, next_rt->m, want_gpu);
+      (void)api_config(next_a, &next_rt->m);
+      if (want_gpu && next_a.has("drafter") && spec::is_embedded_drafter_spec(next_a.get("drafter"))) {
+        if (!next_rt->m.mf || !next_rt->m.mb) {
+          fail("drafter '{}' requested, but candidate model metadata was not loaded", next_a.get("drafter"));
+        }
+        const auto& hp = next_rt->m.mb->hp;
+        int body_ix_ratio = 4;
+        for (int cr : hp.compress_ratios) {
+          if (cr > 0) { body_ix_ratio = cr; break; }
+        }
+        spec::DrafterTargetSpec dt;
+        dt.main = &(*next_rt->m.mf);
+        dt.preferred_mtp_layer = hp.n_layer;
+        dt.arch = hp.arch;
+        dt.hc_count = hp.hc_count;
+        dt.hc_low_rank = hp.hc_low_rank;
+        dt.ix_ratio = body_ix_ratio;
+        dt.n_embd = hp.n_embd;
+        dt.n_vocab = spec::target_head_vocab(*next_rt->m.mf, hp.n_vocab);
+        dt.n_head = hp.n_head;
+        dt.n_head_kv = hp.n_head_kv;
+        dt.head_dim = hp.key_length;
+        dt.ix_heads = hp.indexer_heads;
+        dt.ix_dim = hp.indexer_key_length;
+        dt.n_expert = hp.n_expert;
+        dt.expert_ff = hp.expert_ff;
+        dt.max_hc_low_rank = std::max(640, hp.hc_low_rank);
+        if (!spec::has_usable_embedded_mtp(*next_rt->m.mf, hp.n_layer, body_ix_ratio, hp.nextn_compress_ratio, &dt)) {
+          fail("drafter '{}' requested, but candidate model has no usable embedded MTP block", next_a.get("drafter"));
+        }
+      }
+    } catch (const std::exception& e) {
+      return swap_err(400, std::format("invalid swap target: {}", e.what()), "invalid_request_error");
+    }
+
+    // Phase 3: Snapshot dynamic LoRA scales, drain and tear down old runtime to free 100% of VRAM & RAM, then swap with rollback.
+    const std::vector<LoraAdapterState> prev_lora =
+        (rt && rt->sched) ? rt->sched->lora_adapters_state() : std::vector<LoraAdapterState>{};
+    publish(nullptr);
+    if (rt) {
+      if (rt->sched) rt->sched->stop();
+      rt.reset();
+    }
+    try {
+      rt = build_runtime(next_a, std::move(next_rt), /*model_loaded=*/true);
+      cur_args = std::move(next_a);
+      publish(rt->api.get());
+    } catch (const std::exception& swap_ex) {
+      next_rt.reset();
+      std::string rollback_note;
+      try {
+        rt = build_runtime(cur_args, nullptr, /*model_loaded=*/false);
+        if (!prev_lora.empty()) {
+          std::vector<std::pair<std::string, float>> restore_updates;
+          restore_updates.reserve(prev_lora.size());
+          for (size_t i = 0; i < prev_lora.size(); ++i) {
+            restore_updates.emplace_back(std::to_string(i), prev_lora[i].scale);
+          }
+          const LoraScaleStatus rst = rt->sched->set_lora_scales_batch(restore_updates);
+          if (rst != LoraScaleStatus::Ok) {
+            fail("failed to restore previous LoRA scales across replicas during swap rollback");
+          }
+        }
+        publish(rt->api.get());
+        rollback_note = " (previous model restored)";
+      } catch (const std::exception& rb_ex) {
+        rt.reset();
+        publish(nullptr);
+        rollback_note = std::format(" (rollback failed: {})", rb_ex.what());
+      }
+      return swap_err(500, std::format("model swap failed: {}{}", swap_ex.what(), rollback_note), "server_error");
+    }
+    const double swap_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    json out = {{"status", "swapped"}, {"model", rt->api->model_id()}, {"swap_ms", swap_ms}};
+    return HttpReply{200, "application/json", out.dump(-1, ' ', false, json::error_handler_t::replace)};
+  });
   http.start();
   std::printf("listening on http://%s:%d/v1 (%s)\n", hc.host.c_str(), http.port(), hc.api_key.empty() ? "no API key, localhost only" : "API key required");
-  if (want_gpu && !backend->info().drafter && !a.has("no-drafter") &&
+  if (want_gpu && !rt->backends[0]->info().drafter && !a.has("no-drafter") &&
       a.get("reproducible", "0") == "0" && a.get("mode", "default") != "reproducible") {
     std::printf("tip: running without MTP speculative drafter — run `vx fetch-mtp ./mtp`, then `vx-spec convert --mtp ./mtp --model <model.gguf> --out mtp.vxd`, and pass `--drafter mtp.vxd` for 2-3x faster decode\n");
   }
@@ -1431,7 +1666,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   std::signal(SIGTERM, on_signal);
   while (!g_stop) std::this_thread::sleep_for(std::chrono::milliseconds(200));
   std::printf("stopping\n");
-  sched.stop();  // cancel in-flight non-streaming requests first so HTTP workers unwind promptly
+  if (rt && rt->sched) rt->sched->stop();  // cancel in-flight non-streaming requests first so HTTP workers unwind promptly
   http.stop();
   return 0;
 }
@@ -1544,12 +1779,22 @@ int cmd_chat_direct(const Args& a, const GpuHooks* gpu) {
     const auto& d = m.tok->data();
     const std::string bos = d.bos >= 0 ? m.tok->token_bytes(d.bos) : "";
     const std::string eos = d.eos >= 0 ? m.tok->token_bytes(d.eos) : "";
+    const bool is_mistral = (m.mb && m.mb->hp.is_mistral5()) ||
+                            (m.tok->find("[INST]") >= 0 && m.tok->find("<|im_start|>") < 0);
     static constexpr const char* kFallbackChatMl =
         "{% for message in messages %}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n{% endfor %}"
         "{% if add_generation_prompt %}<|im_start|>assistant\n"
         "{% if enable_thinking is defined and not enable_thinking %}<think>\n\n</think>\n\n{% endif %}"
         "{% endif %}";
-    fallback_tmpl = std::make_unique<ChatTemplate>(kFallbackChatMl, bos, eos);
+    static constexpr const char* kFallbackMistral =
+        "{{- bos_token }}"
+        "{% for message in messages %}"
+        "{% if message['role'] == 'system' %}[SYSTEM_PROMPT]{{ message['content'] }}[/SYSTEM_PROMPT]"
+        "{% elif message['role'] == 'user' %}[INST]{{ message['content'] }}[/INST]"
+        "{% elif message['role'] == 'assistant' %}{{ message['content'] }}{{ eos_token }}"
+        "{% endif %}"
+        "{% endfor %}";
+    fallback_tmpl = std::make_unique<ChatTemplate>(is_mistral ? kFallbackMistral : kFallbackChatMl, bos, eos);
     tmpl_ptr = fallback_tmpl.get();
   }
   ApiConfig ac = api_config(a_chat, &m);
@@ -1688,6 +1933,18 @@ int cmd_chat(const Args& a, const GpuHooks* gpu) {
   const std::optional<double> opt_top_p = a.has("top-p") ? std::optional<double>(a.getd("top-p", 1.0)) : std::nullopt;
   const std::optional<int> opt_top_k = a.has("top-k") ? std::optional<int>(a.geti("top-k", 0)) : std::nullopt;
   const std::optional<double> opt_min_p = a.has("min-p") ? std::optional<double>(a.getd("min-p", 0.0)) : std::nullopt;
+  const std::optional<double> opt_top_nsigma = a.has("top-nsigma") ? std::optional<double>(a.getd("top-nsigma", 0.0)) : std::nullopt;
+  const std::optional<double> opt_xtc_prob = a.has("xtc-probability") ? std::optional<double>(a.getd("xtc-probability", 0.0)) : std::nullopt;
+  const std::optional<double> opt_xtc_thr = a.has("xtc-threshold") ? std::optional<double>(a.getd("xtc-threshold", 0.1)) : std::nullopt;
+  const std::optional<double> opt_rep_pen = a.has("repeat-penalty") ? std::optional<double>(a.getd("repeat-penalty", 1.0)) : std::nullopt;
+  const std::optional<double> opt_dry_mult = a.has("dry-multiplier") ? std::optional<double>(a.getd("dry-multiplier", 0.0)) : std::nullopt;
+  std::optional<spec::KoEnPenaltyConfig> opt_ko_en_penalty;
+  if (a.has("ko-en-penalty")) {
+    const std::string raw = a.get("ko-en-penalty");
+    if (raw.empty()) fail("--ko-en-penalty: value must not be empty");
+    opt_ko_en_penalty = spec::parse_ko_en_penalty_opt(raw, /*auto_default_on=*/false);
+  }
+  const bool chat_no_reuse = a.has("no-reuse");
   const std::optional<int64_t> opt_seed = a.has("seed") ? std::optional<int64_t>(a.geti64("seed", -1)) : std::nullopt;
   const std::optional<int> opt_max_tokens = a.has("max-tokens") ? std::optional<int>(a.geti("max-tokens", 512)) : std::nullopt;
   const std::optional<double> opt_relax = a.has("relax") ? std::optional<double>(a.getd("relax", 0.0)) : std::nullopt;
@@ -1696,6 +1953,11 @@ int cmd_chat(const Args& a, const GpuHooks* gpu) {
   if (opt_top_p && (*opt_top_p < 0.0 || *opt_top_p > 1.0)) fail("--top-p {}: expected in [0, 1]", *opt_top_p);
   if (opt_top_k && *opt_top_k < -1) fail("--top-k {}: expected >= -1", *opt_top_k);
   if (opt_min_p && (*opt_min_p < 0.0 || *opt_min_p > 1.0)) fail("--min-p {}: expected in [0, 1]", *opt_min_p);
+  if (opt_top_nsigma && (*opt_top_nsigma < 0.0 || *opt_top_nsigma > 100.0)) fail("--top-nsigma {}: expected in [0, 100]", *opt_top_nsigma);
+  if (opt_xtc_prob && (*opt_xtc_prob < 0.0 || *opt_xtc_prob > 1.0)) fail("--xtc-probability {}: expected in [0, 1]", *opt_xtc_prob);
+  if (opt_xtc_thr && (*opt_xtc_thr <= 0.0 || *opt_xtc_thr > 0.5)) fail("--xtc-threshold {}: expected in (0, 0.5]", *opt_xtc_thr);
+  if (opt_rep_pen && (*opt_rep_pen <= 0.0 || *opt_rep_pen > 100.0)) fail("--repeat-penalty {}: expected in (0, 100]", *opt_rep_pen);
+  if (opt_dry_mult && (*opt_dry_mult < 0.0 || *opt_dry_mult > 100.0)) fail("--dry-multiplier {}: expected in [0, 100]", *opt_dry_mult);
   if (opt_max_tokens && *opt_max_tokens < 1) fail("--max-tokens {}: expected >= 1", *opt_max_tokens);
   if (opt_relax && (*opt_relax < 0.0 || *opt_relax > 1.0)) fail("--relax {}: expected in [0, 1]", *opt_relax);
   if (opt_relax_prose && (*opt_relax_prose < -1.0 || *opt_relax_prose > 1.0)) fail("--relax-prose {}: expected in [-1, 1]", *opt_relax_prose);
@@ -1760,6 +2022,20 @@ int cmd_chat(const Args& a, const GpuHooks* gpu) {
     if (opt_top_p.has_value()) body["top_p"] = *opt_top_p;
     if (opt_top_k.has_value()) body["top_k"] = *opt_top_k;
     if (opt_min_p.has_value()) body["min_p"] = *opt_min_p;
+    if (opt_top_nsigma.has_value()) body["top_nsigma"] = *opt_top_nsigma;
+    if (opt_xtc_prob.has_value()) body["xtc_probability"] = *opt_xtc_prob;
+    if (opt_xtc_thr.has_value()) body["xtc_threshold"] = *opt_xtc_thr;
+    if (opt_rep_pen.has_value()) body["repetition_penalty"] = *opt_rep_pen;
+    if (opt_dry_mult.has_value()) body["dry_multiplier"] = *opt_dry_mult;
+    if (opt_ko_en_penalty.has_value()) {
+      if (!opt_ko_en_penalty->enabled) {
+        body["vx_ko_en_penalty"] = 0.0;
+      } else {
+        body["vx_ko_en_penalty"] = static_cast<double>(opt_ko_en_penalty->penalty);
+        if (opt_ko_en_penalty->force) body["vx_ko_en_penalty_force"] = true;
+      }
+    }
+    if (chat_no_reuse) body["vx_reuse"] = false;
     if (opt_seed.has_value()) body["seed"] = *opt_seed;
     if (opt_max_tokens.has_value()) body["max_tokens"] = *opt_max_tokens;
     if (chat_no_relax) {
@@ -1856,7 +2132,7 @@ int cmd_chat(const Args& a, const GpuHooks* gpu) {
 
 // ---- vx ctl -------------------------------------------------------------------------------------------------------------
 int cmd_ctl(const Args& a) {
-  if (a.pos.empty()) fail("usage: vx ctl status|sleep|wake|cancel ID [--url http://127.0.0.1:8080/v1] [--api-key K]");
+  if (a.pos.empty()) fail("usage: vx ctl status|sleep|wake|cancel ID|swap MODEL|lora [NAME SCALE] [--url http://127.0.0.1:8080/v1] [--api-key K]");
   std::string base;
   const auto [host, port] = split_url(a.get("url", "http://127.0.0.1:8080/v1"), base);
   if (base.empty()) base = "/v1";
@@ -1875,6 +2151,26 @@ int cmd_ctl(const Args& a) {
       fail("vx ctl cancel: request id must be a non-negative integer, got '{}'", raw_id);
     const uint64_t rid = std::stoull(raw_id);
     res = cli.Post(base + "/cancel", hd, json{{"request", rid}}.dump(), "application/json");
+  } else if (what == "swap") {
+    if (a.pos.size() < 2) fail("usage: vx ctl swap <model.gguf> [--kv MODE] [--drafter PATH] [--lora PATH[:SCALE]] [--model-id ID] [--url ...]");
+    cli.set_read_timeout(600, 0);
+    json body = {{"model", a.pos[1]}};
+    if (a.has("kv")) body["kv"] = a.get("kv");
+    if (a.has("drafter")) body["drafter"] = a.get("drafter");
+    if (a.has("lora")) body["lora"] = a.get("lora");
+    if (a.has("model-id")) body["model_id"] = a.get("model-id");
+    if (a.has("slots")) body["slots"] = a.geti("slots", 8);
+    if (a.has("ctx")) body["ctx"] = a.geti("ctx", 8192);
+    res = cli.Post(base + "/models/swap", hd, body.dump(), "application/json");
+  } else if (what == "lora") {
+    if (a.pos.size() == 1) {
+      res = cli.Get(base + "/lora", hd);
+    } else if (a.pos.size() >= 3) {
+      const double sc = std::stod(a.pos[2]);
+      res = cli.Post(base + "/lora", hd, json{{"name", a.pos[1]}, {"scale", sc}}.dump(), "application/json");
+    } else {
+      fail("usage: vx ctl lora [<adapter_name_or_index> <scale>] [--url http://127.0.0.1:8080/v1]");
+    }
   }
   else fail("vx ctl: unknown action {}", what);
   if (!res) fail("vx ctl: {}", httplib::to_string(res.error()));
@@ -1892,11 +2188,11 @@ int cmd_ctl(const Args& a) {
 
 // ---- vx plan / vx probe -------------------------------------------------------------------------------------------------
 int cmd_plan(const Args& a, const GpuHooks* gpu) {
-  (void)parse_selection(a);
+  const kern::Selection sel = parse_selection(a);
   ModelCtx m;
-  if (a.pos.empty()) fail("usage: vx plan <model.gguf> [--ctx N] [--slots N] [--kv f16|k32|f32|i8] [--remeasure]");
+  if (a.pos.empty()) fail("usage: vx plan <model.gguf> [--ctx N] [--slots N] [--kv f16|k32|f32|k16v8|i8|k8v4|q4] [--remeasure]");
   m.mf.emplace(gguf::ModelFiles::open(utf8_path(a.pos[0])));
-  m.mb.emplace(model::bind_qwen4exp(*m.mf));
+  m.mb.emplace(model::bind_model(*m.mf));
   bool cached = false;
   const probe::Result pr = probe_cached(a, gpu, &cached, resolve_cli_probe_devices(a, gpu));
   NoticeInput ni;
@@ -1906,21 +2202,78 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
   uint64_t eff_vram = 0;
   uint64_t tier_vram = 0;
   int n_plan_cards = 0;
+  int min_cc_major = 7, min_cc_minor = 0;
+  bool have_cc = false;
+  std::vector<plan::Card> plan_cards;
+  std::vector<int> plan_devs;
   for (const auto& g : pr.gpus) {
     if (g.error.empty()) {
-      eff_vram += effective_card_vram_for_plan(g, g.index);
+      const uint64_t ev = effective_card_vram_for_plan(g, g.index);
+      eff_vram += ev;
       tier_vram += tier_card_vram_for_plan(g, g.index);
+      plan_cards.push_back({ev, "GPU " + std::to_string(g.index) + " " + g.name, g.integrated});
+      plan_devs.push_back(g.index);
+      if (g.cc_major > 0 && (!have_cc || g.cc_major < min_cc_major || (g.cc_major == min_cc_major && g.cc_minor < min_cc_minor))) {
+        min_cc_major = g.cc_major;
+        min_cc_minor = g.cc_minor;
+        have_cc = true;
+      }
       ++n_plan_cards;
     }
   }
   int dflt_slots = tier_vram > 0 ? plan::recommended_serve_slots(tier_vram) : 8;
   int dflt_ctx = tier_vram > 0 ? plan::recommended_serve_context(tier_vram) : 8192;
   bi.mode = kern::resolve_mode_string(a.has("mode") ? std::optional<std::string>(a.get("mode")) : std::nullopt, "default");
-  const kern::Selection bi_sel = parse_selection(a);
-  const KvMode km = resolve_cli_kv_mode(a, bi.mode);
+  const kern::Selection bi_sel = sel;
+  std::optional<KvMode> explicit_kv;
+  if (a.has("kv")) {
+    const std::string kv_str = a.get("kv");
+    if (!kv_str.empty() && kv_str != "auto") {
+      explicit_kv = parse_kv_mode(kv_str);
+      if (!explicit_kv.has_value()) fail("--kv {}: expected f16, k32, f32, k16v8, i8, k8v4, q4, or auto", kv_str);
+    }
+  }
+  const plan::ResolvedCliKv rkv = plan::resolve_cli_kv_policy(sel, explicit_kv, explicit_kv.has_value());
+  KvMode km = rkv.mode;
+  const int req_slots_hint = a.has("slots") ? a.geti("slots", dflt_slots) : a.geti("requests", dflt_slots);
+  const int req_ctx_hint = a.has("ctx") ? a.geti("ctx", dflt_ctx) : a.geti("max-context", dflt_ctx);
+  const std::string track_off_s = a.get("track-off", "none");
+  const std::string pf_ws_s = a.get("prefill-ws-mb", "");
+  const std::string draft_s = a.get("draft", "");
+  const std::string par_s = a.get("parallel", "");
+  plan::CliVramPlanInputs cli_vp{};
+  cli_vp.slots = req_slots_hint;
+  cli_vp.ctx = req_ctx_hint;
+  cli_vp.cli_kv = explicit_kv;
+  cli_vp.cli_kv_was_set = explicit_kv.has_value();
+  cli_vp.no_prefill = a.get("no-prefill", "0") != "0";
+  cli_vp.track_off = track_off_s;
+  if (a.has("prefill-ws-mb")) cli_vp.prefill_ws_mb_opt = pf_ws_s;
+  cli_vp.no_drafter = a.has("no-drafter");
+  if (a.has("draft")) cli_vp.draft_opt = draft_s;
+  cli_vp.parallel_opt = par_s;
+  cli_vp.cc_major = min_cc_major;
+  cli_vp.cc_minor = min_cc_minor;
+  cli_vp.card_devs = plan_devs;
+  const auto mvp = plan::evaluate_cli_vram_plan(*m.mf, *m.mb, plan_cards, sel, cli_vp);
+  bi.dense_rq_savings_bytes = mvp.total_dense_rq_savings;
+  if (mvp.active && mvp.plan.max_rung_applied > 0) {
+    if (!mvp.kv_explicit && mvp.plan.kv_mode != km) km = mvp.plan.kv_mode;
+    ni.backend_notes += "[VRAM-PLAN] " + mvp.plan.summary + "\n";
+  }
+  bi.kv_mode = km;
   if (km == KvMode::F16) bi.lossy.push_back("kv-fp16");
   else if (km == KvMode::K32V16) bi.lossy.push_back("kv-k32");
   else if (km == KvMode::Int8) bi.lossy.push_back("kv-int8");
+  else if (km == KvMode::Q4) bi.lossy.push_back("kv-q4");
+  else if (km == KvMode::K16V8) bi.lossy.push_back("kv-k16v8");
+  else if (km == KvMode::K8V4) bi.lossy.push_back("kv-k8v4");
+  if (mvp.plan.dense_rq != plan::DenseRqAuto::None) {
+    bi.lossy.push_back(std::string("dense_rq:") + plan::dense_rq_env_str(mvp.plan.dense_rq));
+  }
+  if (mvp.plan.head_rq != plan::DenseRqAuto::None) {
+    bi.lossy.push_back(std::string("head_rq:") + plan::dense_rq_env_str(mvp.plan.head_rq));
+  }
   {
     float notice_rr = 0.f, notice_rp = -1.f;
     resolve_cli_relax_defaults(a, notice_rr, notice_rp);
@@ -1945,16 +2298,19 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
   }
   if (n_plan_cards == 1 && eff_vram > 0 && !a.has("slots") && !a.has("requests") && !a.has("ctx") && !a.has("max-context")) {
     plan::StateConfig kc_pre;
-    kc_pre.kv_k_bytes = kv_k_bytes(km);
-    kc_pre.kv_v_bytes = kv_v_bytes(km);
-    kc_pre.kv_group_scale_bytes = kv_group_scale_bytes(km);
+    kc_pre.set_kv(km);
     const plan::StateBytes sb_pre = plan::state_bytes(plan::state_shape(*m.mb), kc_pre);
     const uint64_t state_slot_b =
         sb_pre.gdn_per_request + sb_pre.conv_per_request + sb_pre.ple_per_request + sb_pre.ring_per_request;
-    const bool no_prefill = a.get("no-prefill", "0") != "0";
-    const uint64_t s4_min_b = no_prefill ? 0ULL : 1'570'000'000ULL;
+    const bool no_prefill = !cli_prefill_allowed(a);
+    const uint64_t s4_min_b = no_prefill ? 0ULL
+                                         : (a.has("prefill-ws-mb")
+                                                ? static_cast<uint64_t>(plan::parse_cli_prefill_ws_mb_bytes(pf_ws_s))
+                                                : ((mvp.active && mvp.plan.pf_1buf) ? 1'100'000'000ULL : 1'570'000'000ULL));
     const uint64_t rt_fixed_b = plan::is_small_vram_card(tier_vram > 0 ? tier_vram : eff_vram) ? 500'000'000ULL : 1'100'000'000ULL;
-    const auto fit = plan::resolve_kv_budget(eff_vram, m.mb->bytes.dense, s4_min_b, rt_fixed_b, 0ULL,
+    const uint64_t eff_dense_pre =
+        m.mb->bytes.dense > bi.dense_rq_savings_bytes ? (m.mb->bytes.dense - bi.dense_rq_savings_bytes) : 0ULL;
+    const auto fit = plan::resolve_kv_budget(eff_vram, eff_dense_pre, s4_min_b, rt_fixed_b, 0ULL,
                                              sb_pre.kv_per_token, state_slot_b, dflt_slots, dflt_ctx,
                                              false, false, no_prefill);
     dflt_slots = fit.slots;
@@ -1968,13 +2324,11 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
   ni.backend = &bi;
   plan::StateConfig sc;
   sc.ctx = ni.plan_in.ctx;
-  sc.kv_k_bytes = kv_k_bytes(km);
-  sc.kv_v_bytes = kv_v_bytes(km);
-  sc.kv_group_scale_bytes = kv_group_scale_bytes(km);
+  sc.set_kv(km);
   const plan::StateBytes sb = plan::state_bytes(plan::state_shape(*m.mb), sc);
   uint64_t vram = 0;
   for (const auto& c : ni.plan_in.cards) vram += c.vram;
-  if (vram > m.mb->bytes.dense) ni.max_requests = sb.max_requests((vram - m.mb->bytes.dense) / 2);
+  if (vram > ni.plan_in.dense) ni.max_requests = sb.max_requests((vram - ni.plan_in.dense) / 2);
   const Notice n = startup_notice(ni);
   std::printf("%s  probe     %s (%.2f s, fingerprint %s)\n", n.text.c_str(), cached ? "from cache" : "measured", pr.seconds, pr.fingerprint.c_str());
   return n.refuse ? 2 : 0;
@@ -2020,6 +2374,7 @@ struct BenchSink final : Sink {
     cv.notify_all();
   }
   bool cancelled() const override { return cancel; }
+  bool supports_async_delivery() const override { return cancel_after < 0; }
   void wait() {
     std::unique_lock lk(mu);
     cv.wait(lk, [&] { return done; });
@@ -2090,6 +2445,13 @@ std::vector<BenchItem> load_set(const Args& a, const ModelCtx& m) {
         b.prompt = m.tok->encode(text, true);
       } else {
         b.prompt = m.tok->encode(p, true);
+      }
+      const auto& vd = m.tok->data();
+      const int32_t max_v = (m.mb && m.mb->hp.effective_vocab() > 0)
+                                ? std::min<int32_t>(m.tok->n_vocab(), m.mb->hp.effective_vocab())
+                                : m.tok->n_vocab();
+      if (vd.add_bos && vd.bos >= 0 && vd.bos < max_v && !b.prompt.empty() && b.prompt.front() != vd.bos) {
+        b.prompt.insert(b.prompt.begin(), vd.bos);
       }
     }
     if (m.trie && (it.contains("json_schema") || (it.contains("grammar") && it["grammar"].is_string()) || it.value("json_object", false))) {
@@ -2540,7 +2902,12 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
   }
   const int n_turns = a.has("turns") ? a.geti("turns", 2) : 0;
   if (n_turns >= 2) {  // conversation reuse: turn t = previous prompt + reply + follow-up, with and without reuse
-    const auto fu = m.tok->encode("<|im_end|>\n<|im_start|>user\nGo on, in two more sentences.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n", true);
+    const bool is_mistral = (m.mb && m.mb->hp.is_mistral5()) ||
+                            (m.tok->find("[INST]") >= 0 && m.tok->find("<|im_start|>") < 0);
+    const auto fu = m.tok->encode(
+        is_mistral ? "</s>[INST]Go on, in two more sentences.[/INST]"
+                   : "<|im_end|>\n<|im_start|>user\nGo on, in two more sentences.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        true);
     json turns = json::array();
     for (size_t i = 0; i < std::min<size_t>(items.size(), static_cast<size_t>(turns_items)); ++i) {
       BenchItem conv = items[i];
@@ -3200,7 +3567,7 @@ int cmd_export_tokenizer(const Args& a) {
   write_all(d / "chat_template.jinja", v.chat_template, true);
   json tj = {{"model", v.model}, {"pre", v.pre}, {"vocab_size", v.tokens.size()}, {"n_merges", v.merges.size()},
              {"special_ids", {{"tokenizer.ggml.eos_token_id", v.eos}, {"tokenizer.ggml.padding_token_id", v.pad}, {"tokenizer.ggml.bos_token_id", v.bos}}},
-             {"add_bos_token", v.add_bos}};
+             {"add_bos_token", v.add_bos}, {"ignore_merges", v.ignore_merges}};
   write_all(d / "tokenizer.json", tj.dump(1));
   std::printf("wrote %s (%zu tokens, %zu merges, template %zu bytes)\n", path_to_utf8(d).c_str(), v.tokens.size(), v.merges.size(), v.chat_template.size());
   return 0;
@@ -3218,18 +3585,19 @@ void usage() {
       "           [--stages auto|0,1,2,3] [--drafter <vxd>] [--slots N] [--ctx N] [--max-active N]\n"
       "           [--max-queue N] [--queue-timeout-s S] [--ram-guard-gb GB] [--repeat-stop 0] [--max-think-tokens N]\n"
       "           [--mix interleave|separate] [--decode-gap-ms 200] [--no-reuse] [--park N] [--snapshots N] [--idle-sleep S]\n"
+      "           [--prefix-cache-dir DIR] [--prefix-cache-ram MB] [--prefix-cache-max-gb GB] [--lora FILE[:SCALE]]\n"
       "           [--draft N] [--no-think] [--lang-guard off|auto|force|auto-ko-only|force-ko-only|auto-en|force-en]\n"
       "           [--lang-profile ko-en|ko|en|latin] [--temperature T] [--top-p P] [--top-k K] [--min-p M]\n"
       "           [--repeat-penalty R] [--dry-multiplier D] [--mode default|lossless|exact|reproducible|fast]\n"
-      "           [--no-relax] [--relax R] [--relax-prose R] [--route-tau T] [--pf-far-topk K] [--pf-far-near N] [--pf-lastdead 0|1]\n"
-      "           [--disable LIST] [--opt-in LIST] [--parallel auto|pp|tp_ep|hybrid] [--kv f16|k32|f32|i8]\n"
+      "           [--no-relax] [--no-async-overlap] [--relax R] [--relax-prose R] [--route-tau T] [--pf-far-topk K] [--pf-far-near N] [--pf-lastdead 0|1]\n"
+      "           [--disable LIST] [--opt-in LIST] [--parallel auto|pp|tp_ep|hybrid] [--kv f16|k32|f32|k16v8|i8|k8v4|q4]\n"
       "           [--remeasure] [--backend gpu|mock]\n"
-      "  vx chat <model.gguf> [--drafter <vxd>] [--kv f16|k32|f32|i8] [--system TEXT] [--max-tokens N] [--no-think] [--show-reasoning]\n"
+      "  vx chat <model.gguf> [--drafter <vxd>] [--kv f16|k32|f32|k16v8|i8|k8v4|q4] [--system TEXT] [--max-tokens N] [--no-think] [--show-reasoning]\n"
       "  vx chat [--url http://127.0.0.1:8080/v1] [--model-id ID] [--system TEXT] [--no-think] [--show-reasoning]\n"
-      "  vx ctl status|sleep|wake|cancel ID [--url ...]\n"
-      "  vx plan <model.gguf> [--notice] [--ctx N] [--slots N] [--kv f16|k32|f32|i8] [--remeasure]\n"
+      "  vx ctl status|sleep|wake|cancel ID|swap MODEL|lora [NAME SCALE] [--url ...]\n"
+      "  vx plan <model.gguf> [--notice] [--ctx N] [--slots N] [--kv f16|k32|f32|k16v8|i8|k8v4|q4] [--remeasure]\n"
       "  vx probe [--remeasure]\n"
-      "  vx bench <model.gguf> --set FILE [--n 1,2,4,8] [--parallel auto|pp|tp_ep|hybrid] [--kv f16|k32|f32|i8] [--max-tokens 128] [--temperature 0] [--check-invariance] [--cancel-after K] [--turns 2] [--out F]\n"
+      "  vx bench <model.gguf> --set FILE [--n 1,2,4,8] [--parallel auto|pp|tp_ep|hybrid] [--kv f16|k32|f32|k16v8|i8|k8v4|q4] [--max-tokens 128] [--temperature 0] [--check-invariance] [--cancel-after K] [--turns 2] [--out F]\n"
       "  vx pull [<preset|owner/repo>] [--list] [--dir DIR] [--rev REV] [--yes] [--check] [--conns N] [--no-hf-token]\n"
       "  vx fetch-mtp OUT_DIR [--yes] [--check] [--no-hf-token]\n"
       "  vx export-tokenizer <model.gguf> OUT_DIR\n"
@@ -3353,7 +3721,7 @@ int command(const std::string& cmd, int argc, char** argv, const GpuHooks* gpu) 
     if (a.has("kv")) {
       const std::string kv_str = a.get("kv");
       if (!kv_str.empty() && kv_str != "auto" && !parse_kv_mode(kv_str).has_value()) {
-        fail("--kv {}: expected f16, k32, f32, i8, or auto", kv_str);
+        fail("--kv {}: expected f16, k32, f32, k16v8, i8, k8v4, q4, or auto", kv_str);
       }
     }
     if (cmd == "serve") return cmd_serve(a, gpu);

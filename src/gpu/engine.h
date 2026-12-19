@@ -28,6 +28,7 @@
 #include "exec/window.h"
 #include "gguf/gguf.h"
 #include "kern/registry.h"
+#include "lora/lora.h"
 #include "model/qwen4exp.h"
 #include "offload/fixed_loss_policy.h"
 
@@ -53,10 +54,12 @@ struct Config {
   // Deferred S4 workspace, separate from the generic margin. -1 uses the active
   // S4 track's default PfConfig bound; direct callers supply their actual bound.
   int64_t prefill_workspace_bytes = -1;
+  int auto_prefill_bufs = 0;   // 0 = auto/default, 1 = prefer compact 1-buf S4 prefill when VX_PF_BUFS unset
   std::string popularity;      // routing popularity: "layer expert count" lines; empty = no file (placement by id)
   int pull_ctas = 8;           // CTAs of the synchronous SM-pull kernel
   bool timing = false;         // also capture the timing graphs (GPU timestamps between the phases of every layer)
   int load_threads = 16;       // host threads filling the pinned pool
+  bool load_threads_explicit = false;  // true when --load-threads was explicitly supplied by caller
   std::vector<int> load_cpus;  // logical CPUs for those threads (first touch puts the pool on their NUMA node)
   kern::CardKey card;          // what the probe knows about the card (name, VRAM, PCIe); the engine adds the HBM speed
   kern::Selection sel;         // which registry entries may run (mode, opt-in lossy features, verify, disabled families)
@@ -75,6 +78,7 @@ struct Config {
   int ple_io_threads = 16;  // legacy option name; PleTier uses this as SSD queue depth (minimum 16)
   bool allow_hdd = false;   // CLI --allow-hdd override for rotational disk guard on live direct PLE / S5 tier I/O
   bool drop_file_cache = false;  // after load also drop the model files' page cache (affects every process: run alone)
+  std::vector<std::string> lora_specs;  // --lora <path.gguf>[:scale] runtime LoRA adapters
   // S7 pipeline stage (multi-card PP, src/multi): this engine holds and runs model layers [layer_begin, layer_end) only
   // (end -1 = the last layer). Its layer tables, state pools, timing stamps and the tracks' layer indices are local
   // (local 0 = layer_begin). A stage that does not start at layer 0 has no embedding step (the S7 track receives the
@@ -87,7 +91,7 @@ struct Config {
   // Actual allocations made by the controller before this engine's placement.
   // Standalone decode has neither. S2 sets these from its allocation tally.
   uint64_t loss_mtp_bytes = 0, loss_workspace_bytes = 0;
-  std::optional<KvMode> kv_mode;  // nullopt = auto (Exact -> F32, opt_in kv_k32 -> K32V16, opt_in kv_int8 -> Int8, VX_KV_DTYPE, else kDefaultKvMode)
+  std::optional<KvMode> kv_mode;  // nullopt = auto (Exact -> F32, opt_in kv_k32 -> K32V16, opt_in kv_int8 -> Int8, opt_in kv_q4 -> Q4, VX_KV_DTYPE, else kDefaultKvMode)
   bool sim_vram_applied = false;
   bool max_context_resolved = false;
   // Cached startup probe measurements (> 0 when injected by CLI/backend from disk probe cache).
@@ -99,15 +103,46 @@ struct Config {
   // Dynamic Paged KV pool overrides (VX_PAGED_KV=1 default): <= 0 / 0 = auto dynamic sizing.
   int kv_pool_pages = 0;
   uint64_t kv_budget_bytes = 0;
+  bool kv_ram_overflow = false;  // allow automatic active KvTier::Ram overflow even when kv_pool_pages caps VRAM pages
   // High-bandwidth TP+EP expert-parallel slice (ep_world > 1 partitions [0, n_expert) disjointly across ranks).
   int ep_rank = 0;
   int ep_world = 1;
+  // Post-placement VRAM reservation for a co-resident DFlash2 / DMTP draft engine on this device
+  // (independent of S4 prefill workspace reserve; honored by S3 even when S4 or s3:reserve_gb is 0).
+  uint64_t dflash2_reserve_bytes = 0;
+  // Dynamic VramBudgetPlan auto overrides (0 / empty = auto/default; explicit CLI/env vars always win).
+  bool kv_auto_selected = false;  // true when VramBudgetPlan dynamically selected Int8/Q4/K16V8/K8V4 without mutating user opt_in
+  std::string auto_dense_rq;
+  std::string auto_head_rq;
+  // True when multiple pipeline stages share this physical CUDA device (e.g. --stages 0,0); disables
+  // device-global single-executor prefill scratch/cuBLAS/native-IMMA routing from load time onward.
+  bool shared_device = false;
   // Optional packed 32-bit language-guard ban bitmask for native S1 greedy decoding (empty = disabled).
   std::vector<uint32_t> lang_guard_ban_bits;
+  std::vector<uint32_t> lang_guard_en_soft_bits;
+  bool lang_guard_standby = false;  // true when masks are preloaded for per-request overrides (base graphs skip kernel until a slot activates)
 };
 
 inline bool sel_is_disabled(const kern::Selection& sel, std::string_view name) {
   return sel.has_disable(name);
+}
+
+// Effective Selection used for KV kernel/registry checks without mutating user's cfg.sel.opt_in.
+inline kern::Selection effective_selection_for_kv(const Config& cfg) {
+  kern::Selection s = cfg.sel;
+  if (cfg.kv_auto_selected && cfg.kv_mode.has_value() &&
+      s.mode == kern::Mode::Default && !s.require_batch_invariance && !s.verify) {
+    if (*cfg.kv_mode == KvMode::Int8 && !s.has_disable("kv_int8") && !s.has_opt_in("kv_int8")) {
+      s.opt_in.push_back("kv_int8");
+    } else if (*cfg.kv_mode == KvMode::Q4 && !s.has_disable("kv_q4") && !s.has_opt_in("kv_q4")) {
+      s.opt_in.push_back("kv_q4");
+    } else if (*cfg.kv_mode == KvMode::K16V8 && !s.has_disable("kv_k16v8") && !s.has_opt_in("kv_k16v8")) {
+      s.opt_in.push_back("kv_k16v8");
+    } else if (*cfg.kv_mode == KvMode::K8V4 && !s.has_disable("kv_k8v4") && !s.has_opt_in("kv_k8v4")) {
+      s.opt_in.push_back("kv_k8v4");
+    }
+  }
+  return s;
 }
 
 inline KvMode validate_kv_mode(const kern::Selection& sel, KvMode km) {
@@ -118,6 +153,21 @@ inline KvMode validate_kv_mode(const kern::Selection& sel, KvMode km) {
     const bool has_i8_opt = sel.has_opt_in("kv_int8") && !sel_is_disabled(sel, "kv_int8");
     if (sel.mode != kern::Mode::Default || sel.require_batch_invariance || !has_i8_opt) {
       fail("gpu: int8 KV cache (kv_int8) requires --mode default (non-reproducible) and explicit --opt-in kv_int8");
+    }
+  } else if (km == KvMode::Q4) {
+    const bool has_q4_opt = sel.has_opt_in("kv_q4") && !sel_is_disabled(sel, "kv_q4");
+    if (sel.mode != kern::Mode::Default || sel.require_batch_invariance || !has_q4_opt) {
+      fail("gpu: 4-bit NVFP4 KV cache (kv_q4) requires --mode default (non-reproducible) and explicit --opt-in kv_q4");
+    }
+  } else if (km == KvMode::K16V8) {
+    const bool has_opt = sel.has_opt_in("kv_k16v8") && !sel_is_disabled(sel, "kv_k16v8");
+    if (sel.mode != kern::Mode::Default || sel.require_batch_invariance || !has_opt) {
+      fail("gpu: asymmetric K16+V8 KV cache (kv_k16v8) requires --mode default (non-reproducible) and explicit --opt-in kv_k16v8");
+    }
+  } else if (km == KvMode::K8V4) {
+    const bool has_opt = sel.has_opt_in("kv_k8v4") && !sel_is_disabled(sel, "kv_k8v4");
+    if (sel.mode != kern::Mode::Default || sel.require_batch_invariance || !has_opt) {
+      fail("gpu: asymmetric K8+V4 KV cache (kv_k8v4) requires --mode default (non-reproducible) and explicit --opt-in kv_k8v4");
     }
   }
   return km;
@@ -135,7 +185,7 @@ inline KvMode resolve_kv_mode(const kern::Selection& sel, std::optional<KvMode> 
   }
   if (const char* ev = std::getenv("VX_KV_DTYPE"); ev && *ev && std::string_view(ev) != "auto") {
     auto p = parse_kv_mode(ev);
-    if (!p.has_value()) fail("gpu: invalid VX_KV_DTYPE={} (expected f16, k32, f32, i8, or auto)", ev);
+    if (!p.has_value()) fail("gpu: invalid VX_KV_DTYPE={} (expected f16, k32, f32, i8, q4, k16v8, k8v4, or auto)", ev);
     return validate_kv_mode(sel, *p);
   }
   for (const auto& f : sel.opt_in) {
@@ -143,17 +193,23 @@ inline KvMode resolve_kv_mode(const kern::Selection& sel, std::optional<KvMode> 
     while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
     while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) sv.remove_suffix(1);
     const std::string cf = kern::canonical_feature_name(sv);
+    if (cf == "kv_q4" && !sel_is_disabled(sel, "kv_q4")) return validate_kv_mode(sel, KvMode::Q4);
+    if (cf == "kv_k8v4" && !sel_is_disabled(sel, "kv_k8v4")) return validate_kv_mode(sel, KvMode::K8V4);
     if (cf == "kv_int8" && !sel_is_disabled(sel, "kv_int8")) return validate_kv_mode(sel, KvMode::Int8);
+    if (cf == "kv_k16v8" && !sel_is_disabled(sel, "kv_k16v8")) return validate_kv_mode(sel, KvMode::K16V8);
     if (cf == "kv_k32" && !sel_is_disabled(sel, "kv_k32")) return validate_kv_mode(sel, KvMode::K32V16);
   }
+  if (sel.has_opt_in("kv_q4") && !sel_is_disabled(sel, "kv_q4")) return validate_kv_mode(sel, KvMode::Q4);
+  if (sel.has_opt_in("kv_k8v4") && !sel_is_disabled(sel, "kv_k8v4")) return validate_kv_mode(sel, KvMode::K8V4);
   if (sel.has_opt_in("kv_int8") && !sel_is_disabled(sel, "kv_int8")) return validate_kv_mode(sel, KvMode::Int8);
+  if (sel.has_opt_in("kv_k16v8") && !sel_is_disabled(sel, "kv_k16v8")) return validate_kv_mode(sel, KvMode::K16V8);
   if (sel.has_opt_in("kv_k32") && !sel_is_disabled(sel, "kv_k32")) return validate_kv_mode(sel, KvMode::K32V16);
   if (sel_is_disabled(sel, "kv_fp16")) return KvMode::F32;
   return validate_kv_mode(sel, kDefaultKvMode);
 }
 
 inline KvMode resolve_kv_mode(const Config& cfg) {
-  return resolve_kv_mode(cfg.sel, cfg.kv_mode);
+  return resolve_kv_mode(effective_selection_for_kv(cfg), cfg.kv_mode);
 }
 
 inline uint64_t sim_vram_bytes_for_device(int stage_or_dev_idx, uint64_t phys_vram_b) {
@@ -267,8 +323,9 @@ inline void resolve_max_context(const model::ModelBinding& mb, Config& cfg, uint
                                   ? cfg.expert_vram_gb * 1e9
                                   : (vram_b >= 15'000'000'000ULL ? 1500e6 : 400e6);
   const KvMode km = resolve_kv_mode(cfg);
-  const double kv_pair_b = static_cast<double>(kv_k_bytes(km) + kv_v_bytes(km)) +
-                           (km == KvMode::Int8 ? (4.0 / 64.0) : 0.0);
+  const double kv_pair_b = 0.5 * static_cast<double>(kv_k_bytes_x2(km) + kv_v_bytes_x2(km)) +
+                           static_cast<double>(kv_k_group_scale_bytes(km) + kv_v_group_scale_bytes(km)) / 64.0 +
+                           ((km == KvMode::Q4 && kv_qjl_env_enabled()) ? (static_cast<double>(kKvQjlBytesPerHead) / 256.0) : 0.0);
   int ix_ratio = 16;
   for (int r : hp.compress_ratios)
     if (r > 0) ix_ratio = r;
@@ -342,6 +399,7 @@ class Engine {
   int open_request();          // a free slot with fresh state, -1 if none
   void close_request(int req);
   void set_slot_lang_guard(int req, bool on);
+  void set_slot_lang_guard_code(int req, int32_t code);
   int position(int req) const;
   void set_position(int req, int pos, int last_eos, const std::vector<int32_t>& hist);
 
@@ -413,6 +471,9 @@ class Engine {
   // Diagnosis: K then V of request slot `req`, positions [0, n), every QSA layer, as fp32 [layer][pos][kv_head][hd]
   // (the values as stored: fp16 KV builds give the rounded values).
   std::vector<float> dump_kv(int req, int n) const;
+  // Runtime LoRA adapters (live GPU scale update works even with captured CUDA Graphs).
+  bool set_lora_scale(const std::string& name_or_idx, float scale);
+  std::vector<lora::AdapterInfo> lora_adapters() const;
 
   struct Impl;
   Impl& impl();  // engine internals for track code (complete type only inside the engine's translation unit)
@@ -431,5 +492,151 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
 void register_engine_kernels(kern::Registry& reg);
 size_t set_weight_cache(bool on);
 void selftest_engine_repairs(int device = 0);
+
+// Resolves effective S4 prefill activation precision (`true` = exact FP16 hi+lo, `false` = lossy FP16 hi-only),
+// shared by S4 `pf_default_cfg` and `SpecEngine::prefix_compat_hash`.
+inline bool pf_resolve_hilo(const kern::Selection& sel, bool throw_on_invalid = false) {
+  const auto& opt = sel.opt_in;
+  const auto& dis = sel.disable;
+  const bool allow_lossy_pf = (sel.mode == kern::Mode::Default && !sel.require_batch_invariance);
+  const bool pf_hi_opted =
+      allow_lossy_pf &&
+      (std::find(opt.begin(), opt.end(), "pf_hi") != opt.end() ||
+       std::find(opt.begin(), opt.end(), "pf-hi") != opt.end()) &&
+      std::find(dis.begin(), dis.end(), "pf_hi") == dis.end() &&
+      std::find(dis.begin(), dis.end(), "pf-hi") == dis.end() &&
+      std::find(dis.begin(), dis.end(), "all") == dis.end() &&
+      std::find(dis.begin(), dis.end(), "*") == dis.end();
+  const char* env_hi = std::getenv("VX_PF_HI");
+  const char* env_hilo = std::getenv("VX_PF_HILO");
+  const char* env_hi_def = std::getenv("VX_PF_HI_DEFAULT");
+  const bool hi_default_on = (env_hi_def && *env_hi_def && std::atoi(env_hi_def) > 0);
+  const bool env_req_hi = (env_hilo && *env_hilo && std::atoi(env_hilo) == 0) ||
+                          (env_hi && *env_hi && std::atoi(env_hi) != 0) ||
+                          hi_default_on;
+  if (env_req_hi && !pf_hi_opted) {
+    if (throw_on_invalid) {
+      fail("prefill: VX_PF_HI=1 / VX_PF_HILO=0 / VX_PF_HI_DEFAULT=1 is lossy and requires Default mode (non-reproducible) and --opt-in pf_hi");
+    }
+    return true;
+  }
+  if (env_hilo && *env_hilo) return std::atoi(env_hilo) != 0;
+  if (env_hi && *env_hi) return std::atoi(env_hi) == 0;
+  if (pf_hi_opted) return false;
+  return true;
+}
+
+// Effective S4 Far-MoE & Dense-R-GEMM environment knobs, shared by prefill/decode execution and L3 compat hashing.
+struct PfFarEnvConfig {
+  bool hi_default_on = false;
+  bool far_default_on = false;
+  int lastdead_env = -1;
+  int keep = -1;
+  int head = -1;
+  int keep2 = -1;
+  int ix_blocks = -1;
+  int topk = -1;
+  int topk2 = -1;
+  int renorm = 0;
+  int near_l28_topk = 0;
+};
+
+inline PfFarEnvConfig resolve_pf_far_env() {
+  auto env_i = [](const char* k, int def) -> int {
+    const char* s = std::getenv(k);
+    return (s && *s) ? std::atoi(s) : def;
+  };
+  PfFarEnvConfig out;
+  out.hi_default_on = env_i("VX_PF_HI_DEFAULT", 0) > 0;
+  out.far_default_on = env_i("VX_PF_FAR", 0) > 0;
+  const char* s_ld = std::getenv("VX_PF_LASTDEAD");
+  out.lastdead_env = (s_ld && *s_ld) ? (std::atoi(s_ld) != 0 ? 1 : 0) : -1;
+  out.keep = env_i("VX_PF_FAR_KEEP", -1);
+  out.head = env_i("VX_PF_FAR_HEAD", -1);
+  out.keep2 = env_i("VX_PF_FAR_KEEP2", -1);
+  out.ix_blocks = env_i("VX_PF_FAR_IX_BLOCKS", -1);
+  out.topk = env_i("VX_PF_FAR_TOPK", -1);
+  out.topk2 = env_i("VX_PF_FAR_TOPK2", -1);
+  out.renorm = env_i("VX_PF_FAR_RENORM", 0);
+  out.near_l28_topk = env_i("VX_PF_NEAR_L28_TOPK", 0);
+  return out;
+}
+
+inline bool pf_hi_dense64_env_on() {
+  const char* v = std::getenv("VX_PF_HI_DENSE64");
+  return (!v || !*v) ? true : (std::atoi(v) != 0);
+}
+
+inline bool pf_sm61_hilo_env_on() {
+  const char* s = std::getenv("VX_PF_SM61_HILO");
+  return (!s || !*s) ? true : (std::atoi(s) != 0);
+}
+
+inline int pf_r_min_rows_env() {
+  const char* e = std::getenv("VX_PF_R_MIN");
+  return (e && *e) ? std::max(1, std::atoi(e)) : 17;
+}
+
+inline int pf_hc_min_rows_env() {
+  const char* s = std::getenv("VX_PF_HC_MIN_R");
+  return (s && *s) ? std::max(17, std::atoi(s)) : 513;
+}
+
+// Deterministic 64-bit digest of all compute-affecting prefill / Dense-R-GEMM / Far-MoE environment settings.
+inline uint64_t pf_compute_env_compat_hash(const kern::Selection& sel,
+                                           bool pf_r_gemm_on = false,
+                                           int pf_r_max_rows = 0,
+                                           bool pf_hi_dense64_on = true) {
+  auto env_i = [](const char* k, int def) -> int {
+    const char* s = std::getenv(k);
+    return (s && *s) ? std::atoi(s) : def;
+  };
+  uint64_t h = 14695981039346656037ULL;
+  auto mix_u64 = [&](uint64_t v) {
+    const uint8_t* b = reinterpret_cast<const uint8_t*>(&v);
+    for (size_t i = 0; i < sizeof(v); ++i) {
+      h ^= static_cast<uint64_t>(b[i]);
+      h *= 1099511628211ULL;
+    }
+  };
+  const bool eff_hilo = pf_resolve_hilo(sel, /*throw_on_invalid=*/false);
+  const PfFarEnvConfig far_cfg = resolve_pf_far_env();
+  const uint64_t bits =
+      (eff_hilo ? 1ULL : 0ULL) |
+      (pf_r_gemm_on ? 2ULL : 0ULL) |
+      (pf_hi_dense64_on ? 4ULL : 0ULL) |
+      (far_cfg.far_default_on ? 8ULL : 0ULL) |
+      (pf_hi_dense64_env_on() ? 16ULL : 0ULL) |
+      (far_cfg.hi_default_on ? 32ULL : 0ULL) |
+      (pf_sm61_hilo_env_on() ? 64ULL : 0ULL);
+  mix_u64(0x5658504643464734ULL);  // "VXPFCFG4"
+  mix_u64(bits);
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(pf_r_max_rows)));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(pf_r_min_rows_env())));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(pf_hc_min_rows_env())));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_DENSE_R_GEMM", -1))));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_DENSE_Q8S", -1))));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_PF_F32_TC", 0))));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_S4_MTP_BATCH", 1))));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_PF_GDN_GCH", 128))));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_PF_GCH6", 1))));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_PF_GCH_COMPACT", 1))));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_PF_T64_MOE", 1))));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_PF_CHUNK", 0))));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_AUTO_PF_CHUNK", 1))));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_PF_TPEP_CHUNK", 0))));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_PF_TPEP_SUB", 0))));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(env_i("VX_PF_TPEP_SEL_ROWS", 0))));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(far_cfg.lastdead_env)));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(far_cfg.keep)));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(far_cfg.head)));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(far_cfg.keep2)));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(far_cfg.ix_blocks)));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(far_cfg.topk)));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(far_cfg.topk2)));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(far_cfg.renorm)));
+  mix_u64(static_cast<uint64_t>(static_cast<int64_t>(far_cfg.near_l28_topk)));
+  return h ? h : 1ULL;
+}
 
 }  // namespace vx::gpu

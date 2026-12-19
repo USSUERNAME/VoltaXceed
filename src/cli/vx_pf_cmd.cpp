@@ -30,9 +30,11 @@
 #include "gguf/gguf.h"
 #include "gpu/engine.h"
 #include "kern/registry.h"
+#include "mistral5/mistral5_engine.h"
 #include "model/qwen4exp.h"
 #include "multi/multi_engine.h"
 #include "multi/split_plan.h"
+#include "spec/dflash2_bridge.h"
 #include "platform/platform.h"
 #include "prefill/prefill.h"
 #include "prefill/host_plan.h"
@@ -244,7 +246,7 @@ gpu::Config engine_config(const Opt& o, size_t longest, size_t n_prompts) {
   if (has(o, "kv")) {
     const std::string kv = get(o, "kv");
     const auto km = parse_kv_mode(kv);
-    if (!km && kv != "auto") fail("unknown --kv mode '{}': expected f16, k32, f32, or i8", kv);
+    if (!km && kv != "auto") fail("unknown --kv mode '{}': expected f16, k32, f32, k16v8, i8, k8v4, or q4", kv);
     c.kv_mode = km;
   }
   if (has(o, "single") && !c.sel.has_opt_in("pf_hi")) {
@@ -347,12 +349,14 @@ void print_times(const char* what, size_t n, const gpu::PfTimes& t) {
 int cmd_pf_kcheck(const std::vector<std::string>& pos, const Opt& o) {
   if (pos.empty()) fail("usage: vx-prefill pf-kcheck <model.gguf> [--rows N] [--timing]");
   const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
-  const auto mb = model::bind_qwen4exp(mf);
+  const auto mb = model::bind_model(mf);
+  if (mb.hp.is_mistral5()) return mistral5::run_cli_kcheck(mf, mb, o);
   gpu::Config c = engine_config(o, 256, 1);
   gpu::PfConfig pc = pf_config(o, c.sel);
   pc.chunk = std::min(pc.chunk, 4096);
   pc.sub = std::min(pc.sub, 512);
-  reserve_prefill(c, pf_workspace_bytes(mb, pc, c.max_context, c.max_requests));
+  const bool d2_tap_kc = ::vx::spec::dflash2::enabled() && !::vx::spec::dflash2::tap_dump_enabled();
+  reserve_prefill(c, pf_workspace_bytes(mb, pc, c.max_context, c.max_requests, -1, d2_tap_kc));
   gpu::Engine eng(mf, mb, c);
   gpu::Prefiller pf(eng, pc);
   std::printf("%s\n", pf.report().c_str());
@@ -376,7 +380,8 @@ int cmd_pf_kcheck(const std::vector<std::string>& pos, const Opt& o) {
 int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
   if (pos.empty() || !has(o, "prompts")) fail("usage: vx-prefill prefill <model.gguf> --prompts FILE[,FILE..] [options] (see src/cli/vx_pf_cmd.cpp)");
   const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
-  const auto mb = model::bind_qwen4exp(mf);
+  const auto mb = model::bind_model(mf);
+  if (mb.hp.is_mistral5()) return mistral5::run_cli_prefill(mf, mb, o);
   struct P {
     std::string name;
     std::vector<int32_t> ids;
@@ -405,8 +410,9 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
   // --auto-size: the workspace budget is fixed before the load (--workspace-gb, else the bound of --chunk / --sub), so
   // the expert cache and with it the stream per pass are known after it; then (chunk, sub-chunk) inside the budget
   const bool auto_size = has(o, "auto-size");
-  const double budget = pc.workspace_gb >= 0 ? pc.workspace_gb * 1e9 : pf_workspace_bytes(mb, pc, c.max_context, c.max_requests);
-  const double ws = auto_size ? budget : pf_workspace_bytes(mb, pc, c.max_context, c.max_requests);
+  const bool d2_tap_pf = ::vx::spec::dflash2::enabled() && !::vx::spec::dflash2::tap_dump_enabled();
+  const double budget = pc.workspace_gb >= 0 ? pc.workspace_gb * 1e9 : pf_workspace_bytes(mb, pc, c.max_context, c.max_requests, -1, d2_tap_pf);
+  const double ws = auto_size ? budget : pf_workspace_bytes(mb, pc, c.max_context, c.max_requests, -1, d2_tap_pf);
   if (has(o, "stages")) {
     // Multi-GPU TP+EP, Hybrid (PP + TP+EP), or Pipeline S4 prefill via MultiEngine.
     // Leave prefill_workspace_bytes unset (-1) unless --workspace-gb is explicitly given so split_plan
@@ -493,7 +499,7 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
       gpu::PfConfig q = pc;
       q.chunk = ch;
       q.sub = sb;
-      return pf_workspace_bytes(mb, q, c.max_context, c.max_requests, st.layer_max_bytes);
+      return pf_workspace_bytes(mb, q, c.max_context, c.max_requests, st.layer_max_bytes, d2_tap_pf);
     });
     std::printf("auto size: budget %.2f GB (free %.2f GB), stream %.2f s/pass over %d layers (max layer %.3f GB), t(4096) %.0f us/row -> chunk %d, "
                 "sub-chunk %d, %.0f us/row\n",
@@ -1014,7 +1020,8 @@ int cmd_pf_oomtest(const std::vector<std::string>& pos, const Opt& o) {
     longest = std::max(longest, ids.back().size());
   }
   gpu::Config c = engine_config(o, longest, ids.size());
-  reserve_prefill(c, pf_workspace_bytes(mb, gpu::PfConfig{}, c.max_context, c.max_requests));  // the engine's default reservation
+  const bool d2_tap_oom = ::vx::spec::dflash2::enabled() && !::vx::spec::dflash2::tap_dump_enabled();
+  reserve_prefill(c, pf_workspace_bytes(mb, gpu::PfConfig{}, c.max_context, c.max_requests, -1, d2_tap_oom));  // the engine's default reservation
   gpu::Engine eng(mf, mb, c);
   std::printf("load done\n%s", eng.load_report().c_str());
   gpu::PfVramHold hold;
