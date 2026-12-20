@@ -1,5 +1,10 @@
 #include "core/env_registry.h"
 #include "core/parse_util.h"
+#include "mistral5/mistral5_cpu_moe.h"
+#include "mistral5/mistral5_env.h"
+#include "mistral5/mistral5_ep_aux.h"
+#include "mistral5/mistral5_spec_plan.h"
+#include "quant/vtq.h"
 #include "serve/anthropic.h"
 #include "serve/backend.h"
 #include "serve/chat_template.h"
@@ -11,6 +16,7 @@
 #include "serve/sched.h"
 #include "serve/selection_opts.h"
 #include "serve/tokenizer.h"
+#include "spec/adaptive_relax.h"
 #include "spec/dmtp_policy.h"
 #include "spec/drafter_file.h"
 
@@ -645,6 +651,26 @@ void test_dmtp_policy_host() {
     check(!tc.attn_mix, "Flash-Next H=2560 defaults to hc4_mean");
     check((tc.layers == std::array<int, 5>{5, 15, 25, 35, 45}), "Flash-Next default tap layers");
   }
+  // Mistral 5 H=3072 (40 layers) defaults to wide_res_readout (attn_mix=false) + {4, 12, 20, 28, 36}
+  {
+    TapConfigInputs in;
+    in.hidden_size = 3072;
+    in.target_body_layers = 40;
+    const TapConfig tc = resolve_tap_config_from_inputs(in);
+    check(!tc.attn_mix, "Mistral 5 H=3072 defaults to attn_mix=false");
+    check((tc.layers == std::array<int, 5>{4, 12, 20, 28, 36}), "Mistral 5 default tap layers");
+    check(tc.slot_for_layer(20) == 2 && tc.is_last_tap_layer(36), "Mistral 5 TapConfig lookup helpers");
+  }
+  // Mistral 5 H=3072 with explicit attn_mix shifts defaults to {5, 13, 21, 29, 37} (all < 40)
+  {
+    TapConfigInputs in;
+    in.hidden_size = 3072;
+    in.target_body_layers = 40;
+    in.env_tap_mode = "attn_mix";
+    const TapConfig tc = resolve_tap_config_from_inputs(in);
+    check(tc.attn_mix, "Mistral 5 explicit attn_mix honored");
+    check((tc.layers == std::array<int, 5>{5, 13, 21, 29, 37}), "Mistral 5 attn_mix tap layers");
+  }
   // Out-of-range layer (e.g. nextn layer 40 on 40-layer Qwen4) throws
   {
     TapConfigInputs in;
@@ -830,6 +856,50 @@ void test_parse_util_and_env_registry() {
   }
   check(seen.size() == vx::kPublicEnvVars.size() && seen.size() >= 45, "env registry populated");
   check(api_key_secret, "VX_API_KEY must be marked secret for redaction");
+
+  // Feed every registered Mistral 5 public VX_M5_* default straight from kPublicEnvVars into the real parsers
+  {
+    using namespace vx::mistral5;
+    int m5_checked = 0;
+    for (const auto& ev : vx::kPublicEnvVars) {
+      if (ev.category != "mistral5") continue;
+      const std::string def_s(ev.default_val);
+      if (ev.name == "VX_M5_EP_AUX") {
+        check(parse_m5_tristate_env(ev.name, def_s.c_str()) == M5TriState::Auto, "VX_M5_EP_AUX default parses as Auto");
+      } else if (ev.name == "VX_M5_P2P") {
+        check(parse_m5_tristate_env(ev.name, def_s.c_str()) == M5TriState::Auto, "VX_M5_P2P default parses as Auto");
+      } else if (ev.name == "VX_M5_EP_AUX_EXPS") {
+        check(!parse_m5_auto_positive_int_env(ev.name, def_s.c_str()).has_value(),
+              "VX_M5_EP_AUX_EXPS default 'auto' parses as unset");
+      } else if (ev.name == "VX_M5_CPU_THREADS") {
+        check(!parse_m5_auto_positive_int_env(ev.name, def_s.c_str(), true).has_value(),
+              "VX_M5_CPU_THREADS default 'auto' parses as unset");
+      } else if (ev.name == "VX_M5_PREFILL_CPU_PCT") {
+        check(!parse_m5_auto_nonneg_int_env(ev.name, def_s.c_str()).has_value(),
+              "VX_M5_PREFILL_CPU_PCT default 'auto' parses as unset");
+      } else if (ev.name == "VX_M5_LL128") {
+        const auto v = parse_m5_auto_nonneg_int_env(ev.name, def_s.c_str());
+        check(v.has_value() && *v == 1, "VX_M5_LL128 default parses as 1");
+      } else {
+        const M5TriState ts = parse_m5_tristate_env(ev.name, def_s.c_str());
+        check(ts == M5TriState::On || ts == M5TriState::Off || ts == M5TriState::Auto,
+              "VX_M5_* tristate default parses cleanly");
+      }
+      ++m5_checked;
+    }
+    check(m5_checked == 13, "all 13 public VX_M5_* env vars verified against real parsers");
+    check(parse_m5_tristate_env("VX_M5_P2P", "AUTO") == M5TriState::Auto, "VX_M5_P2P uppercase AUTO");
+    check(parse_m5_tristate_env("VX_M5_P2P", "0") == M5TriState::Off, "VX_M5_P2P 0 -> Off");
+    check(parse_m5_tristate_env("VX_M5_P2P", "1") == M5TriState::On, "VX_M5_P2P 1 -> On");
+    check(parse_m5_auto_positive_int_env("VX_M5_EP_AUX_EXPS", "112") == 112, "VX_M5_EP_AUX_EXPS 112");
+    check(!parse_m5_auto_positive_int_env("VX_M5_CPU_THREADS", "0", true).has_value(), "VX_M5_CPU_THREADS 0 -> auto");
+    expect_throw([] { return parse_m5_auto_positive_int_env("VX_M5_EP_AUX_EXPS", "0"); },
+                 "VX_M5_EP_AUX_EXPS=0 rejected");
+    expect_throw([] { return parse_m5_auto_positive_int_env("VX_M5_EP_AUX_EXPS", "invalid"); },
+                 "VX_M5_EP_AUX_EXPS=invalid rejected");
+    expect_throw([] { return parse_m5_tristate_env("VX_M5_P2P", "bogus"); }, "VX_M5_P2P=bogus rejected");
+    expect_throw([] { return parse_m5_tristate_env("VX_M5_EP_AUX", "-1"); }, "VX_M5_EP_AUX=-1 rejected");
+  }
 
   // Validate shared Selection builder (`vx serve` + `vx bench`) batch-invariance propagation
   {
@@ -3662,7 +3732,7 @@ void test_pr48_r5_exact_prompt_reuse_only_for_pf_far() {
   std::vector<int32_t> p_a(256);
   for (int i = 0; i < 256; ++i) p_a[static_cast<size_t>(i)] = 20 + (i % 100);
 
-  // Prompt B (shorter, 96 tokens) shares first 64 tokens with A (Codex exact repro: A=4096 vs B=1536 sharing 1024)
+  // Prompt B (shorter, 96 tokens) shares first 64 tokens with A (regression test: A=4096 vs B=1536 sharing 1024)
   std::vector<int32_t> p_b(p_a.begin(), p_a.begin() + 64);
   for (int i = 0; i < 32; ++i) p_b.push_back(250 + i);
 
@@ -4319,6 +4389,460 @@ void test_mistral5_tekken_and_serve_protocol() {
   sched.stop();
 }
 
+void test_mistral5_cpu_moe_wave2_parity() {
+  using namespace vx::mistral5;
+  constexpr int D_lat = 256;
+  constexpr int exp_ff = 256;
+  constexpr int nb_lat = D_lat / 128;
+  constexpr int nb_ff = exp_ff / 128;
+  constexpr float clamp_c = 16.0f;
+
+  // Deterministic synthetic VTQ experts (T3 & T4) with finite FP16 block scales (0x3400 = 0.25).
+  auto make_vtq_matrix = [](int vtype, int rows, int n_blocks, uint32_t seed) {
+    const size_t bb = static_cast<size_t>(vx::quant::vtq::block_bytes(vtype));
+    std::vector<uint8_t> buf(static_cast<size_t>(rows) * static_cast<size_t>(n_blocks) * bb, 0u);
+    uint32_t st = seed;
+    auto next_u32 = [&]() {
+      st = st * 1664525u + 1013904223u;
+      return st;
+    };
+    for (int r = 0; r < rows; ++r) {
+      for (int b = 0; b < n_blocks; ++b) {
+        uint8_t* p = buf.data() + (static_cast<size_t>(r) * n_blocks + b) * bb;
+        p[0] = 0x00u;
+        p[1] = 0x34u;  // FP16 0.25
+        for (size_t k = 2; k < bb; ++k) p[k] = static_cast<uint8_t>((next_u32() >> 16) & 0xFFu);
+      }
+    }
+    return buf;
+  };
+
+  constexpr int kExps = 3;
+  const int vtypes[kExps] = {vx::quant::vtq::kVTQ_T3, vx::quant::vtq::kVTQ_T4, vx::quant::vtq::kVTQ_T3P5};
+  std::vector<std::vector<uint8_t>> up_raw(kExps), dn_raw(kExps);
+  for (int e = 0; e < kExps; ++e) {
+    up_raw[e] = make_vtq_matrix(vtypes[e], exp_ff, nb_lat, 100u + static_cast<uint32_t>(e) * 17u);
+    dn_raw[e] = make_vtq_matrix(vtypes[e], D_lat, nb_ff, 500u + static_cast<uint32_t>(e) * 31u);
+  }
+
+  // Test R=35 (exercises T=32 full-mask + T=3 tail, T=17, T=3!)
+  // vs R=65 (large-batch parallel reduce with identical inputs for rows 0..34) across 1t vs 4t and i8 vs f32!
+  constexpr int R_small = 35;
+  constexpr int R_large = 65;
+  std::vector<float> z_in_large(static_cast<size_t>(R_large) * D_lat, 0.0f);
+  for (int r = 0; r < R_large; ++r) {
+    for (int d = 0; d < D_lat; ++d) {
+      z_in_large[static_cast<size_t>(r) * D_lat + d] = std::sin(0.031f * static_cast<float>(r * 13 + d + 1)) * 0.6f;
+    }
+  }
+
+  std::vector<int32_t> rows_small;
+  std::vector<float> w_small;
+  std::vector<CpuMoeTask> tasks_small(kExps);
+  // Expert 0: all 35 rows (hits T=32 full-mask decode-once + T=3 tail!)
+  // Expert 1: 17 rows (hits T=17 multi-cell decode-once!)
+  // Expert 2: 3 rows (hits T=3 standard unrolled path!)
+  {
+    int cur = 0;
+    tasks_small[0] = {up_raw[0].data(), dn_raw[0].data(), vtypes[0], vtypes[0], cur, cur + R_small};
+    for (int r = 0; r < R_small; ++r) {
+      rows_small.push_back(r);
+      w_small.push_back(0.25f + 0.02f * static_cast<float>(r % 5));
+    }
+    cur += R_small;
+    tasks_small[1] = {up_raw[1].data(), dn_raw[1].data(), vtypes[1], vtypes[1], cur, cur + 17};
+    for (int i = 0; i < 17; ++i) {
+      rows_small.push_back((i * 2) % R_small);
+      w_small.push_back(0.4f + 0.03f * static_cast<float>(i));
+    }
+    cur += 17;
+    tasks_small[2] = {up_raw[2].data(), dn_raw[2].data(), vtypes[2], vtypes[2], cur, cur + 3};
+    for (int i = 0; i < 3; ++i) {
+      rows_small.push_back(i * 5);
+      w_small.push_back(0.35f);
+    }
+  }
+
+  M5CpuMoePool pool1(-1, 1);
+  M5CpuMoePool pool4(-1, 4);
+
+  for (bool use_i8 : {true, false}) {
+    // 1) Reference: execute each row r in [0..R_small) individually with R=1 (single-cell T=1 path)
+    std::vector<float> z_ref(static_cast<size_t>(R_small) * D_lat, 0.0f);
+    for (int r = 0; r < R_small; ++r) {
+      std::vector<int32_t> r1_rows;
+      std::vector<float> r1_w;
+      std::vector<CpuMoeTask> r1_tasks;
+      for (int e = 0; e < kExps; ++e) {
+        const int cs = static_cast<int>(r1_rows.size());
+        for (int c = tasks_small[e].cell_start; c < tasks_small[e].cell_end; ++c) {
+          if (rows_small[static_cast<size_t>(c)] == r) {
+            r1_rows.push_back(0);
+            r1_w.push_back(w_small[static_cast<size_t>(c)]);
+          }
+        }
+        const int ce = static_cast<int>(r1_rows.size());
+        r1_tasks.push_back({up_raw[e].data(), dn_raw[e].data(), vtypes[e], vtypes[e], cs, ce});
+      }
+      pool1.execute(r1_tasks.data(), kExps, r1_rows.data(), r1_w.data(),
+                    z_in_large.data() + static_cast<size_t>(r) * D_lat,
+                    1, D_lat, exp_ff, clamp_c, use_i8, true, z_ref.data() + static_cast<size_t>(r) * D_lat);
+    }
+
+    // 2) Batched R=35 (4-thread work-stealing + T=5..32 decode-once) must be bit-identical!
+    std::vector<float> z_small_4t(static_cast<size_t>(R_small) * D_lat, 0.0f);
+    pool4.execute(tasks_small.data(), kExps, rows_small.data(), w_small.data(),
+                  z_in_large.data(), R_small, D_lat, exp_ff, clamp_c, use_i8, true, z_small_4t.data());
+
+    // 3) Batched R=65 (identical tasks on rows 0..34) must also be bit-identical!
+    std::vector<float> z_large_4t(static_cast<size_t>(R_large) * D_lat, 0.0f);
+    pool4.execute(tasks_small.data(), kExps, rows_small.data(), w_small.data(),
+                  z_in_large.data(), R_large, D_lat, exp_ff, clamp_c, use_i8, true, z_large_4t.data());
+
+    size_t bit_diffs_small = 0, bit_diffs_large = 0;
+    for (size_t i = 0; i < z_ref.size(); ++i) {
+      uint32_t u_ref = 0, u_s = 0, u_l = 0;
+      std::memcpy(&u_ref, &z_ref[i], 4);
+      std::memcpy(&u_s, &z_small_4t[i], 4);
+      std::memcpy(&u_l, &z_large_4t[i], 4);
+      if (u_ref != u_s) ++bit_diffs_small;
+      if (u_ref != u_l) ++bit_diffs_large;
+    }
+    check(bit_diffs_small == 0,
+          use_i8 ? "M5CpuMoePool Wave2 i8 R=35+T32 multi-cell matches R=1 bit-exactly"
+                 : "M5CpuMoePool Wave2 f32 R=35 matches R=1 bit-exactly");
+    check(bit_diffs_large == 0,
+          use_i8 ? "M5CpuMoePool Wave2 i8 R=65+T32 multi-cell matches R=1 bit-exactly"
+                 : "M5CpuMoePool Wave2 f32 R=65 matches R=1 bit-exactly");
+
+    // 4) Large-batch Phase-3 parallel reduction (>65536 elements: total_cells=280, D_lat=256 => 71680 > 65536)
+    //    must match 1-thread serial reduction bit-for-bit across all 260 rows AND match R=1 reference on rows 0..34!
+    constexpr int R_par = 260;
+    std::vector<float> z_in_par(static_cast<size_t>(R_par) * D_lat, 0.0f);
+    for (int r = 0; r < R_par; ++r) {
+      for (int d = 0; d < D_lat; ++d) {
+        z_in_par[static_cast<size_t>(r) * D_lat + d] =
+            (r < R_large) ? z_in_large[static_cast<size_t>(r) * D_lat + d]
+                          : std::sin(0.031f * static_cast<float>(r * 13 + d + 1)) * 0.6f;
+      }
+    }
+    std::vector<int32_t> rows_par;
+    std::vector<float> w_par;
+    std::vector<CpuMoeTask> tasks_par(kExps);
+    {
+      int cur = 0;
+      tasks_par[0] = {up_raw[0].data(), dn_raw[0].data(), vtypes[0], vtypes[0], cur, cur + R_par};
+      for (int r = 0; r < R_par; ++r) {
+        rows_par.push_back(r);
+        w_par.push_back(0.25f + 0.02f * static_cast<float>(r % 5));
+      }
+      cur += R_par;
+      tasks_par[1] = {up_raw[1].data(), dn_raw[1].data(), vtypes[1], vtypes[1], cur, cur + 17};
+      for (int i = 0; i < 17; ++i) {
+        rows_par.push_back((i * 2) % R_small);
+        w_par.push_back(0.4f + 0.03f * static_cast<float>(i));
+      }
+      cur += 17;
+      tasks_par[2] = {up_raw[2].data(), dn_raw[2].data(), vtypes[2], vtypes[2], cur, cur + 3};
+      for (int i = 0; i < 3; ++i) {
+        rows_par.push_back(i * 5);
+        w_par.push_back(0.35f);
+      }
+    }
+    std::vector<float> z_par_1t(static_cast<size_t>(R_par) * D_lat, 0.0f);
+    std::vector<float> z_par_4t(static_cast<size_t>(R_par) * D_lat, 0.0f);
+    pool1.execute(tasks_par.data(), kExps, rows_par.data(), w_par.data(),
+                  z_in_par.data(), R_par, D_lat, exp_ff, clamp_c, use_i8, true, z_par_1t.data());
+    pool4.execute(tasks_par.data(), kExps, rows_par.data(), w_par.data(),
+                  z_in_par.data(), R_par, D_lat, exp_ff, clamp_c, use_i8, true, z_par_4t.data());
+    size_t bit_diffs_par_all = 0, bit_diffs_par_ref = 0;
+    for (size_t i = 0; i < z_par_4t.size(); ++i) {
+      uint32_t u1 = 0, u4 = 0;
+      std::memcpy(&u1, &z_par_1t[i], 4);
+      std::memcpy(&u4, &z_par_4t[i], 4);
+      if (u1 != u4) ++bit_diffs_par_all;
+      if (i < z_ref.size()) {
+        uint32_t ur = 0;
+        std::memcpy(&ur, &z_ref[i], 4);
+        if (ur != u4) ++bit_diffs_par_ref;
+      }
+    }
+    check(bit_diffs_par_all == 0 && bit_diffs_par_ref == 0,
+          use_i8 ? "M5CpuMoePool i8 280-cell (>65536 elems) Phase-3 parallel reduce matches 1t & R=1 bit-exactly"
+                 : "M5CpuMoePool f32 280-cell (>65536 elems) Phase-3 parallel reduce matches 1t & R=1 bit-exactly");
+  }
+}
+
+void test_mistral5_fused_batch_plan_and_adaptive_relax() {
+  using namespace vx::mistral5;
+
+  // 1) Multi-slot (B = 1..4) M5FusedVerifyPlan eligibility & layout checks
+  {
+    const std::vector<int> pos_dense = {32, 64, 128, 256, 512};
+    const std::vector<uint8_t> act_all = {1, 1, 1, 1, 1};
+    for (int B = 1; B <= 4; ++B) {
+      std::vector<int> sls;
+      for (int b = 0; b < B; ++b) sls.push_back(b);
+      const auto p = plan_m5_fused_verify_batch(sls, pos_dense, act_all, /*depth=*/3, /*verify_top_k=*/0,
+                                                /*max_ll8_rows=*/16, /*max_verify_chain=*/4, /*max_ver_chains=*/8,
+                                                /*min_cells_cap=*/640, /*k_top=*/10, /*max_gpu_topk=*/128,
+                                                /*max_context=*/8192, /*idx_topk=*/2048, /*pp_hybrid=*/false);
+      check(p.eligible && p.batch_size == B && p.depth == 3 && p.chain_len == 4 &&
+                p.total_rows == B * 4 && p.total_drafts == B * 3 && !p.need_sparse,
+            "fused verify batch plan accepts B=1..4 lossless dense waves");
+    }
+
+    // Relaxed / mixed VX_ADAPTIVE_RELAX C=4 wave (verify_top_k=20)
+    const auto p_rel = plan_m5_fused_verify_batch({0, 1, 2, 3}, pos_dense, act_all, 3, 20,
+                                                  16, 4, 8, 640, 10, 128, 8192, 2048, false);
+    check(p_rel.eligible && p_rel.batch_size == 4 && p_rel.total_rows == 16 && !p_rel.need_sparse,
+          "fused verify batch plan accepts B=4 relaxed/mixed wave with verify_top_k=20");
+
+    // Mixed short + long slots (pos 100 and pos 3000): eligible with need_sparse=true (mqa_decode checks per-row!)
+    const std::vector<int> pos_mixed = {100, 3000, 2048, 2500};
+    const std::vector<uint8_t> act4 = {1, 1, 1, 1};
+    const auto p_mix = plan_m5_fused_verify_batch({0, 1, 2, 3}, pos_mixed, act4, 3, 0,
+                                                  16, 4, 8, 640, 10, 128, 8192, 2048, false);
+    check(p_mix.eligible && p_mix.need_sparse && p_mix.total_rows == 16,
+          "fused verify batch plan accepts mixed short+long slots when max_mp0 >= idx_topk");
+
+    // Boundary straddling (max_end_pos > 2048 while max_mp0 < 2048) must fall back cleanly
+    const std::vector<int> pos_straddle = {100, 2046};
+    const std::vector<uint8_t> act2 = {1, 1};
+    check(!plan_m5_fused_verify_batch({0, 1}, pos_straddle, act2, 3, 0,
+                                      16, 4, 8, 640, 10, 128, 8192, 2048, false).eligible,
+          "fused verify batch plan rejects sparse boundary straddle");
+
+    // Duplicate slot rejection
+    check(!plan_m5_fused_verify_batch({0, 1, 0}, pos_dense, act_all, 3, 0,
+                                      16, 4, 8, 640, 10, 128, 8192, 2048, false).eligible,
+          "fused verify batch plan rejects duplicate slot in wave");
+
+    // Inactive slot, pos==0, max_context overflow, >16 rows, cells overflow, pp_hybrid B>1, bad top_k
+    const std::vector<uint8_t> act_inact = {1, 0, 1, 1, 1};
+    check(!plan_m5_fused_verify_batch({0, 1}, pos_dense, act_inact, 3, 0,
+                                      16, 4, 8, 640, 10, 128, 8192, 2048, false).eligible,
+          "fused verify batch plan rejects inactive slot");
+    check(!plan_m5_fused_verify_batch({0, 1}, {0, 32}, act2, 3, 0,
+                                      16, 4, 8, 640, 10, 128, 8192, 2048, false).eligible,
+          "fused verify batch plan rejects slot at pos==0");
+    check(!plan_m5_fused_verify_batch({0, 1}, {8190, 32}, act2, 3, 0,
+                                      16, 4, 8, 640, 10, 128, 8192, 2048, false).eligible,
+          "fused verify batch plan rejects max_context overflow");
+    check(!plan_m5_fused_verify_batch({0, 1, 2, 3, 4}, pos_dense, act_all, 3, 0,
+                                      16, 4, 8, 640, 10, 128, 8192, 2048, false).eligible,
+          "fused verify batch plan rejects B*4=20 > max_ll8_rows=16");
+    check(!plan_m5_fused_verify_batch({0, 1, 2, 3}, pos_dense, act_all, 3, 0,
+                                      16, 4, 8, 120, 10, 128, 8192, 2048, false).eligible,
+          "fused verify batch plan rejects total_rows*k_top > min_cells_cap");
+    check(!plan_m5_fused_verify_batch({0, 1}, pos_dense, act_all, 3, 0,
+                                      16, 4, 8, 640, 10, 128, 8192, 2048, /*pp_hybrid=*/true).eligible,
+          "fused verify batch plan rejects pp_hybrid with B>1");
+    check(plan_m5_fused_verify_batch({0}, pos_dense, act_all, 3, 0,
+                                     16, 4, 8, 640, 10, 128, 8192, 2048, /*pp_hybrid=*/true).eligible,
+          "fused verify batch plan accepts pp_hybrid with B==1");
+    check(!plan_m5_fused_verify_batch({0}, pos_dense, act_all, 3, 129,
+                                      16, 4, 8, 640, 10, 128, 8192, 2048, false).eligible,
+          "fused verify batch plan rejects verify_top_k > max_gpu_topk");
+
+    // Uniform wave depth resolver
+    check(resolve_m5_fused_wave_depth({3, 3, 3, 3}, 16) == 3, "resolve_m5_fused_wave_depth accepts 4x d=3 (16 rows)");
+    check(resolve_m5_fused_wave_depth({3, 3, 3, 3, 3}, 16) == 0, "resolve_m5_fused_wave_depth rejects 5x d=3 (20 rows)");
+    check(resolve_m5_fused_wave_depth({3, 2, 3}, 16) == 0, "resolve_m5_fused_wave_depth rejects non-uniform depths");
+    check(resolve_m5_fused_wave_depth({0, 0}, 16) == 0, "resolve_m5_fused_wave_depth rejects zero depth");
+  }
+
+  // 2) AdaptiveRelaxState trajectories for Mistral 5 d = 3 Native MTP
+  {
+    using vx::spec::AdaptiveRelaxState;
+    constexpr float kBaseR = 0.30f;
+
+    // (a) High exact-hit structured/code trajectory -> bypass after warmup, periodic probe at window 8
+    AdaptiveRelaxState st_code;
+    check(st_code.effective_relax_r(kBaseR, /*enabled=*/true) == kBaseR,
+          "AdaptiveRelax d=3 warmup window 0 keeps base_r");
+    st_code.observe(/*drafted=*/3, /*accepted=*/3, /*relaxed=*/0, kBaseR);
+    check(st_code.effective_relax_r(kBaseR, true) == kBaseR,
+          "AdaptiveRelax d=3 warmup window 1 keeps base_r");
+    st_code.observe(3, 3, 0, kBaseR);
+    check(st_code.effective_relax_r(kBaseR, true) == 0.0f,
+          "AdaptiveRelax d=3 high exact-hit (3/3) enters strict-exact bypass (0.0)");
+    for (int w = 0; w < AdaptiveRelaxState::kProbePeriod; ++w) {
+      const float r_w = st_code.effective_relax_r(kBaseR, true);
+      check(r_w == 0.0f, "AdaptiveRelax d=3 stays in bypass before probe period");
+      st_code.observe(3, 3, 0, r_w);
+    }
+    check(st_code.effective_relax_r(kBaseR, true) == kBaseR,
+          "AdaptiveRelax d=3 re-probes at base_r after kProbePeriod bypass windows");
+
+    // (b) Healthy prose rescue trajectory (1 exact + 1 relaxed of d=3, no downstream collapse) retains base_r
+    AdaptiveRelaxState st_prose;
+    for (int w = 0; w < 6; ++w) {
+      const float r_w = st_prose.effective_relax_r(kBaseR, true);
+      check(r_w >= kBaseR && r_w <= AdaptiveRelaxState::kMaxEffectiveR,
+            "AdaptiveRelax d=3 prose stays within [base_r, kMaxEffectiveR] (never looser)");
+      st_prose.observe(3, 2, 1, r_w);
+    }
+    check(st_prose.effective_relax_r(kBaseR, true) == kBaseR,
+          "AdaptiveRelax d=3 healthy prose retains full base_r");
+
+    // (c) Post-relax collapse trajectory (relaxed window followed by acc==0 collapse) backs off to bypass
+    AdaptiveRelaxState st_drift;
+    for (int w = 0; w < 10; ++w) {
+      const float r_w = st_drift.effective_relax_r(kBaseR, true);
+      if (w % 2 == 0) {
+        st_drift.observe(3, 1, 1, r_w);  // relaxed accept
+      } else {
+        st_drift.observe(3, 0, 0, r_w);  // immediate collapse on next window
+      }
+    }
+    check(st_drift.effective_relax_r(kBaseR, true) == 0.0f,
+          "AdaptiveRelax d=3 repeated post-relax collapse backs off to 0.0 bypass");
+    check(st_drift.effective_relax_r(kBaseR, /*enabled=*/false) == kBaseR,
+          "AdaptiveRelax disabled returns base_r unchanged");
+    check(st_drift.effective_relax_r(0.0f, true) == 0.0f,
+          "AdaptiveRelax with base_r=0 always returns 0.0");
+  }
+
+  // 3) DFlash2 / D2TAP02 prefix snapshot & restore policy regression (tap-only vs live vs live+tap)
+  {
+    // Tap-dump-only session (VX_DFLASH2_TAP_DIR set, VX_DFLASH2_MODEL unset):
+    // must NOT snapshot live KV, must NOT invalidate/bump fallback on pos > 0 restore,
+    // must keep committing taps, must reset on pos == 0 restore, and disables scheduler snapshot reuse.
+    check(!m5_d2_should_snapshot(/*d2_active=*/false, /*has_sess=*/true, /*slot_pos=*/64, /*d2_invalid=*/false),
+          "tap-only session skips live DFlash2 snapshot_req");
+    check(plan_m5_d2_restore_action(/*d2_active=*/false, /*has_sess=*/true, /*restore_pos=*/64, /*snap_valid=*/false) ==
+              M5D2RestoreAction::None,
+          "tap-only positive-pos restore returns None (no invalidation / no false fallback)");
+    check(plan_m5_d2_restore_action(/*d2_active=*/false, /*has_sess=*/true, /*restore_pos=*/0, /*snap_valid=*/false) ==
+              M5D2RestoreAction::ResetSlot,
+          "tap-only pos==0 restore resets slot cleanly");
+    check(m5_d2_should_commit(/*has_sess=*/true, /*has_tap_buf=*/true,
+                              /*d2_active=*/false, /*d2_tap_dump=*/true, /*d2_invalid=*/false),
+          "tap-only session continues D2TAP commits after positive-pos restore");
+    check(!m5_backend_snapshots_allowed(/*has_dflash2_tap_dump=*/true),
+          "backend disables prefix-cache snapshot reuse in D2TAP dump mode");
+    check(m5_backend_snapshots_allowed(/*has_dflash2_tap_dump=*/false),
+          "backend enables prefix-cache snapshots when D2TAP dump is off");
+
+    // Live-only DFlash2 session (d2_active=true, d2_tap_dump=false):
+    check(m5_d2_should_snapshot(true, true, 64, false),
+          "live DFlash2 snapshots valid positive-pos slot");
+    check(!m5_d2_should_snapshot(true, true, 64, true),
+          "live DFlash2 skips snapshot when slot is already invalidated");
+    check(plan_m5_d2_restore_action(true, true, 64, true) == M5D2RestoreAction::RestoreKv,
+          "live DFlash2 restores KV when snapshot is valid");
+    check(plan_m5_d2_restore_action(true, true, 64, false) == M5D2RestoreAction::InvalidateKv,
+          "live DFlash2 invalidates KV on missing snapshot");
+    check(plan_m5_d2_restore_action(true, true, 0, false) == M5D2RestoreAction::ResetSlot,
+          "live DFlash2 resets slot when restoring pos==0 snapshot");
+    check(!m5_d2_should_commit(true, true, true, false, /*d2_invalid=*/true),
+          "live-only session skips commit after KV invalidation fallback");
+
+    // Live + Tap simultaneous session (d2_active=true, d2_tap_dump=true):
+    // even if live KV falls back (d2_invalid=true), D2TAP commit must remain active!
+    check(m5_d2_should_commit(true, true, true, true, /*d2_invalid=*/true),
+          "live+tap session preserves D2TAP recording even after live KV fallback");
+  }
+
+  // 4) Fast Path A (MtpChainVerify) policy gating regression (--depth-rule & confidence thresholds)
+  {
+    check(m5_fused_policy_eligible(true, false, false, 0.0f, false, 0.0, -1.0, -1.0, -1.0),
+          "Fast Path A accepts unshaped greedy item without confidence/depth_rule gating");
+    check(!m5_fused_policy_eligible(true, false, false, 0.0f, /*has_depth_rule=*/true, 0.0, -1.0, -1.0, -1.0),
+          "Fast Path A rejects item with active --depth-rule");
+    check(!m5_fused_policy_eligible(true, false, false, 0.5f, false, 0.0, -1.0, -1.0, -1.0),
+          "Fast Path A rejects item with q_conf > 0");
+    check(!m5_fused_policy_eligible(true, false, false, 0.0f, false, 0.25, -1.0, -1.0, -1.0),
+          "Fast Path A rejects item with expand_min_path_q > 0");
+    check(!m5_fused_policy_eligible(true, false, false, 0.0f, false, 0.0, 0.4, -1.0, -1.0),
+          "Fast Path A rejects item with d2_qconf >= 0");
+    check(!m5_fused_policy_eligible(true, false, false, 0.0f, false, 0.0, -1.0, 0.4, -1.0),
+          "Fast Path A rejects item with d3_qconf >= 0");
+    check(!m5_fused_policy_eligible(true, false, false, 0.0f, false, 0.0, -1.0, -1.0, 0.3),
+          "Fast Path A rejects item with d3_path_q >= 0");
+  }
+}
+
+void test_mistral5_ep_aux_nk_planner() {
+  using namespace vx::mistral5;
+  auto make_adj = [](int W, const std::vector<std::pair<int, int>>& edges) {
+    std::vector<std::vector<uint8_t>> adj(static_cast<size_t>(W), std::vector<uint8_t>(static_cast<size_t>(W), 0u));
+    for (auto [u, v] : edges) {
+      adj[static_cast<size_t>(u)][static_cast<size_t>(v)] = 1u;
+      adj[static_cast<size_t>(v)][static_cast<size_t>(u)] = 1u;
+    }
+    return adj;
+  };
+  auto clique_edges = [](const std::vector<int>& nodes) {
+    std::vector<std::pair<int, int>> e;
+    for (size_t i = 0; i < nodes.size(); ++i)
+      for (size_t j = i + 1; j < nodes.size(); ++j) e.push_back({nodes[i], nodes[j]});
+    return e;
+  };
+
+  // 1) 5x Hybrid (1x PCIe [0] + 4x NVLink [1,2,3,4]) -> 4+1
+  {
+    const auto topo = detect_m5_nvlink_pcie_hybrid(5, make_adj(5, clique_edges({1, 2, 3, 4})));
+    check(topo.valid() && topo.nv_idx.size() == 4 && topo.pcie_idx.size() == 1 && topo.pcie_idx[0] == 0,
+          "ep_aux detects 5x 1xPCIe+4xNVLink (4+1)");
+    check(default_m5_ep_aux_exps(512, 4, 1) == 112, "default 5x 512E aux_exps == 112");
+  }
+  // 2) 6x Hybrid (2x PCIe [0,1] + 4x NVLink [2,3,4,5]) -> 4+2
+  {
+    const auto topo = detect_m5_nvlink_pcie_hybrid(6, make_adj(6, clique_edges({2, 3, 4, 5})));
+    check(topo.valid() && topo.nv_idx == std::vector<int>({2, 3, 4, 5}) &&
+              topo.pcie_idx == std::vector<int>({0, 1}),
+          "ep_aux detects 6x 2xPCIe+4xNVLink (4+2)");
+    const int def6 = default_m5_ep_aux_exps(512, 4, 2);
+    check(def6 == 192, "default 6x 512E aux_exps == 192");
+    const auto p6 = plan_m5_ep_aux_shards(512, 4, 120, {130, 130}, def6, false);
+    check(p6.fits && p6.total_aux_exps == 192 && p6.nv_max_exps == 80 && p6.aux_max_exps == 96,
+          "6x 512E balanced shard plan 4x80 + 2x96 fits");
+    check(p6.nv_e0 == std::vector<int>({0, 80, 160, 240}) &&
+              p6.aux_e0 == std::vector<int>({320, 416}) &&
+              p6.aux_el == std::vector<int>({96, 96}),
+          "6x 512E contiguous ranges [0..320) + [320..416) + [416..512)");
+  }
+  // 3) Reject disjoint NVLink islands (2+2 NVLink + 2 PCIe), pure 4x NVLink, pure 4x PCIe
+  {
+    auto e_disjoint = clique_edges({2, 3});
+    auto e2 = clique_edges({4, 5});
+    e_disjoint.insert(e_disjoint.end(), e2.begin(), e2.end());
+    check(!detect_m5_nvlink_pcie_hybrid(6, make_adj(6, e_disjoint)).valid(),
+          "ep_aux rejects disjoint 2+2 NVLink islands");
+    check(!detect_m5_nvlink_pcie_hybrid(4, make_adj(4, clique_edges({0, 1, 2, 3}))).valid(),
+          "ep_aux rejects pure 4x NVLink (0 PCIe aux)");
+    check(!detect_m5_nvlink_pcie_hybrid(4, make_adj(4, {})).valid(),
+          "ep_aux rejects pure 4x PCIe (0 NVLink clique)");
+  }
+  // 4) Tight NVLink VRAM auto-rebalancing + heterogeneous aux VRAM waterfill (e.g. 16GB + 32GB PCIe aux)
+  {
+    const auto p_rebal = plan_m5_ep_aux_shards(512, 4, 70, {110, 180}, 192, false);
+    check(p_rebal.fits && p_rebal.total_aux_exps == 232 && p_rebal.nv_max_exps == 70,
+          "ep_aux shifts experts onto heterogeneous 2x aux when NVLink is tight");
+    check(p_rebal.aux_el == std::vector<int>({110, 122}) &&
+              p_rebal.aux_e0[0] == 280 && p_rebal.aux_e0[1] == 390 &&
+              p_rebal.aux_e0[1] + p_rebal.aux_el[1] == 512,
+          "heterogeneous aux waterfill respects per-card cap [110, 122] contiguously");
+  }
+  // 5) Tight Aux VRAM auto-rebalancing back to NVLink (e.g. 4x32GB NVLink + 2x16GB PCIe)
+  {
+    const auto p_back = plan_m5_ep_aux_shards(512, 4, 150, {60, 60}, 192, false);
+    check(p_back.fits && p_back.total_aux_exps == 120 && p_back.nv_max_exps == 98 &&
+              p_back.aux_el == std::vector<int>({60, 60}),
+          "ep_aux shifts experts back to NVLink when aux VRAM is tighter");
+  }
+  // 6) Overflow & explicit-override failure detection (triggers EpAuxFallbackSignal in auto mode)
+  {
+    const auto p_over = plan_m5_ep_aux_shards(512, 4, 60, {100, 100}, 192, false);
+    check(!p_over.fits, "ep_aux detects total VRAM overflow (4x60 + 2x100 = 440 < 512)");
+    const auto p_expl_fail = plan_m5_ep_aux_shards(512, 4, 75, {150, 150}, 192, true);
+    check(!p_expl_fail.fits && p_expl_fail.total_aux_exps == 192,
+          "explicit VX_M5_EP_AUX_EXPS is not silently overridden when NVLink cannot fit");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -4347,6 +4871,9 @@ int main() {
   test_pr48_r4_prefix_compat_hash_chunk_max();
   test_pr48_r5_exact_prompt_reuse_only_for_pf_far();
   test_mistral5_tekken_and_serve_protocol();
+  test_mistral5_cpu_moe_wave2_parity();
+  test_mistral5_fused_batch_plan_and_adaptive_relax();
+  test_mistral5_ep_aux_nk_planner();
   std::cout << "serve_protocol_fixture: " << g_checks << " checks passed\n";
   return 0;
 }
