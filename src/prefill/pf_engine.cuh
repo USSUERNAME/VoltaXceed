@@ -2928,6 +2928,7 @@ struct Prefiller::Impl {
           (cpos_cap * static_cast<size_t>(D.H)) / 32u};
       const bool fitq_cublas_moe = !use_hilo && !pf_repro_or_exact() &&
                                    (w.slab_gu == static_cast<int64_t>(D.ff) * (w.slab_gu / D.ff)) &&
+                                   (tpep != nullptr || pf_fitq_cublas_moe_dense_enough(cells, D.n_expert)) &&
                                    pf_fitq_cublas_moe_available(I.cfg.device, I.cfg.card.cc_major,
                                                                 w.t_gu, w.t_down, n_f, moe_n_local, D.H, D.ff, k_keep, npos,
                                                                 &fitq_ext_ws);

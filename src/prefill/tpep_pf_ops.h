@@ -158,6 +158,9 @@ struct PfFitqCublasExtWs {
   size_t inv_cap = 0;
 };
 
+// cuBLAS MoE path only when a pass routes enough cells per expert to repay the per-pass dequantization (VX_PF_FITQ_CUBLAS_MIN_CELLS)
+bool pf_fitq_cublas_moe_dense_enough(int cells, int n_expert);
+
 bool pf_fitq_cublas_moe_available(int dev, int cc_major, uint32_t t_gu, uint32_t t_down,
                                   int n_f, int n_local, int H, int ff, int k_keep, int npos,
                                   const PfFitqCublasExtWs* ext_ws = nullptr);

@@ -7080,6 +7080,19 @@ static bool pf_fitq_cublas_ensure_ws(int dev, PfFitqCublasMoeDev& S, int n_exper
 
 }  // namespace
 
+// Dequantization is a per-expert cost per layer and pass; below the threshold of routed cells per expert the direct kernels are faster.
+// Measured crossover: 256-expert top-8 faster on direct at 48, cuBLAS at 64; 512-expert top-10 still faster on direct at 80.
+// VX_PF_FITQ_CUBLAS_MIN_CELLS sets the threshold (default 56); 0 disables this density check only.
+bool pf_fitq_cublas_moe_dense_enough(int cells, int n_expert) {
+  static const int threshold = [] {
+    const char* e = std::getenv("VX_PF_FITQ_CUBLAS_MIN_CELLS");
+    int v = (!e || !*e) ? 56 : std::atoi(e);
+    return std::max(v, 0);
+  }();
+  if (threshold == 0 || n_expert <= 0) return true;
+  return static_cast<int64_t>(cells) >= static_cast<int64_t>(threshold) * static_cast<int64_t>(n_expert);
+}
+
 bool pf_fitq_cublas_moe_available(int dev, int cc_major, uint32_t t_gu, uint32_t t_down,
                                   int n_f, int n_local, int H, int ff, int k_keep, int npos,
                                   const PfFitqCublasExtWs* ext_ws) {
