@@ -4,6 +4,24 @@ All notable changes to **VoltaXceed** (dedicated NVIDIA Volta `sm_70` inference 
 
 ---
 
+## [0.4.1] - 2026-12-20
+
+### Community Patch Release — Multi-GPU Prefill `4096` Chunking (`+20–53%`), Majority-NUMA Collectives, Multi-GPU `--kl-ref`, `auto-ko-only` Fixes & Release-Indexed Community Benchmarks
+- **`lang-guard` `auto-ko-only` Fixes (#50, thanks `@USSUERNAME`)**: Recognizes the exact Qwen reasoning-effort system preamble without disarming on pure-Korean prompts (while still disarming on partial matches, custom English instructions, or tools schemas), preserves `USER_DEFINED` (type 4) `<think>`/`</think>` control tags without exempting arbitrary user-defined tokens, and adds multi-turn prefix-reuse regression tests (`src/spec/lang_guard.cpp`, `tests/plan_fixture.cpp`).
+- **All-VRAM PP V-Regime `4096` Prefill Chunk Policy (#52, thanks `@USSUERNAME`)**: Selects `chunk = sub_run = 4096` when every pipeline stage has `>= 4096` chunk and sub-chunk workspace headroom and `tokens > 2048` (`+20%` to `+53%` faster `4K–32K` All-VRAM PP prefill on 24–32 GB workstations with zero extra VRAM allocation and zero change on tight `< 4096` 16 GB configs; `src/prefill/{pp_chunk_policy.h,engine_track.cuh}`).
+- **Majority-NUMA Shared Host Mailbox & `HostL3Reducer` Locality (#54, thanks `@USSUERNAME`)**: Selects the majority NUMA node across active stages (`src/multi/numa_policy.h`) for shared host mailboxes and `HostL3Reducer` thread affinity instead of unconditionally pinning to `stages[0]` (eliminating cross-socket QPI/UPI penalties on asymmetric dual-socket PCIe topologies such as `2+1`).
+- **Multi-GPU `vx-prefill --stages` `--logits-out` / `--kl-ref` Support (#57, thanks `@USSUERNAME`)**: Wires optional per-request logits capture through `pf_run_{tpep,hybrid,pp}_stages`, adds host-tested `src/prefill/pf_kl_ref.h` (strict reference byte-length validation + overwrite-aliasing guards against `--logits-out` / `--kl-dump`), and expands `tests/gold_verify_input_fixture.cpp`.
+- **Block-128 Symmetric INT8+Scale Prefill Wire Primitive (#55, thanks `@USSUERNAME`)**: Adds standalone `PfHyperI8sBlk128` (`132 B / 128 elem`, 4-byte aligned, safe non-finite / subnormal / `FLT_MAX` scaling) with host round-trip & partition-invariance tests (`src/prefill/pf_hyper_i8s_wire.h`).
+- **Public Reproducible `--mode exact` Certification Criteria & Community Benchmarks Index (#49, #61, #62)**:
+  - Defined committed `SHA256SUMS.txt`-verified public prompt suites in `benchmarks/prompts/` as the official contributor `--mode exact` (`Precision::Exact`) certification gate (`src/kern/registry.h`, `docs/PRECISION_MODES.md`, #61).
+  - Added `3× V100-PCIE-32GB` Dual-Xeon community profile (`profiles/volta/3x32gb-pcie-dual-xeon.md`, #49 by `@USSUERNAME`) and created the dedicated release-indexed **[docs/COMMUNITY_BENCHMARKS.md](docs/COMMUNITY_BENCHMARKS.md)** linked from `README.md`, `README.ko.md`, and `docs/BENCHMARKS.md` (#62).
+
+### 한국어 요약 (`v0.4.1` 커뮤니티 패치 릴리스 — 멀티 GPU 프리필 · 다수결 NUMA · `auto-ko-only` 수정 · 커뮤니티 벤치마크 인덱스)
+- **기여자 PR 6건 통합 (`@USSUERNAME`)**: `auto-ko-only` Qwen reasoning-effort 시스템 프리앰블·`<think>` 제어 태그·멀티턴 프리픽스 재사용 버그 수정(#50), 24–32 GB All-VRAM PP 프리필 `chunk=4096` 가속(`+20~53%`, 타이트 16 GB 무영향, #52), 듀얼소켓 PCIe 다수결 NUMA 메일박스·`HostL3Reducer` 친화도(#54), 멀티 GPU `vx-prefill --stages`의 `--logits-out`/`--kl-ref` 정식 지원 및 참조 파일 크기·덮어쓰기 방어(#57), 블록-128 대칭 INT8+scale 와이어 프리미티브 `PfHyperI8sBlk128`(#55), 그리고 `3× V100-PCIE-32GB` Dual-Xeon 첫 커뮤니티 프로파일(#49)을 반영했습니다.
+- **공개 검증 기준 및 커뮤니티 벤치마크 분리 (#61, #62)**: 외부 기여자가 재현 가능한 공개 프롬프트 기반 `--mode exact` 인증 기준을 `src/kern/registry.h`와 `docs/PRECISION_MODES.md`에 명문화(#61)하고, 메인 `1×/2×/4×` 순정 기준표와 분리된 릴리스 버전별 커뮤니티 벤치마크 페이지(`docs/COMMUNITY_BENCHMARKS.md`)를 신설해 `README.md`/`README.ko.md`에서 바로 접근할 수 있게 정리했습니다(#62).
+
+---
+
 ## [0.4.0] - 2026-12-20
 
 ### Mistral 5 Multi-Slot (`wb = 1..4`) 1-Graph Fused MTP Serving, DFlash2 Prefix-Cache Snapshot Restore, `VX_ADAPTIVE_RELAX=1` Parity, `/v1/status` Telemetry & 6-TU Modular Engine Split

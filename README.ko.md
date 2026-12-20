@@ -157,7 +157,7 @@ cmake --build build-volta -j
 | **[docs/PRECISION_MODES.md](docs/PRECISION_MODES.md)** | `--mode default|reproducible|exact|lossless|fast`, Strict vs Relax 수락 규칙, 기본/옵트인 손실 항목별 `sm_70` KL 수치 및 정확 커널 범위 |
 | **[docs/CLI_AND_ENV.md](docs/CLI_AND_ENV.md)** | 상세 빌드 방법, CLI 명령어 레퍼런스, `--lang-guard`, HTTP 루프백 보안, 주요 플래그 및 공식 지원 `VX_*` 환경변수 119종 |
 | **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | 내부 엔진 설계, 3계층 이동 시장, Volta `sm_70` 커널 구조, 디렉터리 지도 및 코드 규모·모듈화 로드맵 |
-| **[CHANGELOG.md](CHANGELOG.md)** · **[SECURITY.md](SECURITY.md)** · **[CONTRIBUTING.md](CONTRIBUTING.md)** | 릴리스 이력(`v0.4.0`), 보안 정책 및 기여 가이드 |
+| **[CHANGELOG.md](CHANGELOG.md)** · **[SECURITY.md](SECURITY.md)** · **[CONTRIBUTING.md](CONTRIBUTING.md)** | 릴리스 이력(`v0.4.1`), 보안 정책 및 기여 가이드 |
 
 ## 라이선스
 MIT — 자세한 내용은 [LICENSE](LICENSE)와 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)를 참고하세요. Hugging Face 동반 모델은 각 업스트림 원작 라이선스를 따르며(모든 리포에 `LICENSE` 전문 동봉), **Qwen4-35B-A3B** 파생 모델·드래프터는 **Apache-2.0**, **Qwen3.8-Flash-Next** 파생 모델·드래프터는 **Qwen Community License 1.0**으로 배포됩니다.

@@ -10,7 +10,7 @@ This page indexes **community-contributed real-world Volta (`sm_70`) hardware be
 
 ---
 
-## `v0.4.0`
+## `v0.4.1`
 
 *No community submissions yet — `V100-32GB`, `V100-PCIe (250 W)`, `Titan V`, and consumer desktop `1×` offload reports (including Mistral 5 `95B`) are very welcome! See [How to Submit](#how-to-submit-a-community-benchmark) below.*
 
