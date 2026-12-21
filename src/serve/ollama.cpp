@@ -125,20 +125,50 @@ void map_format(const json& j, json& b) {
   }
 }
 
-json tool_calls_to_ollama(const json& tcs) {
+bool build_ollama_tool_call(const std::string& id, const std::string& name, const std::string& args_str,
+                            bool allow_empty_args, json& out_tc) {
+  if (name.empty()) return false;
+  json args = json::object();
+  if (args_str.empty()) {
+    if (!allow_empty_args) return false;
+  } else {
+    try {
+      json parsed = parse_json_bounded(args_str);
+      if (!parsed.is_object()) return false;
+      args = std::move(parsed);
+    } catch (const std::exception&) {
+      return false;
+    }
+  }
+  json tc = json::object();
+  if (!id.empty()) tc["id"] = id;
+  tc["function"] = {{"name", name}, {"arguments", std::move(args)}};
+  out_tc = std::move(tc);
+  return true;
+}
+
+json tool_calls_to_ollama(const json& tcs, const std::string& finish_reason) {
   json out = json::array();
+  const bool allow_empty_args = (finish_reason != "length");
   for (const auto& tc : tcs) {
     if (!tc.is_object() || !tc.contains("function") || !tc["function"].is_object()) continue;
-    json args = json::object();
-    try {
-      if (tc["function"].contains("arguments") && tc["function"]["arguments"].is_string())
-        args = parse_json_bounded(tc["function"]["arguments"].get<std::string>());
-    } catch (const std::exception&) {
+    const std::string id = tc.contains("id") && tc["id"].is_string() ? tc["id"].get<std::string>() : std::string();
+    const json& fn = tc["function"];
+    const std::string name = fn.contains("name") && fn["name"].is_string() ? fn["name"].get<std::string>() : std::string();
+    if (name.empty()) continue;
+    if (fn.contains("arguments") && fn["arguments"].is_object()) {
+      json item = json::object();
+      if (!id.empty()) item["id"] = id;
+      item["function"] = {{"name", name}, {"arguments", fn["arguments"]}};
+      out.push_back(std::move(item));
+      continue;
     }
-    const std::string name = tc["function"].contains("name") && tc["function"]["name"].is_string()
-                                 ? tc["function"]["name"].get<std::string>()
-                                 : std::string();
-    out.push_back({{"function", {{"name", name}, {"arguments", args}}}});
+    const std::string args_str =
+        (fn.contains("arguments") && fn["arguments"].is_string()) ? fn["arguments"].get<std::string>() : std::string();
+    json item;
+    if (build_ollama_tool_call(id, name, args_str, allow_empty_args, item)) {
+      out.push_back(std::move(item));
+    }
   }
   return out;
 }
@@ -160,20 +190,24 @@ void final_fields(json& line, const json& usage, const std::string& reason) {
 
 // One request's stream state: OpenAI chunks in, NDJSON lines out
 struct Conv {
+  struct PendingTc {
+    std::string id;
+    std::string name;
+    std::string args;
+  };
   std::string model;
   bool chat = true;
   std::string reason = "stop";
-  std::map<int, std::pair<std::string, std::string>> pending_tcs;  // index -> (name, accumulated JSON args)
+  std::map<int, PendingTc> pending_tcs;  // index -> (id, name, accumulated JSON args)
 
   json drain_pending_tcs() {
     json out = json::array();
+    const bool allow_empty_args = (reason != "length");
     for (const auto& [_, entry] : pending_tcs) {
-      json args = json::object();
-      try {
-        if (!entry.second.empty()) args = parse_json_bounded(entry.second);
-      } catch (const std::exception&) {
+      json item;
+      if (build_ollama_tool_call(entry.id, entry.name, entry.args, allow_empty_args, item)) {
+        out.push_back(std::move(item));
       }
-      out.push_back({{"function", {{"name", entry.first}, {"arguments", args}}}});
     }
     pending_tcs.clear();
     return out;
@@ -192,7 +226,10 @@ struct Conv {
     if (c.contains("usage") && !c["usage"].is_null() && (!c.contains("choices") || c["choices"].empty())) {
       if (chat) {
         json m = {{"role", "assistant"}, {"content", ""}};
-        if (!pending_tcs.empty()) m["tool_calls"] = drain_pending_tcs();
+        if (!pending_tcs.empty()) {
+          json otcs = drain_pending_tcs();
+          if (!otcs.empty()) m["tool_calls"] = std::move(otcs);
+        }
         out["message"] = std::move(m);
       } else {
         out["response"] = "";
@@ -205,9 +242,12 @@ struct Conv {
     if (!ch["finish_reason"].is_null()) {
       reason = ch["finish_reason"].get<std::string>();
       if (chat && !pending_tcs.empty()) {
-        out["message"] = {{"role", "assistant"}, {"content", ""}, {"tool_calls", drain_pending_tcs()}};
-        out["done"] = false;
-        return dumps(out);
+        json otcs = drain_pending_tcs();
+        if (!otcs.empty()) {
+          out["message"] = {{"role", "assistant"}, {"content", ""}, {"tool_calls", std::move(otcs)}};
+          out["done"] = false;
+          return dumps(out);
+        }
       }
       return "";  // the usage chunk that follows carries the final line
     }
@@ -218,11 +258,13 @@ struct Conv {
           if (!tc.is_object() || !tc.contains("function") || !tc["function"].is_object()) continue;
           const int idx = tc.contains("index") && tc["index"].is_number_integer() ? tc["index"].get<int>() : 0;
           auto& slot = pending_tcs[idx];
+          if (tc.contains("id") && tc["id"].is_string() && !tc["id"].get<std::string>().empty())
+            slot.id = tc["id"].get<std::string>();
           const json& fn = tc["function"];
           if (fn.contains("name") && fn["name"].is_string() && !fn["name"].get<std::string>().empty())
-            slot.first = fn["name"].get<std::string>();
+            slot.name = fn["name"].get<std::string>();
           if (fn.contains("arguments") && fn["arguments"].is_string())
-            slot.second += fn["arguments"].get<std::string>();
+            slot.args += fn["arguments"].get<std::string>();
         }
       }
       json m = {{"role", "assistant"}, {"content", d.contains("content") && d["content"].is_string() ? d["content"] : json("")}};
@@ -259,16 +301,20 @@ OllamaResult finish(Api::Result r, const std::string& model, bool chat) {
   const json j = json::parse(r.reply.body);
   json out = {{"model", model}, {"created_at", now_iso()}};
   const json& ch = j["choices"][0];
+  const std::string finish_reason = ch.value("finish_reason", std::string("stop"));
   if (chat) {
     const json& msg = ch["message"];
     json m = {{"role", "assistant"}, {"content", msg["content"].is_string() ? msg["content"] : json("")}};
     if (msg.contains("reasoning_content")) m["thinking"] = msg["reasoning_content"];
-    if (msg.contains("tool_calls")) m["tool_calls"] = tool_calls_to_ollama(msg["tool_calls"]);
+    if (msg.contains("tool_calls")) {
+      json otcs = tool_calls_to_ollama(msg["tool_calls"], finish_reason);
+      if (!otcs.empty()) m["tool_calls"] = std::move(otcs);
+    }
     out["message"] = m;
   } else {
     out["response"] = ch.value("text", std::string());
   }
-  final_fields(out, j["usage"], ch.value("finish_reason", std::string("stop")));
+  final_fields(out, j["usage"], finish_reason);
   o.reply = HttpReply{200, "application/json", dumps(out)};
   return o;
 }
@@ -339,7 +385,13 @@ OllamaResult ollama_chat(Api& api, const std::string& body, const std::string& m
             return OllamaResult{err(400, "tool_call function.name must be a non-empty string"), nullptr, nullptr};
           const json raw_args = fn.contains("arguments") && !fn["arguments"].is_null() ? fn["arguments"] : json::object();
           const std::string arg_str = raw_args.is_string() ? raw_args.get<std::string>() : dumps(raw_args);
-          tcs.push_back({{"id", std::format("call_{}", n_call++)}, {"type", "function"},
+          std::string tc_id;
+          if (tc.contains("id") && tc["id"].is_string() && !tc["id"].get<std::string>().empty()) {
+            tc_id = tc["id"].get<std::string>();
+          } else {
+            tc_id = std::format("call_{}", n_call++);
+          }
+          tcs.push_back({{"id", std::move(tc_id)}, {"type", "function"},
                          {"function", {{"name", fn["name"]}, {"arguments", arg_str}}}});
         }
         x["tool_calls"] = tcs;

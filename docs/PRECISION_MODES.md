@@ -8,11 +8,11 @@ VoltaXceed separates numerical precision into explicit runtime modes (`--mode de
 
 | Mode | KV Cache Default | Greedy Speculative `relax` | Autotuning & Work-Stealing | Kernel Selection Gate |
 |---|---|---|---|---|
-| **`--mode default`** *(default)* | `f16` | **ON** (`R=0.30, prose=0.10`) in unshaped `T=0` greedy only; pass `--no-relax` for target-exact | Enabled | `Precision::Exact` + quality-gated `Lossy` + `gpu-kcheck` compat fallback |
+| **`--mode default`** *(default)* | `f16` | **OFF** (`0.0 / 0.0`, 100% lossless speculative acceptance starting in `v0.4.2`; opt in via `--mode fast` or `--relax`) | Enabled | `Precision::Exact` + quality-gated `Lossy` + `gpu-kcheck` compat fallback (all active model/kernel approximations reported in `/v1/status` `backend.lossy`) |
 | **`--mode fast`** | `f16` | **ON** (`R=0.30, prose=0.10`, `--opt-in relax` active; overridable via `--no-relax` / `--relax`) | Enabled | Bundles `pf_hi` + `pf_far` + `pf_lastdead` + `relax` on top of `default`; each lever remains individually overridable (`--disable pf_far`, `--pf-far-topk 0`, `--pf-lastdead 0`, `--route-tau F`) |
 | **`--mode reproducible`** | `f16` | **OFF** (rejected if requested) | Disabled (fixed R-bucket batch-invariant reduction) | Deterministic `Exact` / compat kernels (draft depth defaults to `0`) |
-| **`--mode lossless`** | **`f32`** (enforced) | **OFF** (rejected if requested) | Disabled | Zero lossy kernels/features; allows `Precision::Exact` plus lossless `gpu-kcheck` format-completeness fallback (`VTQ_T2..T5`, `FITQ_T2..T5`, `F16`, `BF16`, etc.) |
-| **`--mode exact`** | **`f32`** (enforced) | **OFF** (rejected if requested) | Disabled | **Only** `Precision::Exact` entries verified `KL <= 0.001` on `sm_70` (remaining `Unverified` formats require `--verify`) |
+| **`--mode lossless`** | **`f32`** (enforced on Qwen4 & Mistral 5) | **OFF** (rejected if requested) | Disabled | Zero lossy kernels/features; allows `Precision::Exact` plus lossless `gpu-kcheck` format-completeness fallback (`VTQ_T2..T5`, `FITQ_T2..T5`, `F16`, `BF16`, etc.) |
+| **`--mode exact`** | **`f32`** (enforced on Qwen4 & Mistral 5) | **OFF** (rejected if requested) | Disabled | **Only** `Precision::Exact` entries verified `KL <= 0.001` on `sm_70` (remaining `Unverified` formats require `--verify`) |
 
 ---
 
@@ -43,13 +43,13 @@ All default-on approximations below were measured against the CPU FP32 reference
 
 ## 3. Speculative Verification: Strict Lossless vs Relaxed Greedy
 
-- **Strict Lossless Verification** (always enforced under `--no-relax`, `--mode exact`, `--mode lossless`, `--mode reproducible`, `temperature > 0`, or grammar-constrained output such as `json_schema`, `json_object`, GBNF, or forced `tool_choice`):
+- **Strict Lossless Verification** (default in `v0.4.2` `--mode default`, and always enforced under `--no-relax`, `--mode exact`, `--mode lossless`, `--mode reproducible`, `temperature > 0`, `tools` requests unless explicitly overridden, or grammar-constrained output such as `json_schema`, `json_object`, GBNF, or forced `tool_choice`):
   - Only tokens matching the target model's exact argmax (or exact rejection-sampling distribution for `temperature > 0`) are accepted.
-- **Relaxed Greedy Acceptance (`--relax 0.30`, `prose=0.10`, Adaptive by Default via `VX_ADAPTIVE_RELAX=1`)**:
-  - **Default-ON** in unshaped greedy (`temperature = 0`) `--mode default` runs across `vx serve`, `vx chat`, `vx bench`, and `vx-spec` (`vx-spec bench --arms|--arm|--verify` disables `relax` unless `--relax` is explicitly passed).
-  - **Adaptive per-request control (`VX_ADAPTIVE_RELAX=1`, default ON)**: dynamically tightens or bypasses relaxed acceptance (`0.0` at `>= 0.76` exact-hit ratio, linear tightening over `[0.68, 0.76)`, downstream backoff when `>= 4` post-relax windows show `>= 0.68 / 0.85` zero-accept collapse, with an 8-window periodic probe for domain shifts) while guaranteeing `eff_relax_r` is **never looser than `base_r`**. Eliminates static-relax slowdowns on high-acceptance structured domains while preserving full relax acceleration on prose and free JSON (`VX_ADAPTIVE_RELAX=0` restores static `base_r`).
+- **Relaxed Greedy Acceptance (`--mode fast` or `--relax 0.30`, `prose=0.10`, Adaptive by Default via `VX_ADAPTIVE_RELAX=1`)**:
+  - **Opt-in** starting in `v0.4.2` via `--mode fast`, `--opt-in relax`, or explicit `--relax R` (unshaped greedy `temperature = 0` only; `--mode default` keeps `relax_r = 0.0, relax_r_prose = 0.0` so speculative acceptance is 100% lossless by default).
+  - **Adaptive per-request control (`VX_ADAPTIVE_RELAX=1`, default ON when relax is enabled)**: dynamically tightens or bypasses relaxed acceptance (`0.0` at `>= 0.76` exact-hit ratio, linear tightening over `[0.68, 0.76)`, downstream backoff when `>= 4` post-relax windows show `>= 0.68 / 0.85` zero-accept collapse, with an 8-window periodic probe for domain shifts) while guaranteeing `eff_relax_r` is **never looser than `base_r`**. Eliminates static-relax slowdowns on high-acceptance structured domains while preserving full relax acceleration on prose and free JSON (`VX_ADAPTIVE_RELAX=0` restores static `base_r`).
   - **Not strictly lossless**: accepts a draft token when the target model assigns it high probability within the effective threshold.
-  - **How to opt out**: pass `--no-relax`, `--relax 0`, `--disable relax`, set `VX_DEFAULT_RELAX=0`, or pass `"vx_relax": 0` per HTTP request.
+  - **How to opt out (when `--mode fast` or `--relax` is active)**: pass `--no-relax`, `--relax 0`, `--disable relax`, set `VX_DEFAULT_RELAX=0`, or pass `"vx_relax": 0` per HTTP request.
 
 ### Concurrent Speculative Depth Rules
 - `TP+EP` full-VRAM sequential 1-layer MTP caps `2..4` active decoders to `<= 3` draft nodes and `>= 5` to `<= 1` (standalone `DFlash2-B16` scales fair-share multi-request draft depth automatically via `VX_TPEP_FAIR_M2` / `VX_TPEP_FAIR_M4`, and supports 64-slot Dual-GPU sharding when `VX_DFLASH2_DEVICE2` is set).

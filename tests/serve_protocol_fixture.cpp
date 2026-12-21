@@ -19,6 +19,8 @@
 #include "spec/adaptive_relax.h"
 #include "spec/dmtp_policy.h"
 #include "spec/drafter_file.h"
+#include "spec/lang_guard.h"
+#include "spec/prose.h"
 
 #include <httplib/httplib.h>
 #include <nlohmann/json.hpp>
@@ -102,6 +104,11 @@ struct ScriptedBackend final : vx::serve::Backend {
   std::vector<bool> in_use;
   vx::serve::BackendStats st;
   bool throw_fault = false;
+  std::vector<int32_t> last_prompt;
+  float last_cfg_relax_r = -1.f;
+  float last_cfg_relax_prose = -2.f;
+  int max_spec_emit = 1;
+  int max_window_out = 0;
 
   explicit ScriptedBackend(int32_t n_vocab, int32_t eos_id) {
     bi.name = "scripted-mock";
@@ -156,6 +163,8 @@ struct ScriptedBackend final : vx::serve::Backend {
     std::lock_guard lk(mu);
     if (throw_fault) throw std::runtime_error("CUDA illegal memory access during prefill");
     for (auto& it : items) {
+      if (it.chunk_start_pos == 0) last_prompt = it.tokens;
+      else last_prompt.insert(last_prompt.end(), it.tokens.begin(), it.tokens.end());
       pos_by_slot[static_cast<size_t>(it.slot)] += it.tokens.size();
       st.prefill_tokens += it.tokens.size();
       if (it.want_logits) {
@@ -172,10 +181,28 @@ struct ScriptedBackend final : vx::serve::Backend {
     ++st.windows;
     for (auto& it : items) {
       ++st.decode_rows;
-      pos_by_slot[static_cast<size_t>(it.slot)] += 1;
+      if (it.cfg) {
+        last_cfg_relax_r = it.cfg->relax_r;
+        last_cfg_relax_prose = it.cfg->relax_r_prose;
+      }
+      int eff_draft = 0;
+      if (max_spec_emit > 1) {
+        eff_draft = std::min(it.policy.max_nodes, it.policy.max_depth);
+        if (it.policy.burst_max_nodes > eff_draft) eff_draft = it.policy.burst_max_nodes;
+        if (it.policy.hard_max_draft >= 0) eff_draft = std::min(eff_draft, it.policy.hard_max_draft);
+      }
+      const int want_out = (max_spec_emit > 1) ? std::min(max_spec_emit, 1 + std::max(0, eff_draft)) : 1;
       size_t& idx = script_idx[static_cast<size_t>(it.slot)];
-      const int32_t nxt = idx < script.size() ? script[idx++] : bi.eos[0];
-      it.out = {nxt};
+      it.out.clear();
+      it.out.reserve(static_cast<size_t>(want_out));
+      for (int k = 0; k < want_out; ++k) {
+        const int32_t nxt = idx < script.size() ? script[idx++] : bi.eos[0];
+        it.out.push_back(nxt);
+        if (nxt == bi.eos[0]) break;
+      }
+      pos_by_slot[static_cast<size_t>(it.slot)] += it.out.size();
+      it.drafted = std::max(0, static_cast<int>(it.out.size()) - 1);
+      if (static_cast<int>(it.out.size()) > max_window_out) max_window_out = static_cast<int>(it.out.size());
     }
   }
 
@@ -926,7 +953,7 @@ void test_parse_util_and_env_registry() {
     {
       float rr_p = -1.0f, rp_p = -9.0f;
       vx::serve::resolve_serve_relax_defaults(plus_opts, s_plus, rr_p, rp_p);
-      check(rr_p == 0.0f && rp_p < 0.0f, "--track-opt s3:+repro=1 disables default relax_r and relax_prose");
+      check(rr_p == 0.0f && rp_p == 0.0f, "--track-opt s3:+repro=1 disables default relax_r and relax_prose");
     }
     check(vx::serve::track_opt_requests_s3_repro("s3:+repro"), "bare s3:+repro treated as repro=1");
     check(!vx::serve::track_opt_requests_s3_repro("s3:repro=1;repro=0"), "last-value-wins repro=1;repro=0 -> off");
@@ -974,7 +1001,7 @@ void test_parse_util_and_env_registry() {
     const auto s_multi = vx::serve::build_serve_selection(multi_topt_opts);
     check(s_multi.require_batch_invariance, "multi-segment s5:...|s3:repro=1 sets require_batch_invariance");
     vx::serve::resolve_serve_relax_defaults(multi_topt_opts, s_multi, rr, rp);
-    check(rr == 0.0f && rp < 0.0f, "multi-segment s5:...|s3:repro=1 disables default relax_r and relax_prose");
+    check(rr == 0.0f && rp == 0.0f, "multi-segment s5:...|s3:repro=1 disables default relax_r and relax_prose");
 
     // Unified `--mode lossless` (= Mode::Exact + lossless_preset) and `--mode fast` presets + individual option overrides:
     const auto s_lossless = vx::serve::build_serve_selection({{"mode", "lossless"}});
@@ -1010,7 +1037,7 @@ void test_parse_util_and_env_registry() {
     {
       float lrr = -1.0f, lrp = -9.0f;
       vx::serve::resolve_serve_relax_defaults({{"mode", "lossless"}}, s_lossless, lrr, lrp);
-      check(lrr == 0.0f && lrp < 0.0f, "--mode lossless disables relax_r and relax_prose");
+      check(lrr == 0.0f && lrp == 0.0f, "--mode lossless disables relax_r and relax_prose");
     }
     bool lossless_rejected_tau = false;
     try {
@@ -1052,7 +1079,21 @@ void test_parse_util_and_env_registry() {
     {
       float orr = -1.0f, orp = -9.0f;
       vx::serve::resolve_serve_relax_defaults(fast_ov, s_fast_ov, orr, orp);
-      check(orr == 0.0f && orp < 0.0f, "--mode fast --no-relax turns off relax cleanly");
+      check(orr == 0.0f && orp == 0.0f, "--mode fast --no-relax turns off relax cleanly");
+    }
+    // --mode default is lossless (0.0f / 0.0f), and explicit --relax 0 zeros both relax_r and relax_r_prose
+    {
+      const std::map<std::string, std::string> def_opts;
+      const auto s_def_relax = vx::serve::build_serve_selection(def_opts);
+      float drr = -1.0f, drp = -9.0f;
+      vx::serve::resolve_serve_relax_defaults(def_opts, s_def_relax, drr, drp);
+      check(drr == 0.0f && drp == 0.0f, "--mode default is lossless (relax_r=0, relax_r_prose=0)");
+
+      const std::map<std::string, std::string> zero_fast = {{"mode", "fast"}, {"relax", "0"}};
+      const auto s_zf = vx::serve::build_serve_selection(zero_fast);
+      float zrr = -1.0f, zrp = -9.0f;
+      vx::serve::resolve_serve_relax_defaults(zero_fast, s_zf, zrr, zrp);
+      check(zrr == 0.0f && zrp == 0.0f, "--mode fast --relax 0 zeros both relax_r and relax_r_prose");
     }
 
     // Individual opt-ins on top of default mode:
@@ -4843,6 +4884,1029 @@ void test_mistral5_ep_aux_nk_planner() {
   }
 }
 
+void test_v042_serve_protocol_thinking_tools_hardening() {
+  // 1) ProseState: reset(), fullwidth '｜' (U+FF5C) as pipe/symbol, and early structured/tool/XML/JSON/DSML guard
+  {
+    const std::vector<std::string> toks = {
+        "Hello",              // 0: plain prose
+        " world",             // 1: plain prose
+        "<",                  // 2: XML/HTML opener
+        "{",                  // 3: JSON opener
+        "[",                  // 4: array/Mistral opener
+        "\xEF\xBD\x9C",       // 5: fullwidth '｜' U+FF5C
+        "<tool_call>",        // 6: control tool marker
+        "</think>",           // 7: control think marker
+    };
+    const std::vector<int32_t> types = {1, 1, 1, 1, 1, 1, 3, 3};
+    auto tab = vx::spec::ProseTable::from_vocab(toks, &types);
+    check(tab != nullptr, "ProseTable::from_vocab succeeds");
+    check(tab->v[4 * 5 + 3] == 1 && tab->v[4 * 5 + 2] == 1, "fullwidth '｜' (U+FF5C) classified as pipe + sym");
+    vx::spec::ProseState ps(tab);
+    ps.push(0);
+    ps.push(1);
+    check(ps.prose(), "early plain prose tokens return prose=true");
+    ps.push(2);  // '<'
+    check(!ps.prose(), "early '<' immediately disables prose before min_ans");
+    ps.reset();
+    check(ps.n_ans == 0 && ps.brace_depth == 0 && !ps.early_struct, "ProseState::reset() clears all state");
+    ps.push(0);
+    check(ps.prose(), "ProseState recovers prose=true after reset()");
+    ps.push(5);  // fullwidth '｜'
+    check(!ps.prose(), "early fullwidth '｜' immediately disables prose");
+    ps.reset();
+    ps.push(3);  // '{'
+    check(!ps.prose(), "early '{' immediately disables prose");
+    ps.reset();
+    ps.push(4);  // '['
+    check(!ps.prose(), "early '[' immediately disables prose");
+    ps.reset();
+    ps.push(6);  // control <tool_call>
+    check(!ps.prose(), "early control <tool_call> immediately disables prose");
+  }
+
+  // 2) DSML: all 4 open-tag variants, mismatched close tags, Jinja variable dialect, vxdsmltext << / </< / trailing <,
+  //    nullable array types ["integer","null"], object/array JSON values, non-repeating optional params,
+  //    omitted string="..." schema lookup, single quotes + whitespace around '=', and flush_dsml_tool EOF / truncation
+  {
+    static constexpr const char* kDsmlJinjaVarFc =
+        "{%- set dsml_token = '\xEF\xBD\x9C" "DSML\xEF\xBD\x9C' -%}"
+        "{%- if tools is defined and tools -%}<{{ dsml_token }}function_calls>{%- endif -%}"
+        "{%- for m in messages -%}{{ m.content }}{%- endfor -%}"
+        "{%- if add_generation_prompt -%}<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C><think>{%- endif -%}";
+    static constexpr const char* kDsmlJinjaVarSpaced =
+        "{%- set DSML = '\xEF\xBD\x9C" "DSML\xEF\xBD\x9C' -%}"
+        "{%- if tools is defined and tools -%}{{ '<' ~ DSML ~ ' calls>' }}{%- endif -%}"
+        "{%- for m in messages -%}<\xEF\xBD\x9C" "User\xEF\xBD\x9C>{{ m.content }}{%- endfor -%}"
+        "{%- if add_generation_prompt -%}<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C><think>{%- endif -%}";
+
+    vx::serve::VocabData vd = make_test_vocab(kDsmlJinjaVarSpaced);
+    auto add_sp = [&](const char* txt) {
+      vd.tokens.emplace_back(txt);
+      vd.types.push_back(vx::serve::kTokControl);
+    };
+    add_sp("<\xEF\xBD\x9C" "User\xEF\xBD\x9C>");
+    add_sp("<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>");
+    vx::serve::Tokenizer tok(std::move(vd));
+    auto trie = make_trie(tok);
+    ScriptedBackend backend(tok.n_vocab(), tok.data().eos);
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    vx::serve::Scheduler sched(backend, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "test-model";
+    ac.thinking_default = true;
+    ac.reuse = false;
+
+    vx::serve::ChatTemplate fc_tmpl(kDsmlJinjaVarFc, "", "");
+    vx::serve::Api fc_api(sched, tok, &fc_tmpl, trie, ac);
+    vx::serve::ChatTemplate sp_tmpl(kDsmlJinjaVarSpaced, "", "");
+    vx::serve::Api sp_api(sched, tok, &sp_tmpl, trie, ac);
+
+    const json rich_tools = json::array({json{
+        {"type", "function"},
+        {"function",
+         {{"name", "run_code"},
+          {"parameters",
+           {{"type", "object"},
+            {"properties",
+             {{"code", {{"type", "string"}}},
+              {"limit", {{"type", json::array({"integer", "null"})}}},
+              {"meta", {{"type", "object"}}},
+              {"tags", {{"type", "array"}}},
+              {"opt_a", {{"type", "integer"}}},
+              {"opt_b", {{"type", "boolean"}}}}},
+            {"required", json::array({"code", "limit"})}}}}}}});
+
+    // Jinja variable dialect detection
+    const std::string g_fc = fc_api.render_tool_gbnf(rich_tools.dump(), "run_code", false);
+    check(g_fc.find("<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "function_calls>") != std::string::npos,
+          "Jinja variable <{{ dsml_token }}function_calls> detected as unspaced function_calls");
+    const std::string g_sp = sp_api.render_tool_gbnf(rich_tools.dump(), "run_code", false);
+    check(g_sp.find("<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>") != std::string::npos,
+          "Jinja variable '<' ~ DSML ~ ' calls>' detected as spaced calls");
+
+    // vxdsmltext accepts <<, <<<<<<<, </<, trailing <, trailing </, plus nullable integer, JSON object/array
+    const std::string tricky_dsml =
+        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>\n"
+        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke name=\"run_code\">\n"
+        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter name=\"code\" string=\"true\">std::cout << x; <<<<<<< </<a <</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>\n"
+        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter name=\"limit\" string=\"false\">null</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>\n"
+        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter name=\"meta\" string=\"false\">{\"k\":1}</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>\n"
+        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter name=\"tags\" string=\"false\">[1,2]</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>\n"
+        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter name=\"opt_a\" string=\"false\">7</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>\n"
+        "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke>\n"
+        "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>";
+    check(grammar_accepts_text(tok, trie, g_sp, tricky_dsml),
+          "vxdsmltext accepts <<, <<<<<<<, </<, trailing <, nullable int=null, JSON object & array");
+
+    // Non-JSON value in object parameter must be rejected
+    const std::string bad_obj_dsml =
+        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>\n"
+        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke name=\"run_code\">\n"
+        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter name=\"code\" string=\"true\">ok</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>\n"
+        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter name=\"limit\" string=\"false\">1</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>\n"
+        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter name=\"meta\" string=\"false\">not_json</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>\n"
+        "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke>\n"
+        "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>";
+    check(!grammar_accepts_text(tok, trie, g_sp, bad_obj_dsml),
+          "DSML object parameter GBNF rejects non-JSON text");
+
+    // Repeated optional parameter must be rejected
+    const std::string dup_opt_dsml =
+        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>\n"
+        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke name=\"run_code\">\n"
+        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter name=\"code\" string=\"true\">ok</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>\n"
+        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter name=\"limit\" string=\"false\">1</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>\n"
+        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter name=\"opt_a\" string=\"false\">1</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>\n"
+        "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter name=\"opt_a\" string=\"false\">2</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>\n"
+        "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke>\n"
+        "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>";
+    check(!grammar_accepts_text(tok, trie, g_sp, dup_opt_dsml),
+          "DSML tool_gbnf prevents repeating the same optional parameter");
+
+    // All 4 open-tag spacing variants + mismatched close tags + single quotes + whitespace around '=' + omitted string attr
+    const std::array<std::pair<std::string, std::string>, 4> open_close_pairs = {{
+        {"<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>", "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "calls>"},
+        {"<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "calls>", "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>"},
+        {"<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C function_calls>", "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "function_calls>"},
+        {"<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "function_calls>", "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>"},
+    }};
+    for (const auto& [op_tag, cl_tag] : open_close_pairs) {
+      const std::string reply =
+          "plan</think>" + op_tag + "\n"
+          "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "invoke name = 'run_code'>\n"
+          "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter name='code'>hi</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "parameter>\n"
+          "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "parameter name = \"limit\">42</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>\n"
+          "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke>\n" + cl_tag;
+      auto ids = tok.encode(reply, true);
+      ids.push_back(tok.data().eos);
+      backend.set_script(ids);
+      const std::string req = json{
+          {"model", "test-model"},
+          {"messages", json::array({json{{"role", "user"}, {"content", "go"}}})},
+          {"tools", rich_tools},
+          {"temperature", 0},
+          {"stream", false},
+      }.dump();
+      auto r = sp_api.chat(req);
+      check(r.reply.status == 200, "DSML variant status 200");
+      const json rj = json::parse(r.reply.body);
+      check(rj["choices"][0]["finish_reason"] == "tool_calls", "DSML variant parsed tool_calls");
+      const json a = json::parse(rj["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"].get<std::string>());
+      check(a["code"] == "hi" && a["limit"] == 42, "DSML variant decoded single-quote/ws attr and omitted string via schema");
+    }
+
+    // flush_dsml_tool EOF fallback without invoke emits content instead of dropping
+    {
+      const std::string no_inv = "ok</think><\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>orphan text";
+      auto ids = tok.encode(no_inv, true);
+      ids.push_back(tok.data().eos);
+      backend.set_script(ids);
+      auto r = sp_api.chat(json{
+          {"model", "test-model"},
+          {"messages", json::array({json{{"role", "user"}, {"content", "go"}}})},
+          {"tools", rich_tools},
+          {"temperature", 0},
+          {"stream", false},
+      }.dump());
+      const json rj = json::parse(r.reply.body);
+      check(rj["choices"][0]["message"]["content"].get<std::string>().find("orphan text") != std::string::npos,
+            "flush_dsml_tool emits fallback content instead of dropping text when !tool_started_");
+    }
+
+    // Truncated DSML tool call (Finish::Length) does NOT fabricate closing '"}'
+    {
+      const std::string trunc_src =
+          "ok</think><\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls><\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke name=\"run_code\">"
+          "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter name=\"code\" string=\"true\">partial_value_that_gets_cut";
+      auto ids = tok.encode(trunc_src, true);
+      ids.push_back(tok.data().eos);
+      backend.set_script(ids);
+      auto r = sp_api.chat(json{
+          {"model", "test-model"},
+          {"messages", json::array({json{{"role", "user"}, {"content", "go"}}})},
+          {"tools", rich_tools},
+          {"max_tokens", static_cast<int>(ids.size()) - 4},
+          {"temperature", 0},
+          {"stream", false},
+      }.dump());
+      const json rj = json::parse(r.reply.body);
+      check(rj["choices"][0]["finish_reason"] == "length", "truncated DSML tool call has finish_reason=length");
+      const std::string raw_args = rj["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"].get<std::string>();
+      check(raw_args.empty() || raw_args.back() != '}', "truncated Finish::Length DSML tool call does not fabricate closing '}'");
+
+      // Same truncated Finish::Length scenario over Ollama /api/chat (non-streaming AND streaming)
+      // MUST NOT coerce incomplete JSON arguments into arguments:{} or emit premature tool_calls!
+      backend.set_script(ids);
+      auto ol_trunc = vx::serve::ollama_chat(
+          sp_api,
+          json{
+              {"model", "test-model"},
+              {"stream", false},
+              {"messages", json::array({json{{"role", "user"}, {"content", "go"}}})},
+              {"tools", rich_tools},
+              {"options", {{"num_predict", static_cast<int>(ids.size()) - 4}, {"temperature", 0}}},
+          }.dump(),
+          "test-model");
+      check(ol_trunc.reply.status == 200, "Ollama non-stream truncated DSML call returns 200");
+      const json otj = json::parse(ol_trunc.reply.body);
+      check(otj["done_reason"] == "length", "Ollama non-stream truncated call has done_reason=length");
+      check(!otj["message"].contains("tool_calls") || otj["message"]["tool_calls"].empty(),
+            "Ollama non-stream drops incomplete truncated tool call instead of coercing to arguments:{}");
+
+      backend.set_script(ids);
+      auto ol_trunc_s = vx::serve::ollama_chat(
+          sp_api,
+          json{
+              {"model", "test-model"},
+              {"stream", true},
+              {"messages", json::array({json{{"role", "user"}, {"content", "go"}}})},
+              {"tools", rich_tools},
+              {"options", {{"num_predict", static_cast<int>(ids.size()) - 4}, {"temperature", 0}}},
+          }.dump(),
+          "test-model");
+      check(ol_trunc_s.stream != nullptr, "Ollama stream truncated DSML call opens");
+      bool saw_premature_tc = false;
+      bool saw_done_length = false;
+      for (;;) {
+        std::string ev;
+        bool to = false;
+        if (ol_trunc_s.stream->pop(ev, 500, to)) {
+          const std::string nd = ol_trunc_s.line(ev);
+          if (!nd.empty()) {
+            const json lj = json::parse(nd);
+            if (lj.contains("message") && lj["message"].contains("tool_calls") && !lj["message"]["tool_calls"].empty()) {
+              saw_premature_tc = true;
+            }
+            if (lj.value("done", false) && lj.value("done_reason", "") == "length") {
+              saw_done_length = true;
+            }
+          }
+          if (ev == "[DONE]") break;
+        } else if (!to) {
+          break;
+        }
+      }
+      check(!saw_premature_tc && saw_done_length,
+            "Ollama streaming never exposes empty-arg tool_calls on Finish::Length and ends with done_reason=length");
+
+      // Actual generated Ollama /api/chat tool call preserves Router's call_* id in BOTH
+      // non-streaming and streaming responses AND links cleanly with follow-up role:"tool" tool_call_id!
+      const std::string complete_src =
+          "ok</think><\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls><\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke name=\"run_code\">"
+          "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter name=\"code\" string=\"true\">print(42)"
+          "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter></\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke></\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>";
+      auto cids = tok.encode(complete_src, true);
+      cids.push_back(tok.data().eos);
+      backend.set_script(cids);
+      auto ol_gen = vx::serve::ollama_chat(
+          sp_api,
+          json{
+              {"model", "test-model"},
+              {"stream", false},
+              {"messages", json::array({json{{"role", "user"}, {"content", "run"}}})},
+              {"tools", rich_tools},
+              {"options", {{"temperature", 0}}},
+          }.dump(),
+          "test-model");
+      check(ol_gen.reply.status == 200, "Ollama non-stream generated tool call returns 200");
+      const json ogj = json::parse(ol_gen.reply.body);
+      check(ogj["message"].contains("tool_calls") && ogj["message"]["tool_calls"].size() == 1,
+            "Ollama non-stream emits completed tool call");
+      const std::string gen_id_ns = ogj["message"]["tool_calls"][0].value("id", std::string());
+      check(gen_id_ns.rfind("call_", 0) == 0 &&
+                ogj["message"]["tool_calls"][0]["function"]["name"] == "run_code" &&
+                ogj["message"]["tool_calls"][0]["function"]["arguments"]["code"] == "print(42)",
+            "Ollama non-stream preserves Router-generated call_* tool_calls[].id and parsed object arguments");
+
+      backend.set_script(cids);
+      auto ol_gen_s = vx::serve::ollama_chat(
+          sp_api,
+          json{
+              {"model", "test-model"},
+              {"stream", true},
+              {"messages", json::array({json{{"role", "user"}, {"content", "run"}}})},
+              {"tools", rich_tools},
+              {"options", {{"temperature", 0}}},
+          }.dump(),
+          "test-model");
+      check(ol_gen_s.stream != nullptr, "Ollama stream generated tool call opens");
+      std::string gen_id_s;
+      std::string gen_code_s;
+      for (;;) {
+        std::string ev;
+        bool to = false;
+        if (ol_gen_s.stream->pop(ev, 500, to)) {
+          const std::string nd = ol_gen_s.line(ev);
+          if (!nd.empty()) {
+            const json lj = json::parse(nd);
+            if (lj.contains("message") && lj["message"].contains("tool_calls") && !lj["message"]["tool_calls"].empty()) {
+              gen_id_s = lj["message"]["tool_calls"][0].value("id", std::string());
+              gen_code_s = lj["message"]["tool_calls"][0]["function"]["arguments"].value("code", std::string());
+            }
+          }
+          if (ev == "[DONE]") break;
+        } else if (!to) {
+          break;
+        }
+      }
+      check(gen_id_s.rfind("call_", 0) == 0 && gen_code_s == "print(42)",
+            "Ollama streaming preserves Router-generated call_* tool_calls[].id and parsed object arguments");
+    }
+
+    sched.stop();
+  }
+
+  // 3) Thinking kwargs sync, reasoning_effort="none"/"off", --no-think override, disobeyed & interleaved <think>,
+  //    tool_choice="none" prompt omission, empty arguments:"", EscapeState Qwen multi-turn </think> stripping,
+  //    stop sequences ignored inside <think>, Anthropic stop_sequence, Ollama tc.id preservation, http swap JSON escape
+  {
+    static constexpr const char* kSyncTmpl =
+        "{%- if tools is defined and tools -%}TOOLS_INJECTED|{%- endif -%}"
+        "{%- for m in messages -%}"
+        "{%- if m['role'] == 'assistant' -%}"
+        "{%- set c = m['content'] -%}"
+        "{%- if '</think>' in c -%}{%- set c = c.split('</think>')[-1].lstrip('\\n') -%}{%- endif -%}"
+        "<|im_start|>assistant\n{{ c }}"
+        "{%- if m['tool_calls'] is defined and m['tool_calls'] -%}"
+        "{%- for tc in m['tool_calls'] -%}[ID={{ tc['id'] }}|ARGS={{ tc['function']['arguments'] | tojson }}]{%- endfor -%}"
+        "{%- endif -%}<|im_end|>\n"
+        "{%- else -%}<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n{%- endif -%}"
+        "{%- endfor -%}"
+        "{%- if add_generation_prompt -%}<|im_start|>assistant\n"
+        "{%- if (thinking_mode is defined and thinking_mode == 'chat') or (thinking is defined and not thinking) or (enable_thinking is defined and not enable_thinking) -%}"
+        "MODE_CHAT"
+        "{%- else -%}MODE_THINK{%- endif -%}\n{%- endif -%}";
+    vx::serve::Tokenizer tok(make_test_vocab(kSyncTmpl));
+    vx::serve::ChatTemplate tmpl(kSyncTmpl, "", "<|im_end|>");
+    auto trie = make_trie(tok);
+    ScriptedBackend backend(tok.n_vocab(), tok.data().eos);
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    vx::serve::Scheduler sched(backend, sc);
+
+    // Server with --no-think (thinking_default = false)
+    vx::serve::ApiConfig ac_nothink;
+    ac_nothink.model_id = "test-model";
+    ac_nothink.thinking_default = false;
+    ac_nothink.reuse = false;
+    vx::serve::Api api_nt(sched, tok, &tmpl, trie, ac_nothink);
+
+    // Client explicitly sets thinking_mode="thinking" -> --no-think MUST NOT override it!
+    const std::string r_tm = api_nt.render_chat(json{
+        {"messages", json::array({json{{"role", "user"}, {"content", "hi"}}})},
+        {"chat_template_kwargs", {{"thinking_mode", "thinking"}}},
+    }.dump());
+    check(r_tm.find("MODE_THINK") != std::string::npos,
+          "--no-think does not override explicit client chat_template_kwargs.thinking_mode='thinking'");
+
+    const std::string r_tb = api_nt.render_chat(json{
+        {"messages", json::array({json{{"role", "user"}, {"content", "hi"}}})},
+        {"chat_template_kwargs", {{"thinking", true}}},
+    }.dump());
+    check(r_tb.find("MODE_THINK") != std::string::npos,
+          "--no-think does not override explicit client chat_template_kwargs.thinking=true");
+
+    // Server with thinking_default = true
+    vx::serve::ApiConfig ac;
+    ac.model_id = "test-model";
+    ac.thinking_default = true;
+    ac.reuse = false;
+    vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+    // reasoning_effort="none" and "off" turn off thinking even on templates that don't check reasoning_effort
+    for (const char* eff : {"none", "off"}) {
+      const std::string r_eff = api.render_chat(json{
+          {"messages", json::array({json{{"role", "user"}, {"content", "hi"}}})},
+          {"reasoning_effort", eff},
+      }.dump());
+      check(r_eff.find("MODE_CHAT") != std::string::npos,
+            "reasoning_effort='none'/'off' disables thinking on templates that only check enable_thinking/thinking_mode");
+    }
+
+    // tool_choice="none" omits tools from rendered prompt
+    const json simple_tools = json::array({json{
+        {"type", "function"}, {"function", {{"name", "f"}, {"parameters", {{"type", "object"}}}}}}});
+    const std::string r_tc_none = api.render_chat(json{
+        {"messages", json::array({json{{"role", "user"}, {"content", "hi"}}})},
+        {"tools", simple_tools},
+        {"tool_choice", "none"},
+    }.dump());
+    check(r_tc_none.find("TOOLS_INJECTED") == std::string::npos,
+          "tool_choice='none' omits tools from template render");
+
+    // Empty arguments:"" and whitespace-only arguments:"  " accepted as {}
+    const std::string r_empty_args = api.render_chat(json{
+        {"messages",
+         json::array({
+             json{{"role", "user"}, {"content", "hi"}},
+             json{{"role", "assistant"},
+                  {"content", ""},
+                  {"tool_calls",
+                   json::array({json{{"id", "c1"}, {"type", "function"}, {"function", {{"name", "f"}, {"arguments", ""}}}},
+                                json{{"id", "c2"}, {"type", "function"}, {"function", {{"name", "f"}, {"arguments", "  \n "}}}}})}},
+             json{{"role", "user"}, {"content", "next"}},
+         })},
+    }.dump());
+    check(r_empty_args.find("ARGS={}") != std::string::npos, "empty/blank tool_calls arguments decode to {}");
+
+    // EscapeState allows Qwen multi-turn </think> stripping in assistant content while keeping user/assistant special tokens escaped
+    const std::string r_qwen_strip = api.render_chat(json{
+        {"messages",
+         json::array({
+             json{{"role", "user"}, {"content", "hi"}},
+             json{{"role", "assistant"}, {"content", "<think>secret old thought</think>\nFinal answer"}},
+             json{{"role", "user"}, {"content", "follow up"}},
+         })},
+    }.dump());
+    check(r_qwen_strip.find("secret old thought") == std::string::npos &&
+              r_qwen_strip.find("Final answer") != std::string::npos,
+          "EscapeState preserves assistant </think> so Qwen Jinja strips prior turn thinking");
+
+    // Disobeyed leading <think> when enable_thinking=false + multi-segment interleaved <think> + code fence preservation
+    {
+      auto ids = tok.encode("<think>seg1</think>Part1<think>seg2</think>Part2\n```xml\n<think>lit</think>\n```", true);
+      ids.push_back(tok.data().eos);
+      backend.set_script(ids);
+      auto r = api.chat(json{
+          {"model", "test-model"},
+          {"messages", json::array({json{{"role", "user"}, {"content", "go"}}})},
+          {"enable_thinking", false},
+          {"temperature", 0},
+          {"stream", false},
+      }.dump());
+      check(r.reply.status == 200, "disobeyed + interleaved <think> status 200");
+      const json rj = json::parse(r.reply.body);
+      check(rj["choices"][0]["message"]["reasoning_content"] == "seg1seg2",
+            "disobeyed and interleaved <think> segments captured into reasoning_content");
+      check(rj["choices"][0]["message"]["content"] == "Part1Part2\n```xml\n<think>lit</think>\n```",
+            "content preserves code-fenced literal <think> without leaking reasoning tags");
+      check(rj["usage"]["completion_tokens_details"]["reasoning_tokens"].get<int>() == 8,
+            "reasoning_tokens counts BOTH interleaved <think> segments (seg1+seg2=8) and excludes fenced literal <think>");
+
+      // Cumulative reasoning_budget_tokens applies across interleaved seg1 -> Part1 -> seg2 -> Part2
+      backend.set_script(ids);
+      auto r_bud = api.chat(json{
+          {"model", "test-model"},
+          {"messages", json::array({json{{"role", "user"}, {"content", "go"}}})},
+          {"enable_thinking", false},
+          {"reasoning_budget_tokens", 6},
+          {"temperature", 0},
+          {"stream", false},
+      }.dump());
+      check(r_bud.reply.status == 200, "interleaved <think> with cumulative reasoning_budget_tokens status 200");
+      const json rbj = json::parse(r_bud.reply.body);
+      check(rbj["usage"]["completion_tokens_details"]["reasoning_tokens"].get<int>() == 6,
+            "cumulative reasoning_tokens capped at reasoning_budget_tokens=6 across seg1+seg2");
+      check(rbj["choices"][0]["message"]["reasoning_content"] == "seg1s",
+            "second interleaved <think> segment forced closed via </think> at cumulative budget");
+      check(rbj["choices"][0]["message"]["content"].get<std::string>().find("```xml\n<think>lit</think>\n```") != std::string::npos,
+            "code-fenced literal <think> remains untouched in content under reasoning_budget_tokens");
+    }
+
+    // <think> inside tool-call arguments must NEVER enter thinking, increment reasoning_tokens, or get mutated by budget
+    {
+      const json write_file_tools = json::array({json{
+          {"type", "function"},
+          {"function",
+           {{"name", "write_file"},
+            {"parameters",
+             {{"type", "object"},
+              {"properties", {{"content", {{"type", "string"}}}}},
+              {"required", json::array({"content"})}}}}}}});
+      const std::string qwen_tool_seq =
+          "<think>a</think><tool_call><function=write_file><parameter=content><think>xyz</think></parameter></function></tool_call>";
+      auto qids = tok.encode(qwen_tool_seq, true);
+      qids.push_back(tok.data().eos);
+
+      // 1a) Qwen XML tool arg <think> with budget
+      backend.set_script(qids);
+      auto r_tool_bud = api.chat(json{
+          {"model", "test-model"},
+          {"messages", json::array({json{{"role", "user"}, {"content", "write"}}})},
+          {"tools", write_file_tools},
+          {"tool_choice", "auto"},
+          {"reasoning_budget_tokens", 3},
+          {"temperature", 0},
+          {"stream", false},
+      }.dump());
+      check(r_tool_bud.reply.status == 200, "Qwen XML tool arg <think> with budget status 200");
+      const json tbj = json::parse(r_tool_bud.reply.body);
+      check(tbj["choices"][0]["message"]["reasoning_content"] == "a",
+            "Qwen XML reasoning_content keeps only first <think>a</think>");
+      check(tbj["usage"]["completion_tokens_details"]["reasoning_tokens"].get<int>() == 1,
+            "Qwen XML reasoning_tokens excludes <think>xyz</think> inside tool arg (budget on)");
+      check(tbj["choices"][0]["message"]["tool_calls"].is_array() &&
+                tbj["choices"][0]["message"]["tool_calls"].size() == 1 &&
+                tbj["choices"][0]["message"]["tool_calls"][0]["function"]["name"] == "write_file",
+            "Qwen XML tool call parsed cleanly");
+      const json parsed_args = json::parse(
+          tbj["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"].get<std::string>());
+      check(parsed_args["content"] == "<think>xyz</think>",
+            "Qwen XML tool argument <think>xyz</think> preserved verbatim without </think> injection");
+
+      // 1b) Budget disabled: reasoning_tokens still excludes tool-argument <think>
+      backend.set_script(qids);
+      auto r_tnb = api.chat(json{
+          {"model", "test-model"},
+          {"messages", json::array({json{{"role", "user"}, {"content", "write"}}})},
+          {"tools", write_file_tools},
+          {"tool_choice", "auto"},
+          {"temperature", 0},
+          {"stream", false},
+      }.dump());
+      check(r_tnb.reply.status == 200, "Qwen XML tool arg <think> without budget status 200");
+      const json tnbj = json::parse(r_tnb.reply.body);
+      check(tnbj["usage"]["completion_tokens_details"]["reasoning_tokens"].get<int>() == 1,
+            "Qwen XML reasoning_tokens excludes tool arg <think> even when budget is off");
+
+      // 1c) DSML <｜DSML｜function_calls> tool-argument <think> protection + post-tool <think> re-entry
+      const std::string dsml_tool_seq =
+          "<think>a</think><\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "function_calls>"
+          "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "invoke name=\"write_file\">"
+          "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "parameter name=\"content\" string=\"true\"><think>xyz</think>"
+          "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "parameter></\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "invoke>"
+          "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "function_calls><think>b</think>ok";
+      auto dids = tok.encode(dsml_tool_seq, true);
+      dids.push_back(tok.data().eos);
+      backend.set_script(dids);
+      auto r_dsml = api.chat(json{
+          {"model", "test-model"},
+          {"messages", json::array({json{{"role", "user"}, {"content", "write"}}})},
+          {"tools", write_file_tools},
+          {"tool_choice", "auto"},
+          {"reasoning_budget_tokens", 3},
+          {"temperature", 0},
+          {"stream", false},
+      }.dump());
+      check(r_dsml.reply.status == 200, "DSML tool arg <think> with budget status 200");
+      const json dj = json::parse(r_dsml.reply.body);
+      check(dj["choices"][0]["message"]["reasoning_content"] == "ab",
+            "DSML skips tool-arg <think> and still allows post-tool <think>b</think> re-entry");
+      check(dj["usage"]["completion_tokens_details"]["reasoning_tokens"].get<int>() == 2,
+            "DSML reasoning_tokens counts only a+b=2");
+      const json dargs = json::parse(
+          dj["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"].get<std::string>());
+      check(dargs["content"] == "<think>xyz</think>",
+            "DSML tool argument <think>xyz</think> preserved verbatim");
+      check(dj["choices"][0]["message"]["content"] == "ok",
+            "DSML post-tool trailing content preserved");
+
+      // 1d) Byte-split <tool_call> / </tool_call> (not single special tokens) + post-tool <think> re-entry
+      vx::serve::VocabData vd_split = make_test_vocab(kSyncTmpl);
+      for (size_t i = 0; i < vd_split.tokens.size(); ++i) {
+        if (vd_split.tokens[i] == "<tool_call>" || vd_split.tokens[i] == "</tool_call>") {
+          vd_split.tokens[i] = "SPLIT_UNUSED_" + std::to_string(i);
+        }
+      }
+      vx::serve::Tokenizer split_tok(std::move(vd_split));
+      auto split_trie = make_trie(split_tok);
+      ScriptedBackend split_back(split_tok.n_vocab(), split_tok.data().eos);
+      vx::serve::Scheduler split_sched(split_back, sc);
+      vx::serve::Api split_api(split_sched, split_tok, &tmpl, split_trie, ac);
+      auto split_ids = split_tok.encode(qwen_tool_seq + "<think>b</think>done", true);
+      split_ids.push_back(split_tok.data().eos);
+      split_back.set_script(split_ids);
+      auto r_sp = split_api.chat(json{
+          {"model", "test-model"},
+          {"messages", json::array({json{{"role", "user"}, {"content", "write"}}})},
+          {"tools", write_file_tools},
+          {"tool_choice", "auto"},
+          {"reasoning_budget_tokens", 3},
+          {"temperature", 0},
+          {"stream", false},
+      }.dump());
+      check(r_sp.reply.status == 200, "byte-split <tool_call> status 200");
+      const json spj = json::parse(r_sp.reply.body);
+      const json spargs = json::parse(
+          spj["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"].get<std::string>());
+      check(spargs["content"] == "<think>xyz</think>" &&
+                spj["choices"][0]["message"]["reasoning_content"] == "ab" &&
+                spj["usage"]["completion_tokens_details"]["reasoning_tokens"].get<int>() == 2 &&
+                spj["choices"][0]["message"]["content"] == "done",
+            "byte-split <tool_call> protects tool-arg <think> and re-enters thinking after </tool_call>");
+      split_sched.stop();
+    }
+
+    // Multi-token speculative batches (M > 1, including adaptive burst_max_nodes) MUST NOT overshoot reasoning_budget_tokens
+    {
+      ScriptedBackend spec_back(tok.n_vocab(), tok.data().eos);
+      spec_back.max_spec_emit = 5;
+      vx::serve::SchedConfig spec_sc;
+      spec_sc.park_slots = 0;
+      spec_sc.max_snapshots = 0;
+      spec_sc.policy.kind = vx::spec::ProposalMode::Deterministic;
+      spec_sc.policy.branch = 1;
+      spec_sc.policy.max_nodes = 4;
+      spec_sc.policy.max_depth = 4;
+      spec_sc.policy.burst_max_nodes = 7;
+      vx::serve::Scheduler spec_sched(spec_back, spec_sc);
+      vx::serve::Api spec_api(spec_sched, tok, &tmpl, trie, ac);
+
+      // 2a) seg1 (4 toks) -> Part1 -> seg2 (4 toks) -> Part2 with budget=6 under multi-token speculation
+      auto s1 = tok.encode("<think>seg1</think>Part1<think>seg2</think>Part2", true);
+      s1.push_back(tok.data().eos);
+      spec_back.max_window_out = 0;
+      spec_back.set_script(s1);
+      auto rs1 = spec_api.chat(json{
+          {"model", "test-model"},
+          {"messages", json::array({json{{"role", "user"}, {"content", "go"}}})},
+          {"enable_thinking", false},
+          {"reasoning_budget_tokens", 6},
+          {"temperature", 0},
+          {"stream", false},
+      }.dump());
+      check(rs1.reply.status == 200, "multi-token speculative budget=6 status 200");
+      check(spec_back.max_window_out >= 2,
+            "test actually exercised multi-token speculative windows (M > 1)");
+      const json rs1j = json::parse(rs1.reply.body);
+      check(rs1j["usage"]["completion_tokens_details"]["reasoning_tokens"].get<int>() == 6,
+            "multi-token speculative reasoning_tokens capped at 6 (no overshoot to 8)");
+      check(rs1j["choices"][0]["message"]["reasoning_content"] == "seg1s",
+            "multi-token speculative second <think> cleanly forced closed at budget=6");
+
+      // 2b) Mid-window <think> re-entry at index 0 of a speculative window (Part01 = 6 bytes -> window opens on <think>)
+      auto s2 = tok.encode("<think>seg1</think>Part01<think>seg2</think>Part2", true);
+      s2.push_back(tok.data().eos);
+      spec_back.max_window_out = 0;
+      spec_back.set_script(s2);
+      auto rs2 = spec_api.chat(json{
+          {"model", "test-model"},
+          {"messages", json::array({json{{"role", "user"}, {"content", "go"}}})},
+          {"enable_thinking", false},
+          {"reasoning_budget_tokens", 6},
+          {"temperature", 0},
+          {"stream", false},
+      }.dump());
+      check(rs2.reply.status == 200 && spec_back.max_window_out >= 2,
+            "mid-window re-entry budget=6 status 200 with M > 1");
+      const json rs2j = json::parse(rs2.reply.body);
+      check(rs2j["usage"]["completion_tokens_details"]["reasoning_tokens"].get<int>() == 6 &&
+                rs2j["choices"][0]["message"]["reasoning_content"] == "seg1s",
+            "mid-window <think> re-entry at index 0 clamps draft window to think_rem and never overshoots");
+
+      // 2c) 100% exhausted budget (budget=4: '1' replaced by </think> -> "seg", think_rem=0) followed by <think>seg2</think>
+      spec_back.max_window_out = 0;
+      spec_back.set_script(s1);
+      auto rs3 = spec_api.chat(json{
+          {"model", "test-model"},
+          {"messages", json::array({json{{"role", "user"}, {"content", "go"}}})},
+          {"enable_thinking", false},
+          {"reasoning_budget_tokens", 4},
+          {"temperature", 0},
+          {"stream", false},
+      }.dump());
+      check(rs3.reply.status == 200 && spec_back.max_window_out >= 2,
+            "100% exhausted budget=4 status 200 with M > 1");
+      const json rs3j = json::parse(rs3.reply.body);
+      check(rs3j["usage"]["completion_tokens_details"]["reasoning_tokens"].get<int>() == 4 &&
+                rs3j["choices"][0]["message"]["reasoning_content"] == "seg",
+            "100% exhausted budget=4 never overshoots on mid-response <think> re-entry");
+
+      // 2d) Natural close leaving think_rem=1 (budget=5, seg1=4) followed by <think>seg2</think> under multi-token speculation
+      spec_back.max_window_out = 0;
+      spec_back.set_script(s1);
+      auto rs4 = spec_api.chat(json{
+          {"model", "test-model"},
+          {"messages", json::array({json{{"role", "user"}, {"content", "go"}}})},
+          {"enable_thinking", false},
+          {"reasoning_budget_tokens", 5},
+          {"temperature", 0},
+          {"stream", false},
+      }.dump());
+      check(rs4.reply.status == 200 && spec_back.max_window_out >= 2,
+            "think_rem=1 re-entry budget=5 status 200 with M > 1");
+      const json rs4j = json::parse(rs4.reply.body);
+      check(rs4j["usage"]["completion_tokens_details"]["reasoning_tokens"].get<int>() == 5 &&
+                rs4j["choices"][0]["message"]["reasoning_content"] == "seg1",
+            "think_rem=1 forces </think> on first seg2 token without overshooting budget=5");
+
+      spec_sched.stop();
+    }
+
+    // Stop sequences ignored inside <think> and matched in Content + exposed as Anthropic stop_sequence
+    {
+      auto ids = tok.encode("<think>line1\n\nline2</think>Answer1STOPAnswer2", true);
+      ids.push_back(tok.data().eos);
+      backend.set_script(ids);
+      auto r_oai = api.chat(json{
+          {"model", "test-model"},
+          {"messages", json::array({json{{"role", "user"}, {"content", "go"}}})},
+          {"stop", json::array({"\n\n", "STOP"})},
+          {"temperature", 0},
+          {"stream", false},
+      }.dump());
+      const json oj = json::parse(r_oai.reply.body);
+      check(oj["choices"][0]["message"]["reasoning_content"] == "line1\n\nline2",
+            "stop sequence '\\n\\n' does not truncate inside <think>");
+      check(oj["choices"][0]["message"]["content"] == "Answer1", "stop sequence 'STOP' stops Content cleanly");
+      check(oj["choices"][0]["stop_sequence"] == "STOP", "OpenAI response records matched stop_sequence");
+
+      // Anthropic non-streaming & streaming stop_reason="stop_sequence" + stop_sequence="STOP"
+      backend.set_script(ids);
+      auto r_ant = vx::serve::anthropic_messages(
+          api,
+          json{{"model", "test-model"},
+               {"max_tokens", 64},
+               {"stop_sequences", json::array({"\n\n", "STOP"})},
+               {"messages", json::array({json{{"role", "user"}, {"content", "go"}}})}}.dump(),
+          "test-model");
+      check(r_ant.reply.status == 200, "Anthropic stop_sequence non-stream 200");
+      const json aj = json::parse(r_ant.reply.body);
+      check(aj["stop_reason"] == "stop_sequence" && aj["stop_sequence"] == "STOP",
+            "Anthropic non-stream reports stop_reason='stop_sequence' and exact stop_sequence");
+
+      backend.set_script(ids);
+      auto r_ants = vx::serve::anthropic_messages(
+          api,
+          json{{"model", "test-model"},
+               {"max_tokens", 64},
+               {"stream", true},
+               {"stop_sequences", json::array({"\n\n", "STOP"})},
+               {"messages", json::array({json{{"role", "user"}, {"content", "go"}}})}}.dump(),
+          "test-model");
+      check(r_ants.stream != nullptr, "Anthropic stop_sequence stream opens");
+      std::string all_sse;
+      for (;;) {
+        std::string ev;
+        bool to = false;
+        if (r_ants.stream->pop(ev, 500, to)) {
+          all_sse += r_ants.sse_chunk(ev);
+          if (ev == "[DONE]") break;
+        } else if (!to) {
+          break;
+        }
+      }
+      check(all_sse.find("\"stop_reason\":\"stop_sequence\"") != std::string::npos &&
+                all_sse.find("\"stop_sequence\":\"STOP\"") != std::string::npos,
+            "Anthropic streaming message_delta reports stop_reason='stop_sequence' and stop_sequence='STOP'");
+
+      // Anthropic thinking.type="disabled" & Ollama think=false sync thinking_mode="chat"/thinking=false
+      backend.set_script(tok.encode("ok", true));
+      auto r_ant_nt = vx::serve::anthropic_messages(
+          api,
+          json{{"model", "test-model"},
+               {"max_tokens", 4},
+               {"thinking", {{"type", "disabled"}}},
+               {"messages", json::array({json{{"role", "user"}, {"content", "hi"}}})}}.dump(),
+          "test-model");
+      check(r_ant_nt.reply.status == 200 && tok.decode(backend.last_prompt).find("MODE_CHAT") != std::string::npos,
+            "Anthropic thinking.type='disabled' syncs thinking_mode='chat' / thinking=false");
+
+      backend.set_script(tok.encode("ok", true));
+      auto r_ol_nt = vx::serve::ollama_chat(
+          api,
+          json{{"model", "test-model"},
+               {"stream", false},
+               {"think", false},
+               {"messages", json::array({json{{"role", "user"}, {"content", "hi"}}})}}.dump(),
+          "test-model");
+      check(r_ol_nt.reply.status == 200 && tok.decode(backend.last_prompt).find("MODE_CHAT") != std::string::npos,
+            "Ollama think=false syncs thinking_mode='chat' / thinking=false");
+
+      // g.has_tools keeps tool calling lossless even when ApiConfig has relax_r=0.30 unless vx_relax explicitly forced
+      vx::serve::ApiConfig ac_fast = ac;
+      ac_fast.relax_r = 0.30f;
+      ac_fast.relax_r_prose = 0.10f;
+      vx::serve::Api api_fast(sched, tok, &tmpl, trie, ac_fast);
+      auto two_toks = tok.encode("ab", true);
+      two_toks.push_back(tok.data().eos);
+      backend.set_script(two_toks);
+      backend.last_cfg_relax_r = -1.f;
+      backend.last_cfg_relax_prose = -2.f;
+      auto r_tool_auto = api_fast.chat(json{
+          {"model", "test-model"},
+          {"messages", json::array({json{{"role", "user"}, {"content", "hi"}}})},
+          {"tools", simple_tools},
+          {"tool_choice", "auto"},
+          {"temperature", 0},
+          {"max_tokens", 2},
+          {"stream", false},
+      }.dump());
+      check(r_tool_auto.reply.status == 200 && backend.last_cfg_relax_r == 0.0f && backend.last_cfg_relax_prose == 0.0f,
+            "tool_choice='auto' with tools disables lossy relax unless explicitly forced");
+      backend.set_script(two_toks);
+      backend.last_cfg_relax_r = -1.f;
+      auto r_tool_force = api_fast.chat(json{
+          {"model", "test-model"},
+          {"messages", json::array({json{{"role", "user"}, {"content", "hi"}}})},
+          {"tools", simple_tools},
+          {"tool_choice", "auto"},
+          {"vx_relax", 0.45},
+          {"temperature", 0},
+          {"max_tokens", 2},
+          {"stream", false},
+      }.dump());
+      check(r_tool_force.reply.status == 200 && backend.last_cfg_relax_r > 0.44f,
+            "explicit vx_relax overrides lossless tool_choice='auto' default");
+    }
+
+    // Ollama preserves generated call_* tool_calls[].id across turn 1 -> turn 2 tool_call_id round-trip
+    {
+      const std::string tc_reply = "<tool_call><function=f><parameter=x>1</parameter></function></tool_call>";
+      auto tc_ids = tok.encode(tc_reply, true);
+      tc_ids.push_back(tok.data().eos);
+      backend.set_script(tc_ids);
+      auto t1 = vx::serve::ollama_chat(
+          api,
+          json{
+              {"model", "test-model"},
+              {"stream", false},
+              {"tools", simple_tools},
+              {"messages", json::array({json{{"role", "user"}, {"content", "call f"}}})},
+              {"options", {{"temperature", 0}}},
+          }.dump(),
+          "test-model");
+      check(t1.reply.status == 200, "Ollama turn-1 tool call generation returns 200");
+      const json t1j = json::parse(t1.reply.body);
+      const std::string emitted_id = t1j["message"]["tool_calls"][0].value("id", std::string());
+      check(emitted_id.rfind("call_", 0) == 0, "Ollama turn-1 response preserves Router call_* id");
+
+      auto ids = tok.encode("ok", true);
+      ids.push_back(tok.data().eos);
+      backend.set_script(ids);
+      const std::string ol_req = json{
+          {"model", "test-model"},
+          {"stream", false},
+          {"messages",
+           json::array({
+               json{{"role", "user"}, {"content", "call f"}},
+               json{{"role", "assistant"}, {"content", ""}, {"tool_calls", t1j["message"]["tool_calls"]}},
+               json{{"role", "tool"}, {"tool_call_id", emitted_id}, {"content", "done"}},
+           })},
+      }.dump();
+      auto orr = vx::serve::ollama_chat(api, ol_req, "test-model");
+      check(orr.reply.status == 200, "Ollama turn-2 follow-up with generated call_* id returns 200");
+      const std::string prompt_txt = tok.decode(backend.last_prompt);
+      check(prompt_txt.find("ID=" + emitted_id) != std::string::npos,
+            "Ollama round-trips generated call_* id and links with follow-up tool_call_id");
+    }
+
+    // http_server.cpp JSON-escapes /v1/models/swap error messages containing quotes and backslashes
+    {
+      vx::serve::HttpConfig hc;
+      hc.host = "127.0.0.1";
+      hc.port = 0;
+      vx::serve::HttpServer svr(api, hc);
+      svr.set_swap_handler([](const std::string&, const std::function<void(vx::serve::Api*)>&) -> vx::serve::HttpReply {
+        throw std::runtime_error("bad \"path\" C:\\dir\\model.gguf");
+      });
+      svr.start();
+      httplib::Client cli("127.0.0.1", svr.port());
+      auto res = cli.Post("/v1/models/swap", "{}", "application/json");
+      check(res && res->status == 500, "/v1/models/swap throwing returns 500");
+      const json ej = json::parse(res->body);
+      check(ej["error"]["message"] == "bad \"path\" C:\\dir\\model.gguf",
+            "/v1/models/swap error JSON-escapes quotes and backslashes cleanly");
+      svr.stop();
+    }
+
+    sched.stop();
+  }
+
+  // 4) GBNF + non-prefill thinking (Mistral5 [THINK]...[/THINK] + json_object) AND prefill <think> with missing think_end
+  {
+    // 4a. Non-prefill Mistral5 [THINK]...[/THINK] with response_format=json_object
+    static constexpr const char* kMistralJsonTmpl =
+        "{% for m in messages %}[INST]{{ m['content'] }}[/INST]{% endfor %}";
+    vx::serve::VocabData vd = make_test_vocab(kMistralJsonTmpl);
+    // Remove Qwen <think>/<tool_call> so mistral_dialect is selected
+    for (size_t i = 0; i < vd.tokens.size(); ++i) {
+      if (vd.tokens[i] == "<think>" || vd.tokens[i] == "</think>" || vd.tokens[i] == "<tool_call>") {
+        vd.tokens[i] = "UNUSED_" + std::to_string(i);
+      }
+    }
+    auto add_m = [&](const char* s) {
+      vd.tokens.emplace_back(s);
+      vd.types.push_back(vx::serve::kTokControl);
+    };
+    add_m("[THINK]");
+    add_m("[/THINK]");
+    add_m("[TOOL_CALLS]");
+    add_m("[ARGS]");
+    add_m("[INST]");
+    add_m("[/INST]");
+    vx::serve::Tokenizer mtok(std::move(vd));
+    vx::serve::ChatTemplate mtmpl(kMistralJsonTmpl, "", "<|im_end|>");
+    auto mtrie = make_trie(mtok);
+    ScriptedBackend mback(mtok.n_vocab(), mtok.data().eos);
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    vx::serve::Scheduler msched(mback, sc);
+    vx::serve::ApiConfig mac;
+    mac.model_id = "mistral5";
+    mac.thinking_default = true;
+    mac.reuse = false;
+    vx::serve::Api mapi(msched, mtok, &mtmpl, mtrie, mac);
+
+    auto m_ids = mtok.encode("[THINK]plan[/THINK]{\"ok\":1}", true);
+    m_ids.push_back(mtok.data().eos);
+    mback.set_script(m_ids);
+    auto mr = mapi.chat(json{
+        {"model", "mistral5"},
+        {"messages", json::array({json{{"role", "user"}, {"content", "json"}}})},
+        {"response_format", {{"type", "json_object"}}},
+        {"temperature", 0},
+        {"stream", false},
+    }.dump());
+    check(mr.reply.status == 200, "Mistral5 non-prefill [THINK]...[/THINK] + json_object returns 200");
+    const json mj = json::parse(mr.reply.body);
+    check(mj["choices"][0]["message"]["reasoning_content"] == "plan" &&
+              mj["choices"][0]["message"]["content"] == "{\"ok\":1}",
+          "Mistral5 non-prefill thinking + json_object splits reasoning and JSON cleanly");
+
+    // Mistral5 [TOOL_CALLS]...[ARGS]{...} protects [THINK] inside JSON arguments + allows post-tool [THINK] re-entry
+    {
+      const json m_tools = json::array({json{
+          {"type", "function"},
+          {"function",
+           {{"name", "write_file"},
+            {"parameters",
+             {{"type", "object"},
+              {"properties", {{"content", {{"type", "string"}}}}},
+              {"required", json::array({"content"})}}}}}}});
+      auto mt_ids = mtok.encode(
+          "[THINK]a[/THINK][TOOL_CALLS]write_file[ARGS]{\"content\":\"[THINK]xyz[/THINK]\"}[THINK]b[/THINK]ok", true);
+      mt_ids.push_back(mtok.data().eos);
+      mback.set_script(mt_ids);
+      auto mtr = mapi.chat(json{
+          {"model", "mistral5"},
+          {"messages", json::array({json{{"role", "user"}, {"content", "write"}}})},
+          {"tools", m_tools},
+          {"tool_choice", "auto"},
+          {"reasoning_budget_tokens", 3},
+          {"temperature", 0},
+          {"stream", false},
+      }.dump());
+      check(mtr.reply.status == 200, "Mistral5 tool arg [THINK] with budget status 200");
+      const json mtj = json::parse(mtr.reply.body);
+      const json mtargs = json::parse(
+          mtj["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"].get<std::string>());
+      check(mtargs["content"] == "[THINK]xyz[/THINK]",
+            "Mistral5 tool argument [THINK]xyz[/THINK] preserved verbatim");
+      check(mtj["choices"][0]["message"]["reasoning_content"] == "ab" &&
+                mtj["usage"]["completion_tokens_details"]["reasoning_tokens"].get<int>() == 2 &&
+                mtj["choices"][0]["message"]["content"] == "ok",
+            "Mistral5 excludes tool-arg [THINK] and re-enters thinking cleanly after balanced JSON args");
+    }
+    msched.stop();
+
+    // 4b. Prefill <think> when tokenizer has NO </think> special token id (think_end == -1)
+    static constexpr const char* kPrefillNoEndTok =
+        "{% for m in messages %}{{ m['content'] }}{% endfor %}<think>";
+    vx::serve::VocabData vd2 = make_test_vocab(kPrefillNoEndTok);
+    for (size_t i = 0; i < vd2.tokens.size(); ++i) {
+      if (vd2.tokens[i] == "</think>") vd2.tokens[i] = "NO_THINK_END";
+    }
+    vx::serve::Tokenizer tok2(std::move(vd2));
+    vx::serve::ChatTemplate tmpl2(kPrefillNoEndTok, "", "<|im_end|>");
+    auto trie2 = make_trie(tok2);
+    ScriptedBackend back2(tok2.n_vocab(), tok2.data().eos);
+    vx::serve::Scheduler sched2(back2, sc);
+    vx::serve::Api api2(sched2, tok2, &tmpl2, trie2, mac);
+    auto ids2 = tok2.encode("reasoning</think>{\"a\":2}", true);
+    ids2.push_back(tok2.data().eos);
+    back2.set_script(ids2);
+    auto r2 = api2.chat(json{
+        {"model", "m"},
+        {"messages", json::array({json{{"role", "user"}, {"content", "go"}}})},
+        {"response_format", {{"type", "json_object"}}},
+        {"temperature", 0},
+        {"stream", false},
+    }.dump());
+    check(r2.reply.status == 200, "prefill <think> with think_end==-1 + json_object returns 200");
+    const json j2 = json::parse(r2.reply.body);
+    check(j2["choices"][0]["message"]["reasoning_content"] == "reasoning" &&
+              j2["choices"][0]["message"]["content"] == "{\"a\":2}",
+          "prefill <think> with think_end==-1 waits for literal </think> before enforcing json_object");
+    sched2.stop();
+  }
+
+  // 5) lang_guard.cpp: fullwidth <｜User｜>/<｜Assistant｜> turns + fullwidth/Mistral special tokens
+  {
+    const std::vector<std::string> toks = {
+        "<\xEF\xBD\x9C" "User\xEF\xBD\x9C>",
+        "<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>",
+        "[THINK]",
+        "[/THINK]",
+        "[TOOL_CALLS]",
+        "\xEC\x95\x88\xEB\x85\x95",  // "안녕" (Korean)
+        " hello",
+        "\xE4\xB8\xAD\xE6\x96\x87",  // "中文" (Chinese - banned)
+    };
+    const std::vector<int32_t> ttypes(toks.size(), 1);
+    const auto mask = vx::spec::build_lang_guard_mask_from_tokens(toks, ttypes, -1, vx::spec::LangGuardProfile::KoEn);
+    check(mask.is_control(0) && mask.is_control(1) && mask.is_control(2) && mask.is_control(3) && mask.is_control(4),
+          "lang_guard classifies fullwidth <｜...｜> and Mistral [THINK]/[TOOL_CALLS] as control tokens");
+    const std::vector<int32_t> fw_ko_prompt = {0, 5, 1, 2};
+    check(vx::spec::should_enable_ko_en_soft_penalty(mask, fw_ko_prompt, false, false),
+          "lang_guard recognizes fullwidth <｜User｜>/<｜Assistant｜> Korean turn for ko_en_soft_penalty");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -4874,6 +5938,7 @@ int main() {
   test_mistral5_cpu_moe_wave2_parity();
   test_mistral5_fused_batch_plan_and_adaptive_relax();
   test_mistral5_ep_aux_nk_planner();
+  test_v042_serve_protocol_thinking_tools_hardening();
   std::cout << "serve_protocol_fixture: " << g_checks << " checks passed\n";
   return 0;
 }

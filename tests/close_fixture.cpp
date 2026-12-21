@@ -2078,11 +2078,15 @@ int main() try {
           check(rcb_api.chat(
               R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":2,"temperature":0.0,"vx_relax_prose":0.05})").reply.status == 400);
 
-          // Tool schema with tool_choice="auto" keeps greedy relax active (no forced grammar)
+          // Tool schema with tool_choice="auto" stays lossless (relax_r == 0) unless explicitly overridden via vx_relax
           rcb.last_cfg_relax_r.store(-1.0f);
           check(rcb_api.chat(
               R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":2,"temperature":0.0,"tool_choice":"auto","tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}]})").reply.status == 200);
-          check(rcb.last_cfg_relax_r.load() > 0.29f);
+          check(rcb.last_cfg_relax_r.load() == 0.0f);
+          rcb.last_cfg_relax_r.store(-1.0f);
+          check(rcb_api.chat(
+              R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":2,"temperature":0.0,"vx_relax":0.45,"tool_choice":"auto","tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}]})").reply.status == 200);
+          check(rcb.last_cfg_relax_r.load() > 0.44f && rcb.last_cfg_relax_r.load() < 0.46f);
 
           // Server started with relax_disabled = true (--relax 0 / --no-relax) rejects per-request vx_relax > 0 with 400
           vx::serve::ApiConfig dis_ac = ac_api;

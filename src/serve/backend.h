@@ -78,6 +78,7 @@ struct PrefillItem {
   bool ko_en_penalty_force = false;     // true when request explicitly forces soft EN penalty regardless of prompt script
   // Scheduler context before its explicit/adaptive call cap. tokens.size() is only this call's length.
   size_t prompt_tokens = 0, prefix_tokens = 0, remaining_tokens = 0, segment_tokens = 0;
+  size_t chunk_start_pos = 0;  // absolute prompt token offset of tokens[0] within the full prompt
 };
 
 // One request's part of a decode window.

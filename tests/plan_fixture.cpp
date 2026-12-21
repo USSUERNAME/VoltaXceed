@@ -7875,6 +7875,90 @@ int main(int argc, char** argv) {
             "PASS 43: tight sub-chunk (<4096) keeps legacy 1536 chunk at 32K");
       std::puts("PASS 43 PP V-regime prefill chunk policy verified");
     }
+
+    // PASS 65: Codex R7 P1-03 (KvTier::Ram VRAM page cap strictly bounded by vram_fit_ctx) & P1-06 (relax defaults)
+    {
+      // Direct page budget verification across single-slot vram_fit_ctx = 2048, 3072, 4032, 4096
+      struct Case { int slots; int fit_ctx; int expect_pg; };
+      for (const Case& tc : {Case{1, 2048, 32}, Case{1, 3072, 48}, Case{1, 4032, 63},
+                             Case{1, 4096, 64}, Case{2, 2048, 64}, Case{4, 2048, 128}}) {
+        ServeSafetyFit fit{};
+        fit.slots = tc.slots;
+        fit.ctx = 32768;
+        fit.vram_fit_ctx = tc.fit_ctx;
+        const int pg = resolve_kv_ram_vram_pool_pages(fit, 32768, /*pin_ctx=*/true, /*kv_ram_ok=*/true);
+        check(pg == tc.expect_pg, "PASS 65 (P1-03): resolve_kv_ram_vram_pool_pages must match exact vram_fit_ctx pages");
+        check(pg >= tc.slots && pg * 64 <= tc.slots * tc.fit_ctx,
+              "PASS 65 (P1-03): VRAM pages must stay within [slots, slots*vram_fit_ctx/64]");
+      }
+      // Disabled / unpinned / below-2048 / already-fitting cases return 0
+      {
+        ServeSafetyFit fit{};
+        fit.slots = 1;
+        fit.ctx = 32768;
+        fit.vram_fit_ctx = 3072;
+        check(resolve_kv_ram_vram_pool_pages(fit, 32768, false, true) == 0,
+              "PASS 65 (P1-03): unpinned ctx must not activate KvTier::Ram overflow");
+        check(resolve_kv_ram_vram_pool_pages(fit, 32768, true, false) == 0,
+              "PASS 65 (P1-03): VX_KV_RAM=0 must not activate KvTier::Ram overflow");
+        fit.vram_fit_ctx = 1024;
+        check(resolve_kv_ram_vram_pool_pages(fit, 32768, true, true) == 0,
+              "PASS 65 (P1-03): vram_fit_ctx < 2048 must not activate KvTier::Ram overflow");
+        fit.vram_fit_ctx = 32768;
+        check(resolve_kv_ram_vram_pool_pages(fit, 32768, true, true) == 0,
+              "PASS 65 (P1-03): vram_fit_ctx == ctx must not activate KvTier::Ram overflow");
+      }
+      // End-to-end resolve_kv_budget -> resolve_kv_ram_vram_pool_pages on tight VRAM landing in [2048, 4032]
+      for (int target_ctx : {2048, 3072, 4032}) {
+        const uint64_t dense_b = 4'000'000'000ULL;
+        const uint64_t s4_b = 1'600'000'000ULL;
+        const uint64_t rt_b = 400'000'000ULL;
+        const uint64_t kv_tok = 65536ULL;
+        const uint64_t state_slot = 100'000'000ULL;
+        const uint64_t eff_vram = dense_b + s4_b + rt_b + state_slot + static_cast<uint64_t>(target_ctx) * kv_tok;
+        const ServeSafetyFit fit = resolve_kv_budget(
+            eff_vram, dense_b, s4_b, rt_b, 0ULL, kv_tok, state_slot,
+            /*slots_in=*/1, /*ctx_in=*/32768, /*pin_slots=*/true, /*pin_ctx=*/true, /*pin_prefill=*/true);
+        check(fit.vram_fit_ctx == target_ctx,
+              "PASS 65 (P1-03): resolve_kv_budget must recover exact tight vram_fit_ctx");
+        const int pg = resolve_kv_ram_vram_pool_pages(fit, 32768, true, true);
+        check(pg == target_ctx / 64,
+              "PASS 65 (P1-03): end-to-end VRAM page pool cap must strictly honor vram_fit_ctx without 64-page floor");
+      }
+      // P1-06: resolve_serve_relax_defaults consistency (default=0.0/0.0 lossless, fast=0.30/0.10, lossless=0.0/0.0)
+      {
+        ScopedEnv env_dr("VX_DEFAULT_RELAX", nullptr);
+        float rr = -1.f, rp = -1.f;
+        const std::map<std::string, std::string> empty_opts;
+        vx::serve::resolve_serve_relax_defaults(empty_opts, vx::serve::build_serve_selection(empty_opts), rr, rp);
+        check(rr == 0.0f && rp == 0.0f, "PASS 65 (P1-06): --mode default has relax_r=0.0, relax_r_prose=0.0");
+
+        const std::map<std::string, std::string> fast_opts = {{"mode", "fast"}};
+        vx::serve::resolve_serve_relax_defaults(fast_opts, vx::serve::build_serve_selection(fast_opts), rr, rp);
+        check(rr > 0.29f && rp > 0.09f, "PASS 65 (P1-06): --mode fast enables relax_r=0.30, relax_r_prose=0.10");
+
+        const std::map<std::string, std::string> loss_opts = {{"mode", "lossless"}};
+        vx::serve::resolve_serve_relax_defaults(loss_opts, vx::serve::build_serve_selection(loss_opts), rr, rp);
+        check(rr == 0.0f && rp == 0.0f, "PASS 65 (P1-06): --mode lossless keeps relax_r=0.0, relax_r_prose=0.0");
+      }
+      // WDDM / ctx_already_created effective_card_vram_budget checks
+      {
+        ScopedEnv env_sim("VX_SIM_VRAM_GB", nullptr);
+        const uint64_t phys = 16ULL << 30;
+        const uint64_t free_low = 10ULL << 30;
+        const uint64_t b_pre = effective_card_vram_budget(phys, free_low, "TCC", 0, nullptr, false);
+        const uint64_t b_post = effective_card_vram_budget(phys, free_low, "TCC", 0, nullptr, true);
+        check(b_pre == free_low - 250'000'000ULL && b_post == free_low,
+              "PASS 65: effective_card_vram_budget avoids double-subtracting 250 MB when ctx_already_created=true");
+#if defined(_WIN32)
+        const uint64_t wddm_cap = static_cast<uint64_t>(vx::gpu::wddm_proc_cap_bytes(static_cast<size_t>(phys), false));
+        const uint64_t b_wddm = effective_card_vram_budget(phys, phys, "WDDM", 0, nullptr, true);
+        check(b_wddm <= wddm_cap && b_wddm < phys,
+              "PASS 65: effective_card_vram_budget enforces WDDM process cap on Windows");
+#endif
+      }
+      std::puts("PASS 65 KvTier::Ram VRAM page cap, lossless relax defaults, and WDDM budget clamping verified");
+    }
     std::puts("ALL_PLAN_FIXTURE_PASS: host ledger, planner, registry, and configuration checks verified");
     return 0;
   } catch (const std::exception& e) { std::fprintf(stderr, "FAIL %s\n", e.what()); return 1; }

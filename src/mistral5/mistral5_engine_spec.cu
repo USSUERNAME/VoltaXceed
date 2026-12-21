@@ -476,7 +476,7 @@ void Mistral5Engine::Impl::verify_chains(const std::vector<ChainVerifyIn>& chain
     const auto& ch = chains[static_cast<size_t>(ci)];
     const int sl = ch.slot;
     const int cl = static_cast<int>(ch.tokens.size());
-    if (cl < 1 || cl > max_verify_chain) fail("mistral5: invalid verify chain len {}", cl);
+    if (cl < 1 || cl > max_verify_chain) fail_request(sl, "mistral5: invalid verify chain len {}", cl);
     if (sl < 0 || sl >= cfg.max_requests || !slots[static_cast<size_t>(sl)].active) {
       fail_request(sl, "mistral5: invalid slot {}", sl);
     }
@@ -589,11 +589,11 @@ void Mistral5Engine::Impl::commit_chains(const std::vector<ChainCommitIn>& commi
   for (size_t ci = 0; ci < commits.size(); ++ci) {
     const auto& cm = commits[ci];
     if (cm.slot < 0 || cm.slot >= cfg.max_requests || !slots[static_cast<size_t>(cm.slot)].active) {
-      fail("mistral5: commit_chains invalid or inactive slot {}", cm.slot);
+      fail_request(cm.slot, "mistral5: commit_chains invalid or inactive slot {}", cm.slot);
     }
     const int max_acc = std::min<int>(static_cast<int>(cm.tokens.size()), max_verify_chain);
     if (cm.n_accept_total < 1 || cm.n_accept_total > max_acc) {
-      fail("mistral5: commit_chains invalid n_accept_total={} (allowed [1..{}])", cm.n_accept_total, max_acc);
+      fail_request(cm.slot, "mistral5: commit_chains invalid n_accept_total={} (allowed [1..{}])", cm.n_accept_total, max_acc);
     }
   }
   if (dflash2_sess && d_dflash2_tap_buf && !commits.empty()) {

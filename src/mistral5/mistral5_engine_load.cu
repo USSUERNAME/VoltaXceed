@@ -1,7 +1,49 @@
 // Mistral 5 Volta sm_70 engine TU (load): Device/topology initialization, weight/expert loading, scratch sizing, slot lifecycle, and teardown.
 #include "mistral5/mistral5_engine_impl.cuh"
 
+#include "gpu/engine.h"
+
 namespace vx::mistral5 {
+
+namespace {
+
+uint64_t compute_m5_usable_vram_after_wddm(int dev, size_t vf, size_t vt,
+                                           double vram_margin_gb, uint64_t lazy_res_b) {
+  size_t eff_free = vf;
+  double eff_margin_b = std::max(0.25, vram_margin_gb) * 1e9;
+#if defined(_WIN32)
+  double wddm_clamped_off = 0.0;
+  if (vt > 0) {
+    int tcc = 0;
+    (void)cudaDeviceGetAttribute(&tcc, cudaDevAttrTccDriver, dev);
+    if (!tcc) {
+      const size_t raw_free = eff_free;
+      const size_t wddm_cap = gpu::wddm_proc_cap_bytes(vt, false);
+      const size_t used_est = (vt > eff_free) ? (vt - eff_free) : 0;
+      const size_t cap_left = (wddm_cap > used_est) ? (wddm_cap - used_est) : 0;
+      eff_free = std::min(eff_free, cap_left);
+      if (raw_free > eff_free) wddm_clamped_off = static_cast<double>(raw_free - eff_free);
+    }
+  }
+  if (wddm_clamped_off > 0.0) {
+    double wddm_post_mb = 256.0;
+    if (const char* s_pm = std::getenv("VX_WDDM_POST_MARGIN_MB"); s_pm && *s_pm) {
+      const double pm = std::atof(s_pm);
+      if (std::isfinite(pm) && pm > 0.0 && pm <= 1e6) wddm_post_mb = pm;
+    }
+    eff_margin_b = std::max(wddm_post_mb * 1e6, eff_margin_b - wddm_clamped_off);
+  }
+#else
+  (void)dev;
+  (void)vt;
+#endif
+  const uint64_t total_margin = static_cast<uint64_t>(eff_margin_b) + lazy_res_b;
+  return (static_cast<uint64_t>(eff_free) > total_margin)
+             ? (static_cast<uint64_t>(eff_free) - total_margin)
+             : 0ULL;
+}
+
+}  // namespace
 
 void Mistral5Engine::Impl::init(bool allow_ep_aux) {
   const auto t_load0 = std::chrono::steady_clock::now();
@@ -884,8 +926,7 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
         size_t vf = 0, vt = 0;
         VX_CK(cudaMemGetInfo(&vf, &vt));
         const uint64_t lazy_res_b = static_cast<uint64_t>(lazy_prefill_scratch_reserve_bytes(Rk));
-        const uint64_t margin_b = static_cast<uint64_t>(std::max(0.25, cfg.vram_margin_gb) * 1e9) + lazy_res_b;
-        uint64_t b = (vf > margin_b) ? (vf - margin_b) : 0ULL;
+        uint64_t b = compute_m5_usable_vram_after_wddm(Rk.dev, vf, vt, cfg.vram_margin_gb, lazy_res_b);
         if (cfg.expert_vram_gb >= 0.0) {
           b = std::min(b, static_cast<uint64_t>(cfg.expert_vram_gb * 1e9));
         }
@@ -2117,8 +2158,7 @@ void Mistral5Engine::Impl::load_rank_experts(RankCtx& Rk, uint64_t& out_total_by
   size_t vram_free = 0, vram_total = 0;
   VX_CK(cudaMemGetInfo(&vram_free, &vram_total));
   const uint64_t lazy_res_b = static_cast<uint64_t>(lazy_prefill_scratch_reserve_bytes(Rk));
-  const uint64_t margin_b = static_cast<uint64_t>(std::max(0.25, cfg.vram_margin_gb) * 1e9) + lazy_res_b;
-  uint64_t budget = (vram_free > margin_b) ? (vram_free - margin_b) : 0ULL;
+  uint64_t budget = compute_m5_usable_vram_after_wddm(Rk.dev, vram_free, vram_total, cfg.vram_margin_gb, lazy_res_b);
   if (cfg.expert_vram_gb >= 0.0) {
     const uint64_t cap = static_cast<uint64_t>(cfg.expert_vram_gb * 1e9);
     budget = std::min(budget, cap);

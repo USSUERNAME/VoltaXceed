@@ -1099,6 +1099,13 @@ using namespace vx::kern;
         ext_pol.burst_q_conf = (eqc && *eqc && std::atof(eqc) > 0.0) ? static_cast<float>(std::atof(eqc)) : 0.68f;
       }
     }
+    if (ext_pol.hard_max_draft >= 0) {
+      ext_pol.max_depth = std::min<int32_t>(ext_pol.max_depth, ext_pol.hard_max_draft);
+      ext_pol.max_nodes = std::min<int32_t>(ext_pol.max_nodes, ext_pol.hard_max_draft);
+      if (ext_pol.burst_max_nodes > ext_pol.hard_max_draft) {
+        ext_pol.burst_max_nodes = (ext_pol.hard_max_draft <= ext_pol.max_nodes) ? 0 : ext_pol.hard_max_draft;
+      }
+    }
     TreeBuilder b(g, q.n_mtp + dl + 1, ext_pol, *pw_dec);
     std::vector<int32_t> q1;
     std::vector<float> qp;

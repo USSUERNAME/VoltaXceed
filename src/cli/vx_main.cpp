@@ -520,8 +520,11 @@ int cmd_plan(const Args& a) {
     if (!a.has("cards")) {
       for (const auto& g : r.gpus)
         if (g.error.empty() && dev_selected(g.index)) {
+          const bool ctx_created = std::any_of(r.links.begin(), r.links.end(),
+                                               [&](const auto& l) { return l.gpu == g.index; });
           const uint64_t eff_vram =
-              plan::effective_card_vram_budget(g.vram_total, g.vram_free, g.driver_model, g.index);
+              plan::effective_card_vram_budget(g.vram_total, g.vram_free, g.driver_model, g.index,
+                                               nullptr, ctx_created);
           in.cards.push_back({eff_vram, "GPU " + std::to_string(g.index) + " " + g.name, g.integrated});
           probed_card_devs.push_back(g.index);
         }

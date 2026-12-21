@@ -26,6 +26,7 @@
 #include "prefill/prefill.h"
 #include "serve/backend.h"
 #include "serve/prefix_disk_cache.h"
+#include "serve/think_tracker.h"
 
 namespace vx::serve {
 
@@ -78,10 +79,13 @@ struct GenRequest {
   int32_t think_end_id = -1;           // token id of </think>
   bool start_in_think = false;         // true if prompt ends inside an open <think> block
   bool detect_think_start = false;     // true if model may emit leading <think> without prompt prefill
+  bool allow_mid_think = false;        // true if mid-response <think>/[THINK] re-entry is permitted (matches Router)
+  bool mistral_dialect = false;        // true for Mistral v15 ([THINK] / [TOOL_CALLS]) dialect
   bool has_tools = false;              // true if tool calling is enabled for this request (disables Korean-only soft EN penalty)
   float ko_en_penalty_override = -1.f; // < 0: server auto/default; 0: disable; > 0: per-request soft EN penalty override
   bool ko_en_penalty_force = false;    // true when request forces soft EN penalty regardless of prompt script
   std::shared_ptr<const std::vector<uint8_t>> ws_tokens;  // optional bitmap: 1 if token text is ASCII whitespace only
+  std::shared_ptr<const ThinkVocabInfo> think_vocab;      // optional per-token fence/newline classifier for mid-response <think>
   std::vector<int32_t> stop_tokens;    // besides the backend's EOS
   std::shared_ptr<Sink> sink;
 };
@@ -187,6 +191,8 @@ class Scheduler {
   struct Cached;
   struct RadixNode;
   struct LoraScaleReq;
+  enum class SubmitOutcome : uint8_t { Accepted = 0, RetryNext, Rejected };
+  SubmitOutcome submit_local_ex(GenRequest& r, bool allow_failover, uint64_t& out_id);
   uint64_t submit_local(GenRequest r);
   LoraScaleStatus submit_lora_op_local(const std::shared_ptr<LoraScaleReq>& req);
   LoraScaleStatus execute_lora_op_on_thread(LoraScaleReq& req);

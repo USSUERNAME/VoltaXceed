@@ -23,10 +23,12 @@
 namespace vx::plan {
 
 // Single source of truth for per-card usable VRAM budget across vx plan, vx plan --notice, and gpu_backend:
-// applies VX_SIM_VRAM_GB, subtracts kPreCtxMargin (250 MB) from vram_free, and applies Windows WDDM process cap.
+// applies VX_SIM_VRAM_GB, subtracts kPreCtxMargin (250 MB) from vram_free (unless the CUDA context was already
+// created before vram_free was measured), and applies Windows WDDM process cap.
 inline uint64_t effective_card_vram_budget(uint64_t phys_vram, uint64_t vram_free,
                                            std::string_view driver_model, int dev_idx,
-                                           bool* sim_applied_out = nullptr) {
+                                           bool* sim_applied_out = nullptr,
+                                           bool ctx_already_created = false) {
   const uint64_t sim_b = gpu::sim_vram_bytes_for_device(dev_idx, phys_vram);
   const bool sim_applied = (sim_b > 0 && sim_b != phys_vram);
   if (sim_applied_out) *sim_applied_out = sim_applied;
@@ -34,7 +36,9 @@ inline uint64_t effective_card_vram_budget(uint64_t phys_vram, uint64_t vram_fre
   constexpr uint64_t kPreCtxMargin = 250'000'000ULL;
   uint64_t budget = phys_vram;
   if (vram_free > 0) {
-    const uint64_t after_ctx = vram_free > kPreCtxMargin ? (vram_free - kPreCtxMargin) : vram_free;
+    const uint64_t after_ctx =
+        ctx_already_created ? vram_free
+                            : (vram_free > kPreCtxMargin ? (vram_free - kPreCtxMargin) : vram_free);
     budget = std::min(budget, after_ctx);
   }
 #if defined(_WIN32)

@@ -166,8 +166,24 @@ bool is_chat_role_header_bytes(const uint8_t* bytes, size_t len) {
 }
 
 bool looks_like_special_token(const std::string& s) {
-  return s.size() >= 4 && s.front() == '<' && s.back() == '>' &&
-         (s[1] == '|' || s.rfind("<|", 0) == 0);
+  if (s.size() >= 4 && s.front() == '<' && s.back() == '>') {
+    if (s[1] == '|' || s.rfind("<|", 0) == 0) return true;
+    static constexpr std::string_view kFwOpen = "<\xEF\xBD\x9C";
+    static constexpr std::string_view kFwClose = "\xEF\xBD\x9C>";
+    if (s.size() >= kFwOpen.size() + kFwClose.size() &&
+        s.compare(0, kFwOpen.size(), kFwOpen) == 0 &&
+        s.compare(s.size() - kFwClose.size(), kFwClose.size(), kFwClose) == 0) {
+      return true;
+    }
+  }
+  if (s.size() >= 6 && s.front() == '[' && s.back() == ']') {
+    if (s == "[THINK]" || s == "[/THINK]" || s == "[TOOL_CALLS]" ||
+        s == "[INST]" || s == "[/INST]" || s == "[SYSTEM_PROMPT]" || s == "[/SYSTEM_PROMPT]" ||
+        s == "[CALL_ID]" || s == "[ARGS]" || s == "[TOOL_RESULTS]" || s == "[/TOOL_RESULTS]") {
+      return true;
+    }
+  }
+  return false;
 }
 
 bool is_exempt_unit_lower(std::string_view lower) {
@@ -402,6 +418,8 @@ std::vector<std::string_view> extract_user_turns(std::string_view text) {
   scan_marker("<|im_start|>user\n", "<|im_end|>");
   if (turns.empty()) scan_marker("<|im_start|>user\r\n", "<|im_end|>");
   if (turns.empty()) scan_marker("<|start_header_id|>user<|end_header_id|>", "<|eot_id|>");
+  if (turns.empty()) scan_marker("<\xEF\xBD\x9C" "User\xEF\xBD\x9C>", "<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>");
+  if (turns.empty()) scan_marker("[INST]", "[/INST]");
   return turns;
 }
 
@@ -422,13 +440,20 @@ std::string_view extract_system_turn(std::string_view text) {
 }
 
 std::string_view strip_trailing_assistant_prompt(std::string_view text) {
+  static constexpr std::string_view kFwAsst = "<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>";
+  static constexpr std::string_view kFwEos = "<\xEF\xBD\x9C" "end\xE2\x96\x81of\xE2\x96\x81sentence\xEF\xBD\x9C>";
   if (const size_t p = text.rfind("<|im_start|>assistant"); p != std::string_view::npos) {
     text = text.substr(0, p);
   } else if (const size_t p2 = text.rfind("<|start_header_id|>assistant"); p2 != std::string_view::npos) {
     text = text.substr(0, p2);
+  } else if (const size_t p3 = text.rfind(kFwAsst); p3 != std::string_view::npos) {
+    text = text.substr(0, p3);
   }
   while (text.size() >= 10 && text.substr(text.size() - 10) == "<|im_end|>") {
     text.remove_suffix(10);
+  }
+  while (text.size() >= kFwEos.size() && text.substr(text.size() - kFwEos.size()) == kFwEos) {
+    text.remove_suffix(kFwEos.size());
   }
   return text;
 }

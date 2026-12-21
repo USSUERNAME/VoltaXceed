@@ -92,6 +92,27 @@ bool same_key(const std::string& a, const std::string& b) {
   for (size_t i = 0; i < n; ++i) d = static_cast<uint8_t>(d | (static_cast<uint8_t>(ha[i]) ^ static_cast<uint8_t>(hb[i])));
   return d == 0;
 }
+// RFC 8259 JSON string escaping for error payloads built without a JSON DOM.
+std::string json_escape_string(std::string_view s) {
+  std::string out;
+  out.reserve(s.size() + 8);
+  for (unsigned char ch : s) {
+    switch (ch) {
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\b': out += "\\b"; break;
+      case '\f': out += "\\f"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default:
+        if (ch < 0x20u) out += std::format("\\u{:04x}", static_cast<unsigned>(ch));
+        else out.push_back(static_cast<char>(ch));
+        break;
+    }
+  }
+  return out;
+}
 }  // namespace
 
 struct HttpServer::Impl {
@@ -427,7 +448,9 @@ struct HttpServer::Impl {
       try {
         reply(res, swap_fn(req.body, [this](Api* next_api) { api_ptr = next_api; }));
       } catch (const std::exception& e) {
-        reply(res, HttpReply{500, "application/json", std::format(R"({{"error":{{"message":"{}","type":"server_error"}}}})", sanitize_log_field(e.what()))});
+        reply(res, HttpReply{500, "application/json",
+                             std::format(R"({{"error":{{"message":"{}","type":"server_error"}}}})",
+                                         json_escape_string(sanitize_log_field(e.what())))});
       }
     });
     svr.Get(R"(/v1/models/(.+))", [this](const httplib::Request& req, httplib::Response& res) {

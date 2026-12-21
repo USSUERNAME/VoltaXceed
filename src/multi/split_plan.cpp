@@ -2969,10 +2969,12 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
   for (int idx = 0; idx < n; ++idx) {
     const int d = devs[static_cast<size_t>(idx)];
     uint64_t v = 0;
+    uint64_t v_free = 0;
     std::string drv_model;
     for (const auto& g : pr.gpus)
       if (g.index == d) {
         v = g.vram_total;
+        v_free = g.vram_free;
         drv_model = g.driver_model;
       }
     if (!v) fail("--stages: no CUDA device {}", d);
@@ -2987,6 +2989,16 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
         std::printf("s7: [SIM_VRAM stage %d (device %d): %.2f GiB]\n", idx, d, static_cast<double>(v) / 1073741824.0);
       }
     } else {
+      // Respect actual free VRAM when a GPU is already occupied by another process so split planning
+      // does not over-allocate layers/experts onto an occupied card.
+      if (v_free > 0 && v_free < raw_v) {
+        const bool ctx_created = std::any_of(pr.links.begin(), pr.links.end(),
+                                             [&](const auto& l) { return l.gpu == d; });
+        constexpr uint64_t kPreCtxMargin = 250'000'000ULL;
+        const uint64_t usable_free =
+            ctx_created ? v_free : (v_free > kPreCtxMargin ? (v_free - kPreCtxMargin) : v_free);
+        v = std::min<uint64_t>(v, usable_free / static_cast<uint64_t>(share));
+      }
 #if defined(_WIN32)
       if (drv_model != "TCC") {
         v = std::min<uint64_t>(v, gpu::wddm_proc_cap_bytes(raw_v, false) / static_cast<uint64_t>(share));

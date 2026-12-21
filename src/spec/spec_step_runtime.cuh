@@ -2151,6 +2151,12 @@
         ep.max_nodes = std::min<int32_t>(ep.max_nodes, ctx_room);
         if (ep.burst_max_nodes > ctx_room) ep.burst_max_nodes = ctx_room <= 3 ? 0 : ctx_room;
       }
+      if (pols[i].hard_max_draft >= 0) {
+        const int32_t hd = pols[i].hard_max_draft;
+        ep.max_depth = std::min<int32_t>(ep.max_depth, hd);
+        ep.max_nodes = std::min<int32_t>(ep.max_nodes, hd);
+        if (ep.burst_max_nodes > hd) ep.burst_max_nodes = (hd <= ep.max_nodes) ? 0 : hd;
+      }
     }
     bool any_gram_draft = false;
     for (size_t i = 0; i < N; ++i)

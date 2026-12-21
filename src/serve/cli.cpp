@@ -2440,7 +2440,15 @@ std::vector<BenchItem> load_set(const Args& a, const ModelCtx& m) {
       const std::string p = (it.contains("p") && it["p"].is_string()) ? it["p"].get<std::string>() : it.value("prompt", "");
       if (m.tmpl && !a.has("raw")) {
         json kw = json::object();
-        if (!a.has("think")) kw["enable_thinking"] = false;
+        if (!a.has("think")) {
+          kw["enable_thinking"] = false;
+          if (m.tmpl->source().find("thinking_mode") != std::string::npos) kw["thinking_mode"] = "chat";
+          if (m.tmpl->source().find("thinking is defined") != std::string::npos ||
+              m.tmpl->source().find("not thinking") != std::string::npos ||
+              m.tmpl->source().find("if thinking") != std::string::npos) {
+            kw["thinking"] = false;
+          }
+        }
         const std::string text = m.tmpl->render(json::array({json{{"role", "user"}, {"content", p}}}), json(nullptr), true, kw);
         b.prompt = m.tok->encode(text, true);
       } else {

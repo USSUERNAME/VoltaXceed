@@ -1,3 +1,4 @@
+#include "core/error.h"
 #include "serve/anthropic.h"
 
 #include <atomic>
@@ -340,9 +341,17 @@ AnthropicResult anthropic_messages(Api& api, const std::string& body, const std:
     }
     json content = json::array();
     std::string stop_reason = "end_turn";
+    json stop_sequence = nullptr;
     if (oj.contains("choices") && oj["choices"].is_array() && !oj["choices"].empty()) {
       const json& ch = oj["choices"][0];
-      stop_reason = map_stop_reason(ch.value("finish_reason", "stop"));
+      const std::string fr = ch.value("finish_reason", "stop");
+      if (fr == "stop" && ch.contains("stop_sequence") && ch["stop_sequence"].is_string() &&
+          !ch["stop_sequence"].get<std::string>().empty()) {
+        stop_reason = "stop_sequence";
+        stop_sequence = ch["stop_sequence"];
+      } else {
+        stop_reason = map_stop_reason(fr);
+      }
       if (ch.contains("message") && ch["message"].is_object()) {
         const json& msg = ch["message"];
         if (msg.contains("reasoning_content") && msg["reasoning_content"].is_string()) {
@@ -389,7 +398,7 @@ AnthropicResult anthropic_messages(Api& api, const std::string& body, const std:
         {"model", req_model},
         {"content", std::move(content)},
         {"stop_reason", stop_reason},
-        {"stop_sequence", nullptr},
+        {"stop_sequence", stop_sequence},
         {"usage",
          {{"input_tokens", in_tok},
           {"output_tokens", out_tok},
@@ -411,6 +420,7 @@ AnthropicResult anthropic_messages(Api& api, const std::string& body, const std:
     int cur_tool_slot = -1;
     std::map<int, int> tool_slot_to_block_idx;
     std::string stop_reason = "end_turn";
+    json stop_sequence = nullptr;
     int64_t in_tok = 0;
     int64_t out_tok = 0;
     int64_t cached_tok = 0;
@@ -458,7 +468,7 @@ AnthropicResult anthropic_messages(Api& api, const std::string& body, const std:
       close_current_block(out);
       json md = {
           {"type", "message_delta"},
-          {"delta", {{"stop_reason", stop_reason}, {"stop_sequence", nullptr}}},
+          {"delta", {{"stop_reason", stop_reason}, {"stop_sequence", stop_sequence}}},
           {"usage",
            {{"input_tokens", in_tok},
             {"cache_creation_input_tokens", 0},
@@ -527,7 +537,14 @@ AnthropicResult anthropic_messages(Api& api, const std::string& body, const std:
     if (!j.contains("choices") || !j["choices"].is_array() || j["choices"].empty()) return out;
     const json& ch = j["choices"][0];
     if (ch.contains("finish_reason") && ch["finish_reason"].is_string()) {
-      st->stop_reason = map_stop_reason(ch["finish_reason"].get<std::string>());
+      const std::string fr = ch["finish_reason"].get<std::string>();
+      if (fr == "stop" && ch.contains("stop_sequence") && ch["stop_sequence"].is_string() &&
+          !ch["stop_sequence"].get<std::string>().empty()) {
+        st->stop_reason = "stop_sequence";
+        st->stop_sequence = ch["stop_sequence"];
+      } else {
+        st->stop_reason = map_stop_reason(fr);
+      }
     }
     if (!ch.contains("delta") || !ch["delta"].is_object()) return out;
     const json& dl = ch["delta"];
@@ -621,6 +638,8 @@ HttpReply anthropic_count_tokens(const Api& api, const std::string& body, const 
     const json obody = build_openai_body(parse_json_bounded(body), model_id, /*require_max_tokens=*/false, req_model, stream);
     const int64_t n = api.count_chat_tokens(dumps(obody));
     return HttpReply{200, "application/json", dumps(json{{"input_tokens", n}})};
+  } catch (const RequestError& e) {
+    return anthropic_err(e.http_status >= 400 ? e.http_status : 400, e.what());
   } catch (const std::exception& e) {
     return anthropic_err(400, e.what());
   }

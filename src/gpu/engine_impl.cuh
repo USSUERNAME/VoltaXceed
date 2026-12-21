@@ -3568,13 +3568,16 @@ struct Engine::Impl {
     size_t free_b = 0, total_b = 0;
     VX_CK(cudaMemGetInfo(&free_b, &total_b));
 #if defined(_WIN32)
+    double wddm_clamped_off = 0.0;
     if (!cfg.sim_vram_applied && total_b > 0) {
       int tcc = 0;
       (void)cudaDeviceGetAttribute(&tcc, cudaDevAttrTccDriver, cfg.device);
       if (!tcc) {
+        const size_t raw_free_b = free_b;
         const uint64_t used_b = dev_bytes + cfg.loss_mtp_bytes + cfg.loss_workspace_bytes;
         const size_t wddm_cap = wddm_proc_cap_bytes(total_b, false);
         free_b = std::min(free_b, wddm_cap > used_b ? static_cast<size_t>(wddm_cap - used_b) : 0);
+        if (raw_free_b > free_b) wddm_clamped_off = static_cast<double>(raw_free_b - free_b);
       }
     }
 #endif
@@ -3597,7 +3600,20 @@ struct Engine::Impl {
         if (budget > max_bgt) budget = max_bgt;
       }
     } else {
-      const double bgt = static_cast<double>(free_b) - cfg.vram_margin_gb * 1e9 - graph_reserve -
+      double eff_margin_b = cfg.vram_margin_gb * 1e9;
+#if defined(_WIN32)
+      // Compensate for WDDM headroom already shaved off raw_free_b by wddm_proc_cap_bytes
+      // (matching moe_stage_host.cuh and s3_bridge.cuh) while preserving >= VX_WDDM_POST_MARGIN_MB floor.
+      if (wddm_clamped_off > 0.0) {
+        double wddm_post_mb = 256.0;
+        if (const char* s_pm = std::getenv("VX_WDDM_POST_MARGIN_MB"); s_pm && *s_pm) {
+          const double pm = std::atof(s_pm);
+          if (std::isfinite(pm) && pm > 0.0 && pm <= 1e6) wddm_post_mb = pm;
+        }
+        eff_margin_b = std::max(wddm_post_mb * 1e6, eff_margin_b - wddm_clamped_off);
+      }
+#endif
+      const double bgt = static_cast<double>(free_b) - eff_margin_b - graph_reserve -
                          static_cast<double>(total_reserve_b);
       budget = bgt > 0 ? static_cast<uint64_t>(bgt) : 0;
     }

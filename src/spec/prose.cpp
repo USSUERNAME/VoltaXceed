@@ -32,17 +32,25 @@ bool latin_letter(uint32_t cp) {  // Latin-1 / Latin Extended letters below U+02
 }
 
 // tok_class.py classify(): counts 0 hangul, 1 latin, 2 digit, 5 punct, 6 sym, 7 quote, 8 pipe, 9 md, 10 other; backticks
-void classify(const std::string& b, int (&c)[11], int& lead, int& trail, int& all, int& inner, int& br_delta) {
+void classify(const std::string& b, int (&c)[11], int& lead, int& trail, int& all, int& inner, int& br_delta,
+              bool& has_struct) {
   std::fill(std::begin(c), std::end(c), 0);
   br_delta = 0;
+  has_struct = false;
   const std::string sym = "{}[]<>=_/\\|&^%$@~+`:", pun = ".,!?;'-()";
   const size_t n = b.size();
   for (size_t i = 0; i < n;) {
     const unsigned char x = static_cast<unsigned char>(b[i]);
     if (x < 0x80) {
       const char ch = static_cast<char>(x);
-      if (ch == '{' || ch == '[') ++br_delta;
-      else if (ch == '}' || ch == ']') --br_delta;
+      if (ch == '{' || ch == '[') {
+        ++br_delta;
+        has_struct = true;
+      } else if (ch == '}' || ch == ']') {
+        --br_delta;
+      } else if (ch == '<' || ch == '`') {
+        has_struct = true;
+      }
       if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) ++c[1];
       else if (ch >= '0' && ch <= '9') ++c[2];
       else if (ch == '\n') ++c[6];
@@ -76,6 +84,10 @@ void classify(const std::string& b, int (&c)[11], int& lead, int& trail, int& al
       ++c[0];
     } else if (latin_letter(cp)) {
       ++c[1];
+    } else if (cp == 0xFF5Cu) {  // fullwidth '｜' (DSML / special delimiter): symbol + pipe, not punctuation
+      ++c[8];
+      ++c[6];
+      has_struct = true;
     } else if ((cp >= 0x2000 && cp <= 0x206F) || (cp >= 0x3000 && cp <= 0x303F) || (cp >= 0xFF01 && cp <= 0xFF65)) {
       ++c[5];
     } else {
@@ -100,10 +112,9 @@ void classify(const std::string& b, int (&c)[11], int& lead, int& trail, int& al
 
 }  // namespace
 
-std::shared_ptr<const ProseTable> ProseTable::from_model(const gguf::ModelFiles& mf) {
-  const auto* tok = mf.kv("tokenizer.ggml.tokens");
-  if (!tok) return nullptr;
-  const auto* tt = mf.kv("tokenizer.ggml.token_type");
+std::shared_ptr<const ProseTable> ProseTable::from_vocab(const std::vector<std::string>& tokens,
+                                                         const std::vector<int32_t>* token_types) {
+  if (tokens.empty()) return nullptr;
   std::vector<int> cp_of(256), byte_of(512, -1);
   int m = 0;
   for (int b = 0; b < 256; ++b) {
@@ -112,16 +123,29 @@ std::shared_ptr<const ProseTable> ProseTable::from_model(const gguf::ModelFiles&
   }
   for (int b = 0; b < 256; ++b) byte_of[static_cast<size_t>(cp_of[static_cast<size_t>(b)])] = b;
   auto t = std::make_shared<ProseTable>();
-  const size_t V = tok->strings.size();
+  const size_t V = tokens.size();
   t->v.assign(4 * V, 0);
   t->f.assign(4 * V, 0);
   t->br.assign(V, 0);
+  t->st.assign(V, 0);
+  auto is_tool_or_dsml_ctrl = [](const std::string& tok_s) {
+    if (tok_s == "<think>" || tok_s == "</think>" || tok_s == "[THINK]" || tok_s == "[/THINK]") return false;
+    return tok_s.find("DSML") != std::string::npos || tok_s.find("tool") != std::string::npos ||
+           tok_s.find("TOOL") != std::string::npos || tok_s.find("CALL") != std::string::npos ||
+           tok_s.find("function") != std::string::npos || tok_s.find("parameter") != std::string::npos ||
+           tok_s.find("invoke") != std::string::npos || tok_s.find("\xEF\xBD\x9C") != std::string::npos;
+  };
   for (size_t i = 0; i < V; ++i) {
-    if (tt && i < tt->ints.size() && tt->ints[i] == 3) continue;  // control token: no bytes
-    const std::string b = token_bytes(tok->strings[i], byte_of);
+    if (token_types && i < token_types->size() && (*token_types)[i] == 3) {
+      if (is_tool_or_dsml_ctrl(tokens[i])) t->st[i] = 1;
+      continue;  // control token: no bytes
+    }
+    const std::string b = token_bytes(tokens[i], byte_of);
     int c[11], lead, trail, all, inner, br_delta = 0;
-    classify(b, c, lead, trail, all, inner, br_delta);
+    bool has_struct = false;
+    classify(b, c, lead, trail, all, inner, br_delta, has_struct);
     t->br[i] = static_cast<int8_t>(std::clamp(br_delta, -64, 64));
+    t->st[i] = (has_struct || is_tool_or_dsml_ctrl(b)) ? 1 : 0;
     auto cap = [](int x) { return std::min(255, x); };
     for (int& x : c) x = cap(x);
     t->v[4 * i + 0] = static_cast<int16_t>(c[0] + c[1]);                                       // letters
@@ -136,13 +160,39 @@ std::shared_ptr<const ProseTable> ProseTable::from_model(const gguf::ModelFiles&
   return t;
 }
 
+std::shared_ptr<const ProseTable> ProseTable::from_model(const gguf::ModelFiles& mf) {
+  const auto* tok = mf.kv("tokenizer.ggml.tokens");
+  if (!tok) return nullptr;
+  const auto* tt = mf.kv("tokenizer.ggml.token_type");
+  std::vector<int32_t> types;
+  if (tt) {
+    types.resize(tt->ints.size());
+    for (size_t i = 0; i < tt->ints.size(); ++i) types[i] = static_cast<int32_t>(tt->ints[i]);
+  }
+  return from_vocab(tok->strings, tt ? &types : nullptr);
+}
+
 ProseState::ProseState(std::shared_ptr<const ProseTable> t) : tab(std::move(t)) {
   if (tab) ring.assign(static_cast<size_t>(4 * tab->n), 0);
+}
+
+void ProseState::reset() {
+  run = 0;
+  in_fence = 0;
+  brace_depth = 0;
+  n_ans = 0;
+  head = 0;
+  early_struct = false;
+  for (int k = 0; k < 4; ++k) sum[k] = 0;
+  std::fill(ring.begin(), ring.end(), int16_t{0});
 }
 
 void ProseState::push(int32_t x) {
   if (!tab) return;
   if (x < 0 || static_cast<size_t>(x) * 4 >= tab->v.size()) x = -1;  // outside the table: a 0 row, no backticks
+  if (x >= 0 && static_cast<size_t>(x) < tab->st.size() && tab->st[static_cast<size_t>(x)] != 0) {
+    early_struct = true;
+  }
   int16_t* r = &ring[static_cast<size_t>(4 * head)];
   for (int k = 0; k < 4; ++k) {  // the entry with the fence state BEFORE this token (code-block contents stay out)
     sum[k] -= r[k];
@@ -169,7 +219,7 @@ bool ProseState::prose() const {
   const bool v2 = prose_v2_on();
   if (in_fence || (v2 && brace_depth > 0) || sum[3] > tab->pipe) return false;
   if (v2 && sum[1] >= 8 && 100 * sum[2] > tab->sym * sum[1]) return false;
-  if (n_ans < tab->min_ans) return true;
+  if (n_ans < tab->min_ans) return !early_struct && sum[3] == 0;
   return 100 * sum[0] >= tab->let * sum[1] && 100 * sum[2] <= tab->sym * sum[1] && sum[3] <= tab->pipe && sum[1] > 0;
 }
 

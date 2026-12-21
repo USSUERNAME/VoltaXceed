@@ -17,7 +17,10 @@ struct ProseTable {
   std::vector<int16_t> v;                                 // [V][4] letters, nonspace, symq, pipe
   std::vector<uint8_t> f;                                 // [V][4] lead_bt, trail_bt, all_bt, inner_fence
   std::vector<int8_t> br;                                 // [V] net {/[ minus }/] count
+  std::vector<uint8_t> st;                                // [V] 1 if token contains early code/JSON/XML/DSML/tool markers
   static std::shared_ptr<const ProseTable> from_model(const gguf::ModelFiles& mf);
+  static std::shared_ptr<const ProseTable> from_vocab(const std::vector<std::string>& tokens,
+                                                      const std::vector<int32_t>* token_types = nullptr);
 };
 
 // One request's answer so far (the prompt is not read): the class sums over the last N committed tokens (code-fence
@@ -25,8 +28,10 @@ struct ProseTable {
 struct ProseState {
   std::shared_ptr<const ProseTable> tab;
   int run = 0, in_fence = 0, brace_depth = 0, n_ans = 0, head = 0, sum[4] = {0, 0, 0, 0};
+  bool early_struct = false;
   std::vector<int16_t> ring;  // [N][4]
   explicit ProseState(std::shared_ptr<const ProseTable> t = nullptr);
+  void reset();
   void push(int32_t token);
   bool prose() const;
 };

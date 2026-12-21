@@ -1,6 +1,7 @@
 #include "serve/sched.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -8,6 +9,7 @@
 #include <limits>
 #include <new>
 #include <optional>
+#include <unordered_map>
 
 #include "core/error.h"
 #include "core/json.h"
@@ -86,6 +88,70 @@ int cap_multi_spec_fair(int fair_in, int m_act, int tot_rows, int mm, bool is_of
   }
   return f;
 }
+
+struct ReplicaAffinityEntry {
+  static constexpr size_t kMaxRecent = 32;
+  std::array<uint64_t, kMaxRecent> hashes64{};
+  std::array<uint64_t, kMaxRecent> hashes128{};
+  size_t count = 0;
+  size_t write_pos = 0;
+};
+
+std::mutex& replica_affinity_mu() {
+  static std::mutex mu;
+  return mu;
+}
+
+std::unordered_map<const Scheduler*, ReplicaAffinityEntry>& replica_affinity_map() {
+  static std::unordered_map<const Scheduler*, ReplicaAffinityEntry> m;
+  return m;
+}
+
+uint64_t fnv1a_prompt_prefix(const std::vector<int32_t>& prompt, size_t max_toks) {
+  const size_t n = std::min(prompt.size(), max_toks);
+  if (n == 0) return 0ULL;
+  uint64_t h = 14695981039346656037ULL;
+  for (size_t i = 0; i < n; ++i) {
+    const uint32_t v = static_cast<uint32_t>(prompt[i]);
+    h ^= static_cast<uint64_t>(v & 0xFFu);         h *= 1099511628211ULL;
+    h ^= static_cast<uint64_t>((v >> 8) & 0xFFu);  h *= 1099511628211ULL;
+    h ^= static_cast<uint64_t>((v >> 16) & 0xFFu); h *= 1099511628211ULL;
+    h ^= static_cast<uint64_t>((v >> 24) & 0xFFu); h *= 1099511628211ULL;
+  }
+  return h == 0ULL ? 1ULL : h;
+}
+
+void record_replica_affinity(const Scheduler* s, uint64_t h64, uint64_t h128) {
+  if (!s || (h64 == 0ULL && h128 == 0ULL)) return;
+  std::lock_guard lk(replica_affinity_mu());
+  auto& e = replica_affinity_map()[s];
+  for (size_t i = 0; i < e.count; ++i) {
+    if (e.hashes64[i] == h64 && e.hashes128[i] == h128) return;
+  }
+  e.hashes64[e.write_pos] = h64;
+  e.hashes128[e.write_pos] = h128;
+  e.write_pos = (e.write_pos + 1u) % ReplicaAffinityEntry::kMaxRecent;
+  if (e.count < ReplicaAffinityEntry::kMaxRecent) ++e.count;
+}
+
+size_t lookup_replica_hash_affinity(const Scheduler* s, uint64_t h64, uint64_t h128) {
+  if (!s || (h64 == 0ULL && h128 == 0ULL)) return 0u;
+  std::lock_guard lk(replica_affinity_mu());
+  const auto it = replica_affinity_map().find(s);
+  if (it == replica_affinity_map().end()) return 0u;
+  const auto& e = it->second;
+  size_t best = 0u;
+  for (size_t i = 0; i < e.count; ++i) {
+    if (h128 != 0ULL && e.hashes128[i] == h128) return 2u;
+    if (h64 != 0ULL && e.hashes64[i] == h64) best = 1u;
+  }
+  return best;
+}
+
+void erase_replica_affinity(const Scheduler* s) {
+  std::lock_guard lk(replica_affinity_mu());
+  replica_affinity_map().erase(s);
+}
 }  // namespace
 
 const char* finish_name(Finish f) {
@@ -121,6 +187,7 @@ struct Scheduler::Req {
   int repeat_cnt = 0;             // consecutive occurrences of last_tok
   bool in_think = false;          // reasoning budget guard: currently inside <think>...</think>
   bool think_open_allowed = false;  // may enter <think> when model emits think_start_id near start of reply
+  ThinkFenceTracker think_tracker;  // shared code-fence / line-start / re-entry tracker (matches Router)
   bool suppress_overlap = false;  // suppress L1 window overlap near or at reasoning budget cap
   int think_tokens = 0;           // tokens generated inside <think>
   std::vector<float> cached_prompt_logits;  // turn logits restored from RadixPrefixCache
@@ -241,7 +308,10 @@ Scheduler::Scheduler(Backend& b, const SchedConfig& c) : b_(b), c_(c) {
   th_ = std::thread([this] { loop(); });
 }
 
-Scheduler::~Scheduler() { stop(); }
+Scheduler::~Scheduler() {
+  erase_replica_affinity(this);
+  stop();
+}
 
 void Scheduler::delivery_loop() {
   for (;;) {
@@ -306,6 +376,9 @@ uint64_t Scheduler::submit(GenRequest g) {
   if (peer_replicas_.empty()) return submit_local(std::move(g));
   const size_t n = 1 + peer_replicas_.size();
   const uint64_t rr = rr_seq_.fetch_add(1, std::memory_order_relaxed);
+  auto replica_ptr = [&](size_t idx) -> Scheduler* {
+    return idx == 0 ? this : peer_replicas_[idx - 1].get();
+  };
   auto is_faulted = [&](size_t idx) -> bool {
     if (idx == 0) {
       std::lock_guard lk(stat_mu_);
@@ -314,29 +387,79 @@ uint64_t Scheduler::submit(GenRequest g) {
     return peer_replicas_[idx - 1]->backend_faulted();
   };
   auto load_of = [&](size_t idx) -> int {
-    return idx == 0 ? inflight_.load(std::memory_order_relaxed)
-                    : peer_replicas_[idx - 1]->inflight_.load(std::memory_order_relaxed);
+    return replica_ptr(idx)->inflight_.load(std::memory_order_relaxed);
   };
-  size_t best = rr % n;
-  bool best_faulted = is_faulted(best);
-  int best_load = load_of(best);
-  for (size_t step = 1; step < n; ++step) {
-    const size_t idx = (rr + step) % n;
-    const bool flt = is_faulted(idx);
-    const int load = load_of(idx);
-    if ((best_faulted && !flt) || (flt == best_faulted && load < best_load)) {
-      best = idx;
-      best_faulted = flt;
-      best_load = load;
+  auto has_queue_room = [&](size_t idx) -> bool {
+    const Scheduler* rp = replica_ptr(idx);
+    return rp->c_.max_queue <= 0 || rp->queued_count_.load(std::memory_order_acquire) < rp->c_.max_queue;
+  };
+
+  const bool want_affinity = g.reuse && !g.prompt.empty();
+  const uint64_t h64 = want_affinity ? fnv1a_prompt_prefix(g.prompt, 64u) : 0ULL;
+  const uint64_t h128 = want_affinity ? fnv1a_prompt_prefix(g.prompt, 128u) : 0ULL;
+
+  auto affinity_of = [&](size_t idx) -> size_t {
+    if (!want_affinity) return 0u;
+    const Scheduler* rp = replica_ptr(idx);
+    size_t score = lookup_replica_hash_affinity(rp, h64, h128);
+    if (rp->radix_on_) {
+      PrefillPath eff_path = rp->c_.prefill_path;
+      if (eff_path == PrefillPath::Auto) {
+        const int cap = rp->c_.prefill_chunk_max > 0 ? rp->c_.prefill_chunk_max : rp->b_.info().prefill_rows;
+        eff_path = (rp->c_.reproducible && cap > 0 && rp->c_.prefill_chunk_min == cap &&
+                    cap == rp->b_.info().measured_short_prefill_cap)
+                       ? PrefillPath::CertainChain
+                       : PrefillPath::Existing;
+      }
+      size_t rlen = 0;
+      if (rp->radix_match(g.prompt, eff_path, &rlen) != nullptr && rlen > 0) {
+        score += rlen * 4u;
+      }
     }
+    return score;
+  };
+
+  struct Cand {
+    size_t idx = 0;
+    bool faulted = false;
+    bool room = true;
+    int load = 0;
+    size_t affinity = 0;
+    size_t rr_rank = 0;
+  };
+  std::vector<Cand> cands;
+  cands.reserve(n);
+  for (size_t step = 0; step < n; ++step) {
+    const size_t idx = (rr + step) % n;
+    cands.push_back(Cand{idx, is_faulted(idx), has_queue_room(idx), load_of(idx), affinity_of(idx), step});
   }
-  if (best == 0) return submit_local(std::move(g));
-  const uint64_t sub_id = peer_replicas_[best - 1]->submit_local(std::move(g));
-  if (sub_id == 0) return 0;
-  return (static_cast<uint64_t>(best) << 48) | (sub_id & 0x0000FFFFFFFFFFFFull);
+  std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+    if (a.faulted != b.faulted) return !a.faulted;
+    if (a.room != b.room) return a.room;
+    if (a.load != b.load) return a.load < b.load;
+    if (a.affinity != b.affinity) return a.affinity > b.affinity;
+    return a.rr_rank < b.rr_rank;
+  });
+
+  // Try each ranked replica using the shared submit_local_ex() path so validation, request ownership,
+  // Req initialization, and failover on max_queue / stop_ are identical across all replicas.
+  for (size_t ci = 0; ci < cands.size(); ++ci) {
+    const size_t idx = cands[ci].idx;
+    const bool is_last = (ci + 1 == cands.size());
+    Scheduler* rp = replica_ptr(idx);
+    uint64_t sub_id = 0;
+    const SubmitOutcome out = rp->submit_local_ex(g, /*allow_failover=*/!is_last, sub_id);
+    if (out == SubmitOutcome::Accepted) {
+      if (want_affinity) record_replica_affinity(rp, h64, h128);
+      return idx == 0 ? sub_id : ((static_cast<uint64_t>(idx) << 48) | (sub_id & 0x0000FFFFFFFFFFFFull));
+    }
+    if (out == SubmitOutcome::Rejected) return 0;
+  }
+  return 0;
 }
 
-uint64_t Scheduler::submit_local(GenRequest g) {
+Scheduler::SubmitOutcome Scheduler::submit_local_ex(GenRequest& g, bool allow_failover, uint64_t& out_id) {
+  out_id = 0;
   if (g.sampler.relaxed()) {
     const std::string& bmode = b_.info().mode;
     if (c_.reproducible || (!bmode.empty() && bmode != "default" && bmode != "fast" && bmode != "mock")) {
@@ -348,7 +471,7 @@ uint64_t Scheduler::submit_local(GenRequest g) {
       st_.submitted++;
       st_.finished++;
       st_.errors++;
-      return 0;
+      return SubmitOutcome::Rejected;
     }
     if (g.sampler.grammar != nullptr || !g.sampler.greedy()) {
       Usage u_bad;
@@ -359,7 +482,7 @@ uint64_t Scheduler::submit_local(GenRequest g) {
       st_.submitted++;
       st_.finished++;
       st_.errors++;
-      return 0;
+      return SubmitOutcome::Rejected;
     }
   }
   // Queue depth cap (adapted from BASALT src/server/service.py, MIT):
@@ -367,6 +490,7 @@ uint64_t Scheduler::submit_local(GenRequest g) {
   const int prev_q = queued_count_.fetch_add(1, std::memory_order_acq_rel);
   if (c_.max_queue > 0 && prev_q >= c_.max_queue) {
     queued_count_.fetch_sub(1, std::memory_order_acq_rel);
+    if (allow_failover) return SubmitOutcome::RetryNext;
     Usage u_full;
     u_full.error_status = 503;
     safe_on_done(g.sink.get(), Finish::Error, u_full, "queue_full: server queue is full (--max-queue)");
@@ -374,12 +498,13 @@ uint64_t Scheduler::submit_local(GenRequest g) {
     st_.submitted++;
     st_.finished++;
     st_.errors++;
-    return 0;
+    return SubmitOutcome::Rejected;
   }
   auto r = std::make_unique<Req>();
   r->g = std::move(g);
   r->in_think = r->g.start_in_think;
   r->think_open_allowed = r->g.detect_think_start && !r->g.start_in_think && r->g.think_start_id >= 0;
+  r->think_tracker.reset(r->g.start_in_think, /*enable_tool_tracking=*/r->g.has_tools, r->g.mistral_dialect);
   if (!r->g.sampler.prose && c_.prose) r->g.sampler.prose = c_.prose;
   if (r->g.sampler.prose) r->prose = spec::ProseState(r->g.sampler.prose);
   r->prefill_path = c_.prefill_path;
@@ -391,10 +516,14 @@ uint64_t Scheduler::submit_local(GenRequest g) {
     if (stop_) {
       queued_count_.fetch_sub(1, std::memory_order_acq_rel);
       inflight_.fetch_sub(1, std::memory_order_relaxed);
+      if (allow_failover) {
+        g = std::move(r->g);
+        return SubmitOutcome::RetryNext;
+      }
       Usage u_stop;
       u_stop.error_status = 503;
       safe_on_done(r->g.sink.get(), Finish::Cancel, u_stop, "server shutting down");
-      return 0;
+      return SubmitOutcome::Rejected;
     }
     id = r->id = next_id_++;
     inbox_.push_back(std::move(r));
@@ -404,7 +533,13 @@ uint64_t Scheduler::submit_local(GenRequest g) {
     st_.submitted++;
   }
   cv_.notify_all();
-  return id;
+  out_id = id;
+  return SubmitOutcome::Accepted;
+}
+
+uint64_t Scheduler::submit_local(GenRequest g) {
+  uint64_t id = 0;
+  return (submit_local_ex(g, /*allow_failover=*/false, id) == SubmitOutcome::Accepted) ? id : 0;
 }
 
 bool Scheduler::cancel(uint64_t id) {
@@ -2200,30 +2335,47 @@ void Scheduler::deliver(Req& r, const std::vector<int32_t>& toks) {
   for (size_t i = 0; i < toks.size(); ++i) {
     int32_t t = toks[i];
     // Reasoning budget guard (adapted from BASALT src/server/service.py:324-328, MIT):
-    // track tokens generated inside <think>...</think>; when the budget is reached on the uncommitted bonus token
-    // (i + 1 == toks.size()), replace it with </think> so both the output stream and the next decode window exit <think>.
-    if (!r.in_think && r.think_open_allowed) {
-      if (t == r.g.think_start_id) {
+    // track tokens generated inside <think>...</think> (including interleaved mid-response re-entry
+    // synchronized with Router via ThinkFenceTracker while strictly ignoring tags inside tool calls
+    // and markdown code fences); when the cumulative budget is reached on the uncommitted bonus token
+    // (i + 1 == toks.size()), replace it with </think> so both the output stream and the next decode
+    // window exit <think> without ever mutating committed draft tokens.
+    if (!r.in_think) {
+      const bool can_open_now =
+          (r.g.think_start_id >= 0) && !r.think_tracker.in_tool_block() &&
+          (r.think_open_allowed || (r.g.allow_mid_think && r.think_tracker.can_reenter_after()));
+      if (can_open_now && t == r.g.think_start_id) {
         r.in_think = true;
         r.think_open_allowed = false;
-        if (think_cap > 0 && r.think_tokens + 8 >= think_cap) {
+        r.think_tracker.on_enter_think();
+        if (think_cap > 0 && r.think_tokens + 16 >= think_cap) {
           r.suppress_overlap = true;
         }
       } else {
         const bool is_ws = r.g.ws_tokens && t >= 0 &&
                            static_cast<size_t>(t) < r.g.ws_tokens->size() &&
                            (*r.g.ws_tokens)[static_cast<size_t>(t)] != 0;
-        if (!is_ws) {
+        if (r.think_open_allowed && !is_ws) {
           r.think_open_allowed = false;
         }
+        if (r.g.think_vocab) {
+          r.g.think_vocab->feed_token(r.think_tracker, t);
+        } else if (!is_ws) {
+          r.think_tracker.at_line_start = false;
+        }
       }
-    } else if (r.in_think) {
+    } else {
       if (t == r.g.think_end_id) {
         r.in_think = false;
         r.suppress_overlap = false;
+        r.think_tracker.on_exit_think();
+        if (r.prose.tab) r.prose.reset();
       } else {
-        ++r.think_tokens;
-        if (think_cap > 0 && r.think_tokens + 8 >= think_cap) {
+        // If cumulative budget was already exhausted (e.g. re-entered <think> after using 100% of budget),
+        // force-close on the uncommitted bonus token without incrementing r.think_tokens past think_cap.
+        const bool already_exhausted = (think_cap > 0 && r.think_tokens >= think_cap);
+        if (!already_exhausted) ++r.think_tokens;
+        if (think_cap > 0 && r.think_tokens + 16 >= think_cap) {
           r.suppress_overlap = true;
         }
         if (think_cap > 0 && r.think_tokens >= think_cap && r.g.think_end_id >= 0 && i + 1 == toks.size()) {
@@ -2232,6 +2384,8 @@ void Scheduler::deliver(Req& r, const std::vector<int32_t>& toks) {
             next_root = t;
             r.in_think = false;
             r.suppress_overlap = false;
+            r.think_tracker.on_exit_think();
+            if (r.prose.tab) r.prose.reset();
           } else {
             // An overlap wave is already in flight with the committed root; keep in_think and suppress_overlap set so
             // the next window drains the wave cleanly and replaces its bonus token with </think>.
@@ -2589,6 +2743,7 @@ bool Scheduler::tick() {
       items[0].ko_en_penalty_force = r.g.ko_en_penalty_force;
       items[0].prompt_tokens = r.g.prompt.size();
       items[0].prefix_tokens = r.fed;
+      items[0].chunk_start_pos = r.fed;
       items[0].remaining_tokens = remaining;
       items[0].segment_tokens = segment;
       ws_lent_idle_ = false;
@@ -2764,13 +2919,29 @@ DecodeItem Scheduler::item_for(Req& r, int need) const {
   if (!c_.reproducible && clamp_depth_rem_ && r.g.max_tokens > 0)
     room = std::min(room, std::max(0, r.g.max_tokens - r.generated - 1));
   it.policy.max_depth = std::min(it.policy.max_depth, std::max(0, room));
+  const int think_cap = r.g.max_think_tokens >= 0 ? r.g.max_think_tokens : c_.max_think_tokens;
+  const bool can_enter_think = (r.g.think_start_id >= 0) && (r.think_open_allowed || r.g.allow_mid_think);
+  // Clamp speculative draft window against remaining cumulative reasoning budget so a multi-token
+  // verified batch can never overshoot `think_cap` before the uncommitted bonus token forces `</think>`.
+  // - Inside `<think>`: window emits <= 1 + max_depth reasoning tokens -> require max_depth <= max(0, think_rem - 1).
+  // - Outside `<think>` when entry/re-entry is possible: opening `<think>` at index 0 leaves <= max_depth
+  //   reasoning tokens in the same window -> require max_depth <= think_rem.
+  if (think_cap > 0 && r.g.think_end_id >= 0 && (r.in_think || can_enter_think)) {
+    const int think_rem = std::max(0, think_cap - r.think_tokens);
+    const int cap_d = r.in_think ? std::max(0, think_rem - 1) : think_rem;
+    it.policy.max_depth = std::min(it.policy.max_depth, cap_d);
+    it.policy.max_nodes = std::min(it.policy.max_nodes, cap_d);
+    it.policy.burst_max_nodes = std::min(it.policy.burst_max_nodes, cap_d);
+    it.policy.hard_max_draft =
+        (it.policy.hard_max_draft >= 0) ? std::min(it.policy.hard_max_draft, cap_d) : cap_d;
+  }
   if (it.policy.max_depth == 0) it.policy.max_nodes = 0;
   if (it.policy.max_nodes == 0) it.policy.max_depth = 0;
   const int rem = r.g.max_tokens > 0 ? (r.g.max_tokens - r.generated) : room;
   const bool any_pf = !queue_.empty() || (inflight_.load(std::memory_order_relaxed) > static_cast<int>(active_.size())) ||
                       std::any_of(active_.begin(), active_.end(), [](const auto& a) { return a->state == Req::State::Prefill; });
-  const int think_cap = r.g.max_think_tokens >= 0 ? r.g.max_think_tokens : c_.max_think_tokens;
-  const bool near_think_cap = (think_cap > 0 && r.in_think && r.think_tokens + 8 >= think_cap);
+  const bool near_think_cap =
+      (think_cap > 0 && (r.in_think || can_enter_think) && r.think_tokens + 16 >= think_cap);
   it.suppress_overlap = r.suppress_overlap || near_think_cap;
   const int max_emit = 1 + std::max(it.policy.max_nodes, 5);
   it.more_follows = (rem > max_emit) && (room > max_emit) && !any_pf && !r.cancel_pending && !it.suppress_overlap;
