@@ -175,6 +175,9 @@ PlanOut plan_tp_ep_range(const PlanIn& in, const std::vector<int>& order, int la
                          bool is_first = true, bool is_last = true);
 // Replicated-dense + sharded-routed-expert TP+EP plan across `order` (all model layers per card, 1/K experts per card).
 PlanOut plan_tp_ep(const PlanIn& in, const std::vector<int>& order);
+
+// Return a per-rank TP+EP VRAM ledger for expert shortfalls and spare capacity.
+std::string describe_tp_ep_shortfall(const PlanIn& in, const PlanOut& p);
 // Extract disjoint NVLink islands (pairwise >= 50 GB/s bidirectional P2P cliques) from `pool`, sorted by size/VRAM desc.
 std::vector<std::vector<int>> find_nvlink_islands(const PlanIn& in, const std::vector<int>& pool);
 // Unified clique-aware auto planner comparing Single-Clique TP+EP, Multi-Island Dual-TP+EP, Clique-Aware Hybrid
