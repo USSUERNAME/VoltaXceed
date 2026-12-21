@@ -7865,6 +7865,14 @@ int main(int argc, char** argv) {
             "PASS 43: short <=2K prompt keeps 1024 chunk for pipeline overlap");
       check(vx::gpu::select_pp_v_regime_chunk(4120, 8256, 4128) == 4096,
             "PASS 43: 4K prompt with >=4096 sub-chunk workspace selects 4096");
+      check(vx::gpu::select_pp_v_regime_chunk(4096, 8256, 4128) == 2048,
+            "PASS 43: prompt that fits one 4096 pass selects 2048 to keep two overlapping passes");
+      check(vx::gpu::select_pp_v_regime_chunk(2049, 8256, 4128) == 2048,
+            "PASS 43: 2049-token prompt with >=4096 sub-chunk workspace selects 2048");
+      check(vx::gpu::select_pp_v_regime_chunk(4097, 8256, 4128) == 4096,
+            "PASS 43: prompt just above one 4096 pass selects 4096");
+      check(vx::gpu::select_pp_v_regime_chunk(4096, 4096, 2048) == 1024,
+            "PASS 43: tight sub-chunk (<4096) keeps legacy 1024 chunk at 4096 tokens");
       check(vx::gpu::select_pp_v_regime_chunk(16408, 8256, 4128) == 4096,
             "PASS 43: 16K prompt with >=4096 sub-chunk workspace selects 4096");
       check(vx::gpu::select_pp_v_regime_chunk(32792, 8256, 4128) == 4096,
