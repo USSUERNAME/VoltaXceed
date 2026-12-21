@@ -2404,7 +2404,8 @@ class GpuBackend final : public Backend {
         dps[k] = &host_decs.back();
       }
     }
-    auto isolate_slot_error_and_retry = [&](int err_slot, int status, const std::string& msg) -> bool {
+    auto isolate_slot_error_and_retry = [&](int err_slot, int status, const std::string& msg,
+                                            bool allow_multi_retry) -> bool {
       size_t bad_k = N;
       if (err_slot >= 0) {
         for (size_t k = 0; k < N; ++k) {
@@ -2415,10 +2416,24 @@ class GpuBackend final : public Backend {
         }
       }
       if (bad_k >= N) return false;
+      if (N == 1) {
+        items[bad_k].error_status = status > 0 ? status : 400;
+        items[bad_k].error_msg = msg;
+        items[bad_k].out.clear();
+        return true;
+      }
+      if (!allow_multi_retry) return false;
+      // Only recursively retry healthy siblings if every healthy slot still has its pre-draft state intact
+      // (e.g., before Native MTP consumes q.pend). Once draft() has mutated/consumed shared window state,
+      // rethrow the RequestError/ResourceExhaustedError so Scheduler aborts ONLY this window without latching
+      // backend_faulted_.
+      for (size_t k = 0; k < N; ++k) {
+        if (k == bad_k) continue;
+        if (!se_->req_ready_for_draft(items[k].slot)) return false;
+      }
       items[bad_k].error_status = status > 0 ? status : 400;
       items[bad_k].error_msg = msg;
       items[bad_k].out.clear();
-      if (N == 1) return true;
       std::vector<DecodeItem> healthy;
       std::vector<size_t> map_idx;
       healthy.reserve(N - 1);
@@ -2440,10 +2455,16 @@ class GpuBackend final : public Backend {
     try {
       trees = se_->draft(rs, roots, pols, draft_cfgs, sts, dps);
     } catch (const ResourceExhaustedError& re) {
-      if (isolate_slot_error_and_retry(re.slot, re.http_status > 0 ? re.http_status : 503, re.what())) return;
+      if (isolate_slot_error_and_retry(re.slot, re.http_status > 0 ? re.http_status : 503, re.what(),
+                                       /*allow_multi_retry=*/true)) {
+        return;
+      }
       throw;
     } catch (const RequestError& re) {
-      if (isolate_slot_error_and_retry(re.slot, re.http_status > 0 ? re.http_status : 400, re.what())) return;
+      if (isolate_slot_error_and_retry(re.slot, re.http_status > 0 ? re.http_status : 400, re.what(),
+                                       /*allow_multi_retry=*/true)) {
+        return;
+      }
       throw;
     }
     thread_local std::vector<spec::VerifyItem> vi;
@@ -2465,10 +2486,16 @@ class GpuBackend final : public Backend {
     try {
       vo = se_->verify(vi);
     } catch (const ResourceExhaustedError& re) {
-      if (isolate_slot_error_and_retry(re.slot, re.http_status > 0 ? re.http_status : 503, re.what())) return;
+      if (isolate_slot_error_and_retry(re.slot, re.http_status > 0 ? re.http_status : 503, re.what(),
+                                       /*allow_multi_retry=*/false)) {
+        return;
+      }
       throw;
     } catch (const RequestError& re) {
-      if (isolate_slot_error_and_retry(re.slot, re.http_status > 0 ? re.http_status : 400, re.what())) return;
+      if (isolate_slot_error_and_retry(re.slot, re.http_status > 0 ? re.http_status : 400, re.what(),
+                                       /*allow_multi_retry=*/false)) {
+        return;
+      }
       throw;
     }
 #if defined(VX_ENABLE_TEST_HOOKS)

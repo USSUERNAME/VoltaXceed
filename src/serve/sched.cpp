@@ -2340,6 +2340,7 @@ void Scheduler::deliver(Req& r, const std::vector<int32_t>& toks) {
     // and markdown code fences); when the cumulative budget is reached on the uncommitted bonus token
     // (i + 1 == toks.size()), replace it with </think> so both the output stream and the next decode
     // window exit <think> without ever mutating committed draft tokens.
+    bool skip_prose_push = false;
     if (!r.in_think) {
       const bool can_open_now =
           (r.g.think_start_id >= 0) && !r.think_tracker.in_tool_block() &&
@@ -2351,6 +2352,18 @@ void Scheduler::deliver(Req& r, const std::vector<int32_t>& toks) {
         if (think_cap > 0 && r.think_tokens + 16 >= think_cap) {
           r.suppress_overlap = true;
         }
+      } else if (r.g.think_vocab && (r.think_open_allowed || r.g.allow_mid_think) &&
+                 (r.g.think_start_id < 0 || !r.think_tracker.think_tag_tail.empty() ||
+                  r.g.think_vocab->bytes_of(t).find(r.g.mistral_dialect ? '[' : '<') != std::string_view::npos)) {
+        const std::string_view sv = r.g.think_vocab->bytes_of(t);
+        if (!sv.empty() &&
+            r.think_tracker.feed_content_check_open_think(sv, r.think_open_allowed, r.g.allow_mid_think)) {
+          r.in_think = true;
+          r.think_open_allowed = false;
+          if (think_cap > 0 && r.think_tokens + 16 >= think_cap) {
+            r.suppress_overlap = true;
+          }
+        }
       } else {
         const bool is_ws = r.g.ws_tokens && t >= 0 &&
                            static_cast<size_t>(t) < r.g.ws_tokens->size() &&
@@ -2361,20 +2374,49 @@ void Scheduler::deliver(Req& r, const std::vector<int32_t>& toks) {
         if (r.g.think_vocab) {
           r.g.think_vocab->feed_token(r.think_tracker, t);
         } else if (!is_ws) {
+          r.think_tracker.flush_backtick_run();
+          r.think_tracker.prev_was_nl = false;
           r.think_tracker.at_line_start = false;
         }
       }
     } else {
-      if (t == r.g.think_end_id) {
+      bool closed_now = false;
+      int confirmed_think_toks = 1;
+      if (r.g.think_end_id >= 0 && t == r.g.think_end_id) {
+        closed_now = true;
+        confirmed_think_toks = 0;
+        r.think_tracker.on_exit_think();
+      } else if (r.g.think_vocab) {
+        const std::string_view sv = r.g.think_vocab->bytes_of(t);
+        if (!sv.empty()) {
+          const auto step = r.think_tracker.feed_reasoning_token(sv);
+          closed_now = step.closed;
+          confirmed_think_toks = step.flushed_tokens;
+        }
+      }
+      if (closed_now) {
+        if (confirmed_think_toks > 0) {
+          if (think_cap > 0) {
+            r.think_tokens = std::min(think_cap, r.think_tokens + confirmed_think_toks);
+          } else {
+            r.think_tokens += confirmed_think_toks;
+          }
+        }
         r.in_think = false;
         r.suppress_overlap = false;
-        r.think_tracker.on_exit_think();
         if (r.prose.tab) r.prose.reset();
+        skip_prose_push = true;
       } else {
         // If cumulative budget was already exhausted (e.g. re-entered <think> after using 100% of budget),
         // force-close on the uncommitted bonus token without incrementing r.think_tokens past think_cap.
         const bool already_exhausted = (think_cap > 0 && r.think_tokens >= think_cap);
-        if (!already_exhausted) ++r.think_tokens;
+        if (!already_exhausted && confirmed_think_toks > 0) {
+          if (think_cap > 0) {
+            r.think_tokens = std::min(think_cap, r.think_tokens + confirmed_think_toks);
+          } else {
+            r.think_tokens += confirmed_think_toks;
+          }
+        }
         if (think_cap > 0 && r.think_tokens + 16 >= think_cap) {
           r.suppress_overlap = true;
         }
@@ -2386,6 +2428,7 @@ void Scheduler::deliver(Req& r, const std::vector<int32_t>& toks) {
             r.suppress_overlap = false;
             r.think_tracker.on_exit_think();
             if (r.prose.tab) r.prose.reset();
+            skip_prose_push = true;
           } else {
             // An overlap wave is already in flight with the committed root; keep in_think and suppress_overlap set so
             // the next window drains the wave cleanly and replaces its bonus token with </think>.
@@ -2400,7 +2443,7 @@ void Scheduler::deliver(Req& r, const std::vector<int32_t>& toks) {
       f = Finish::Stop;
       break;
     }
-    r.prose.push(t);
+    if (!skip_prose_push) r.prose.push(t);
     keep.push_back(t);
     // Degeneration guard (adapted from BASALT src/server/service.py:749-753, MIT):
     // auto-stop runaway single-token repetition loops (default 0 = off; configurable via --repeat-stop) with Finish::Length.
@@ -2418,6 +2461,14 @@ void Scheduler::deliver(Req& r, const std::vector<int32_t>& toks) {
       f = Finish::Length;
       break;
     }
+  }
+  if (f != Finish::None && r.in_think && r.think_tracker.pending_close_toks > 0) {
+    if (think_cap > 0) {
+      r.think_tokens = std::min(think_cap, r.think_tokens + r.think_tracker.pending_close_toks);
+    } else {
+      r.think_tokens += r.think_tracker.pending_close_toks;
+    }
+    r.think_tracker.pending_close_toks = 0;
   }
   r.u.completion = r.generated;
   r.u.reasoning = r.think_tokens;
@@ -2920,7 +2971,8 @@ DecodeItem Scheduler::item_for(Req& r, int need) const {
     room = std::min(room, std::max(0, r.g.max_tokens - r.generated - 1));
   it.policy.max_depth = std::min(it.policy.max_depth, std::max(0, room));
   const int think_cap = r.g.max_think_tokens >= 0 ? r.g.max_think_tokens : c_.max_think_tokens;
-  const bool can_enter_think = (r.g.think_start_id >= 0) && (r.think_open_allowed || r.g.allow_mid_think);
+  const bool can_enter_think =
+      (r.g.think_start_id >= 0 || r.g.think_vocab != nullptr) && (r.think_open_allowed || r.g.allow_mid_think);
   // Clamp speculative draft window against remaining cumulative reasoning budget so a multi-token
   // verified batch can never overshoot `think_cap` before the uncommitted bonus token forces `</think>`.
   // - Inside `<think>`: window emits <= 1 + max_depth reasoning tokens -> require max_depth <= max(0, think_rem - 1).

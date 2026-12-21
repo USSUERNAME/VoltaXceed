@@ -1560,9 +1560,11 @@
           continue;
         auto& sq = rq(rs[i]);
         const int ctx_room = (E && E->cfg.max_context > 0) ? std::max<int>(0, E->cfg.max_context - 1 - sq.pos) : 15;
-        const int cap_base = std::min({static_cast<int>(pols[i].max_nodes), ctx_room, per_req_win});
-        const int cap_burst = std::min({std::max(cap_base, static_cast<int>(pols[i].burst_max_nodes)),
-                                        (per_req_win >= 15 ? 15 : per_req_win), ctx_room});
+        const int cap_base = clamp_draft_cap(std::min({static_cast<int>(pols[i].max_nodes), ctx_room, per_req_win}), pols[i]);
+        const int cap_burst = clamp_draft_cap(
+            std::min({std::max(cap_base, static_cast<int>(pols[i].burst_max_nodes)),
+                      (per_req_win >= 15 ? 15 : per_req_win), ctx_room}),
+            pols[i]);
         if (cap_base <= 0 && cap_burst <= 0) continue;
         dflash2::DraftReq dr{};
         dr.req = rs[i];
@@ -1611,6 +1613,7 @@
                 /*my_shareable=*/sq0.allow_cross_req_suffix);
             if (sm.len >= std::min(cap_max, 12) && sm.len >= 4) {
               out[i0] = build_suffix_draft_tree(root_tok, sq0.pos, sm, 0.96);
+              clamp_tree_to_hard_cap(out[i0], pols[i0]);
               if (ple_ahead_on()) ple_ahead_nodes(sq0, out[i0], 0);
               bypassed_by_suffix = true;
             }
@@ -1823,6 +1826,7 @@
                   t.inclusion.push_back(new_idx);
                 }
               }
+              clamp_tree_to_hard_cap(t, pols[i]);
               out[i] = std::move(t);
               if (ple_ahead_on()) ple_ahead_nodes(sq, out[i], 0);
             }
@@ -2165,7 +2169,10 @@
       if (N != 1 || any_gram_draft) pw_require_idle();
       if (any_gram_draft) pw_suppress_window = true;
       std::vector<DraftTree> pt;
-      if (N == 1 && !any_gram_draft && pw_draft(rs[0], roots[0], eff_pols[0], decs[0], pt)) return pt;
+      if (N == 1 && !any_gram_draft && pw_draft(rs[0], roots[0], eff_pols[0], decs[0], pt)) {
+        if (!pt.empty()) clamp_tree_to_hard_cap(pt[0], pols[0]);
+        return pt;
+      }
     }
     const int K = std::max(1, sc.draft_topk);
     if (sc.gap_ts) {  // a decode cycle starts here (the first one of a loop opens the timer)
@@ -2246,10 +2253,11 @@
       side_last_pol_valid = greedy_unshaped && eff_pols[0].kind == ProposalMode::Deterministic;
       side_last_sfx_on = suffix_draft_active() && greedy_unshaped && eff_pols[0].chain();
       const int eff_lim0 = std::max<int>(eff_pols[0].max_nodes, eff_pols[0].burst_max_nodes);
-      side_last_sfx_cap_base = std::max(0, std::min<int>(eff_lim0, std::min(Rm, Rw) - 1));
+      side_last_sfx_cap_base = clamp_draft_cap(std::min<int>(eff_lim0, std::min(Rm, Rw) - 1), pols[0]);
       const bool allow_b16 = (env_suffix_burst16() > 0) && (pipe_all_vram || (!any_stage_tier && stage_fv >= 0.95)) &&
                              (std::min(Rm, Rw) >= 16) && (eff_pols[0].max_nodes >= 7);
-      side_last_sfx_cap_burst = allow_b16 ? std::min(15, std::min(Rm, Rw) - 1) : side_last_sfx_cap_base;
+      side_last_sfx_cap_burst = clamp_draft_cap(
+          allow_b16 ? std::min(15, std::min(Rm, Rw) - 1) : side_last_sfx_cap_base, pols[0]);
       auto& sq = rq(rs[0]);
       if (sq.side_ready_valid && sq.side_ready_root == roots[0] && sq.side_ready_pos == sq.pos &&
           side_last_pol_valid && !sq.side_ready_tree.nodes.empty()) {
@@ -2257,6 +2265,7 @@
         side_cur_from_side = true;
         ++side_streak;
         out[0] = std::move(sq.side_ready_tree);
+        clamp_tree_to_hard_cap(out[0], pols[0]);
         if (ple_ahead_on()) ple_ahead_nodes(sq, out[0], 0);
         gmark(G_TREE_HOST);
         return out;
@@ -2265,7 +2274,6 @@
       side_cur_from_side = false;
       side_streak = 0;
     }
-    for (size_t i = 0; i < N; ++i) rq(rs[i]).pend.back().token = roots[i];
     std::vector<TreeBuilder> bs;
     bs.reserve(N);
     bool all_done = true;
@@ -2273,6 +2281,7 @@
       with_req_slot(rs[i], [&] { bs.emplace_back(roots[i], rq(rs[i]).pos, eff_pols[i], *decs[i]); });
       if (!bs[i].done()) all_done = false;
     }
+    for (size_t i = 0; i < N; ++i) rq(rs[i]).pend.back().token = roots[i];
     // --ple-ahead 2: overlap host TreeBuilder init + root PLE prefetch with in-flight GPU pass 0 before synchronizing
     std::vector<size_t> ple_seen(N, 0);
     const auto ple_ahead_new = [&] {
@@ -2316,7 +2325,7 @@
       // Use pols[0] bounds so VX_PROSE_CAP3=1 (intended for sequential MTP) does not clip single-pass parallel DMTP.
       const int pol_n = std::max<int>({pols[0].max_nodes, eff_pols[0].max_nodes, eff_pols[0].burst_max_nodes});
       const int pol_d = std::max<int>({pols[0].max_depth, eff_pols[0].max_depth, eff_pols[0].burst_max_nodes});
-      return std::max(0, std::min<int>({pol_n, pol_d, std::min(Rm, Rw) - 1, ctx_room}));
+      return clamp_draft_cap(std::min<int>({pol_n, pol_d, std::min(Rm, Rw) - 1, ctx_room}), pols[0]);
     }();
     if (d2_dmtp_on && eff_pols[0].chain() && !host_q[0] && !dev_q[0] && !dev_det[0] &&
         !rootq.empty() && rootq[0].ok && rootq[0].dmtp_hid_staged && !rootq[0].tok.empty() && cap_dmtp >= 2) {
@@ -2512,7 +2521,7 @@
       if (allow_burst16 && sfx_burst16 && eff_pols[i].max_nodes >= 7) {
         cap = std::min<int>({15, std::min(Rm, Rw) - 1, ctx_room});
       }
-      return std::max(0, cap);
+      return clamp_draft_cap(cap, pols[i]);
     };
     // Synergy 1A/1B: Early 0-ms Suffix Takeover right after pass 0 (before sequential MTP passes)
     if (sfx_on) {
@@ -2788,10 +2797,11 @@
         if (N == 1) {
           const int pol_n = std::max<int>({pols[i].max_nodes, eff_pols[i].max_nodes, eff_pols[i].burst_max_nodes});
           const int pol_d = std::max<int>({pols[i].max_depth, eff_pols[i].max_depth, eff_pols[i].burst_max_nodes});
-          return std::max(0, std::min<int>({pol_n, pol_d, std::min(Rm, Rw) - 1, ctx_room_i}));
+          return clamp_draft_cap(std::min<int>({pol_n, pol_d, std::min(Rm, Rw) - 1, ctx_room_i}), pols[i]);
         }
-        return std::max(0, std::min<int>({eff_pols[i].max_nodes, eff_pols[i].max_depth,
-                                          (std::min(Rm, Rw) / static_cast<int>(N)) - 1, ctx_room_i}));
+        return clamp_draft_cap(std::min<int>({eff_pols[i].max_nodes, eff_pols[i].max_depth,
+                                              (std::min(Rm, Rw) / static_cast<int>(N)) - 1, ctx_room_i}),
+                               pols[i]);
       };
       bool any_cap_elig = false;
       for (size_t i = 0; i < N; ++i) {
@@ -3077,7 +3087,10 @@
             const int clen = extract_chain_tokens(bt, cbuf, true);
             if (clen >= d2_handoff_d + 1) {
               const int ctx_room = (E && E->cfg.max_context > 0) ? std::max(0, E->cfg.max_context - 1 - rq(rs[0]).pos) : 15;
-              const int cap_burst = std::min<int>({15, std::min(Rm, Rw) - 1, ctx_room});
+              const int cap_burst = clamp_draft_cap(std::min<int>({15, std::min(Rm, Rw) - 1, ctx_room}), pols[0]);
+              if (cap_burst <= cur_d) {
+                d2_tried[0] = 1;
+              } else {
               const int32_t eos_tok = E ? E->eos : -1;
               const bool is_rel = (cfgs[0] != nullptr && cfgs[0]->relaxed());
               const double cur_pq = bt.nodes.empty() ? 1.0 : bt.nodes.back().path_q;
@@ -3091,13 +3104,16 @@
               if (hrc != 0) d2_tried[0] = 1;
               if (hrc == 2) {
                 sfx_trees[0] = bt;
-                if (!ext_toks.empty())
-                  append_chain_suffix(sfx_trees[0], ext_toks.data(), static_cast<int>(ext_toks.size()));
+                const int max_add = std::max(0, cap_burst - cur_d);
+                const int add_n = std::min(static_cast<int>(ext_toks.size()), max_add);
+                if (add_n > 0)
+                  append_chain_suffix(sfx_trees[0], ext_toks.data(), add_n);
                 sfx_done[0] = 1;
                 if (ple_ahead_on()) {
                   if (ple_seen[0] < sfx_trees[0].nodes.size()) ple_ahead_nodes(rq(rs[0]), sfx_trees[0], ple_seen[0]);
                   ple_seen[0] = sfx_trees[0].nodes.size();
                 }
+              }
               }
             } else {
               d2_tried[0] = 1;
@@ -3150,6 +3166,7 @@
           }
         }
       }
+      clamp_tree_to_hard_cap(out[i], pols[i]);
     }
     if (pw_mode() && N == 1 && !any_gram_draft) pw_dt = out[0], pw_armed = true;  // L1
     gmark(G_TREE_HOST);
@@ -5924,6 +5941,14 @@ int SpecEngine::mtp_committed_tokens(int req) const {
   const auto& I = *impl_;
   if (!I.mtp) return 0;
   return I.reqs.at(static_cast<size_t>(req)).n_mtp;
+}
+bool SpecEngine::req_ready_for_draft(int req) const {
+  impl_->require_open();
+  const auto& I = *impl_;
+  if (req < 0 || static_cast<size_t>(req) >= I.reqs.size()) return false;
+  if (!I.mtp) return true;
+  const auto& q = I.reqs[static_cast<size_t>(req)];
+  return !q.pend.empty() && q.pend.back().token < 0 && q.pend.back().pos == q.pos - 1;
 }
 std::string SpecEngine::report() const { impl_->require_open();
   const auto& I = *impl_;

@@ -26,12 +26,12 @@ It runs **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next (120B)**, and **Mistral 5 (95B)*
 Running **`Qwen4-35B-A3B-KO`** ([VTQ-5.1bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw) · [VTQ 1.0](https://github.com/wjsghk7664/VTQ)) on **`6× Tesla V100-SXM2-16GB`** (`4× TP-EP-4` Target + `2×` Dual-GPU `DFlash2-B16` Lookahead, `100% ALL-VRAM`, `ECC DBE = 0`):
 
 - **Clock-Tuned (`volta-doctor`, within factory `300 W` TDP & stock VFE voltage)**:
-  - Single-stream Default (`C=1`, `T=0.0`): **`1,002.26 tok/s`** (`E[τ]=11.59`, `3/3` reps `> 1,001 tok/s`, `TTFT = 62.0 ms`)
-  - **100% Strict Lossless (`--no-relax`)**: **`886.28 tok/s`** (EN Code) / **`872.72 tok/s`** (KO Struct) — exact `256/256` match vs target
+  - Single-stream Relaxed (`C=1`, `T=0.0`, `--relax 0.30 --relax-prose 0.10`, pre-`v0.4.2` relaxed profile): **`1,002.26 tok/s`** (`E[τ]=11.59`, `3/3` reps `> 1,001 tok/s`, `TTFT = 62.0 ms`)
+  - **100% Strict Lossless (`v0.4.2` default / `--no-relax`)**: **`886.28 tok/s`** (EN Code) / **`872.72 tok/s`** (KO Struct) — exact `256/256` match vs target
   - **`T=0.7` Lossless Sampling**: **`804.50 tok/s`** (KO Struct)
   - **Pure Prefill (`vx-prefill --opt-in pf_hi`)**: **`10,148.6 tok/s`** (`4K`, `0.404 s`) · **`8,699.7`** (`16K`) · **`8,537.0`** (`32K`)
 - **100% Pure Factory Stock (`300 W` TDP, `877.5 MHz` HBM2, `<= 1,530 MHz` SM, zero OC)**:
-  - Default (`4+2`): **`797.67 tok/s`** (`E[τ]=10.52`) · **Strict Lossless**: **`748.34 tok/s`** (`4+1`) / **`745.71 tok/s`** (`4+2`)
+  - Relaxed (`4+2`, `--relax 0.30 --relax-prose 0.10`): **`797.67 tok/s`** (`E[τ]=10.52`) · **Strict Lossless (`v0.4.2` default / `--no-relax`)**: **`748.34 tok/s`** (`4+1`) / **`745.71 tok/s`** (`4+2`)
   - **Pure Prefill (`4K`)**: **`9,297.7 tok/s`** (`0.441 s`)
 - Full 10-domain tables, hardware disclosure, and reproduction steps: **[docs/SHOWCASE_QWEN4_1000TOK_V100.md](docs/SHOWCASE_QWEN4_1000TOK_V100.md)** ([volta-doctor](https://github.com/wjsghk7664/volta-doctor))
 
@@ -164,7 +164,7 @@ VoltaXceed is intentionally specialized for Volta (`sm_70`) rather than a genera
 
 All results below are **directly measured at 100% factory stock clocks** (`877.5 MHz` HBM2, `<= 1,530 MHz` SM, `300 W` SXM2 / `250 W` PCIe TDP, `ECC DBE = 0`, Best-of-3 excluding warmup, zero env overrides) on the `sparkDash` (EN) + `sparkDash-KO` suites.
 
-- **Mode Disclosure**: Starting in `v0.4.2`, `vx serve --mode default` is **100% lossless** (`relax_r=0.0`); the historical `Default T=0.0` column below reflects the pre-`v0.4.2` adaptive relax profile (`--mode fast` / `--relax 0.30, prose=0.10`).
+- **Mode Disclosure**: Starting in `v0.4.2`, `vx serve` and `vx bench` default to **100% lossless** speculative acceptance (`relax_r=0.0`); the historical `Fast T=0.0` / `Relaxed T=0.0` columns below reflect the pre-`v0.4.2` adaptive relax profile (`--relax 0.30 --relax-prose 0.10`).
 - **Pure Prefill**: Measured TTFT-separated via `vx-prefill --opt-in pf_hi` (`v0.3.8`). With `--mode fast`, `4× NVLink 2.0` reaches **`14,517.8 / 15,082.1 / 15,985.7 tok/s`** (`Qwen4-35B`) and **`6,764.3 / 7,817.8 / 7,639.3 tok/s`** (`120B`).
 - Full 10-domain tables, `v0.3.9` A/B gains, and `KL` 95% CIs: **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**
 

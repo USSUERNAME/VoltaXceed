@@ -192,6 +192,7 @@ class SpecEngine {
   int mtp_shard_kv_heads() const;
   bool mtp_has_k_qjl() const;
   int mtp_committed_tokens(int req) const;
+  bool req_ready_for_draft(int req) const;
   bool has_inflight_overlap() const;
   void abort_inflight_overlap();
   void suppress_next_overlap();

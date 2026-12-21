@@ -160,16 +160,18 @@ export VX_DFLASH2_DEVICE2=5
 export VX_DFLASH2_WORKER_CPU=46                  # Adjust CPU core IDs to match `./build-volta/vx probe` NUMA node
 export VX_DFLASH2_WORKER2_CPU=47
 
-# 1. C=1 Single-Stream Peak on VTQ-5.1bpw (omit --opt-in pf_hi for 0-ULP C=1 trajectory)
+# 1. C=1 Single-Stream Peak on VTQ-5.1bpw (historical pre-v0.4.2 relaxed profile: `--relax 0.30 --relax-prose 0.10`;
+#    omit `--opt-in pf_hi` for 0-ULP C=1 trajectory)
 numactl --physcpubind=40,41,42,43,44,45 --preferred=5 \
   ./build-volta/vx bench ./models/VTQ-5.1bpw/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw-00001-of-00003.gguf \
   --stages 0,1,2,3 --parallel tp_ep \
   --set ./benchmarks/prompts/qwen4_35b/sparkdash/code_c1.json --each-item \
   --n 1 --slots 1 --rows 16 --ctx 4096 \
-  --reps 4 --max-tokens 256 --no-think --no-reuse \
+  --reps 4 --max-tokens 256 --relax 0.30 --relax-prose 0.10 --no-think --no-reuse \
   --out ./c1_1000tok_result.json
-# Add `--no-relax` for 100% Strict Lossless greedy mode (`886.28 tok/s`),
-# or `--temperature 0.7 --no-relax` for lossless rejection sampling (`763.28 tok/s` EN Code / `804.50 tok/s` KO Struct).
+# Omit `--relax 0.30 --relax-prose 0.10` (or pass `--no-relax`) for 100% Strict Lossless greedy mode (`886.28 tok/s`,
+# default starting in `v0.4.2`), or pass `--temperature 0.7 --no-relax` for lossless rejection sampling
+# (`763.28 tok/s` EN Code / `804.50 tok/s` KO Struct).
 
 # Verify exact 256/256 greedy token-ID parity between DFlash2 (`--no-relax`) and non-speculative `--draft 0`:
 #   omit `--each-item` and run once with `--no-relax --reps 1 --out ./c1_dflash2_lossless.json`

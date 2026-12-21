@@ -22,8 +22,10 @@ struct ThinkFenceTracker {
   };
 
   bool in_code_fence = false;
+  int inline_code_ticks = 0;
   int bt_run = 0;
   bool at_line_start = true;
+  bool prev_was_nl = false;
   bool seen_think_or_tool = false;
 
   bool track_tools = false;
@@ -34,11 +36,15 @@ struct ThinkFenceTracker {
   bool m_json_in_str = false;
   bool m_json_esc = false;
   std::string tag_tail;
+  std::string think_tag_tail;
+  int pending_close_toks = 0;
 
   void reset(bool start_in_think, bool enable_tool_tracking = false, bool is_mistral = false) {
     in_code_fence = false;
+    inline_code_ticks = 0;
     bt_run = 0;
     at_line_start = true;
+    prev_was_nl = false;
     seen_think_or_tool = start_in_think;
     track_tools = enable_tool_tracking;
     mistral_dialect = is_mistral;
@@ -48,9 +54,27 @@ struct ThinkFenceTracker {
     m_json_in_str = false;
     m_json_esc = false;
     tag_tail.clear();
+    think_tag_tail.clear();
+    pending_close_toks = 0;
   }
 
   bool in_tool_block() const { return tool_kind != ToolBlockKind::None; }
+
+  void flush_backtick_run() {
+    if (bt_run <= 0) return;
+    if (in_code_fence) {
+      if (bt_run >= 3) in_code_fence = false;
+    } else if (inline_code_ticks > 0) {
+      if (bt_run == inline_code_ticks) inline_code_ticks = 0;
+    } else {
+      if (bt_run >= 3) {
+        in_code_fence = true;
+      } else {
+        inline_code_ticks = bt_run;
+      }
+    }
+    bt_run = 0;
+  }
 
   void feed_content(std::string_view s) {
     for (char ch : s) {
@@ -68,29 +92,157 @@ struct ThinkFenceTracker {
     }
   }
 
+  // Byte-stream detector for split-token closing tags (`</think>` or `[/THINK]`) while inside reasoning.
+  // Tracks how many consecutive tokens were purely buffered as a partial close-tag prefix so exact
+  // `reasoning_tokens` counts never include the closing tag itself (or subsequent final-answer tokens),
+  // while false prefixes (e.g. `</foo>`) are flushed back into the reasoning count.
+  struct ReasoningCloseStep {
+    bool closed = false;
+    int flushed_tokens = 0;  // reasoning tokens confirmed by this step (0 if purely held as partial close tag)
+  };
+
+  ReasoningCloseStep feed_reasoning_token(std::string_view sv) {
+    ReasoningCloseStep res{};
+    const std::string_view close_tag = mistral_dialect ? std::string_view("[/THINK]") : std::string_view("</think>");
+    const char lead = close_tag.front();
+    bool saw_non_tag_byte = false;
+    for (size_t i = 0; i < sv.size(); ++i) {
+      const char ch = sv[i];
+      if (think_tag_tail.empty() && ch != lead) {
+        saw_non_tag_byte = true;
+        continue;
+      }
+      think_tag_tail.push_back(ch);
+      for (;;) {
+        if (think_tag_tail == close_tag) {
+          // Closing tag completed. Discard any tokens held purely as part of this closing tag;
+          // if earlier bytes in THIS token belonged to reasoning text, count this token once.
+          if (saw_non_tag_byte) res.flushed_tokens += 1;
+          pending_close_toks = 0;
+          think_tag_tail.clear();
+          on_exit_think();
+          if (i + 1 < sv.size()) feed_content(sv.substr(i + 1));
+          res.closed = true;
+          return res;
+        }
+        if (close_tag.size() > think_tag_tail.size() &&
+            close_tag.compare(0, think_tag_tail.size(), think_tag_tail) == 0) {
+          break;
+        }
+        // Mismatch: any bytes shifted out belong to reasoning text, so flush previously held prefix tokens.
+        saw_non_tag_byte = true;
+        if (pending_close_toks > 0) {
+          res.flushed_tokens += pending_close_toks;
+          pending_close_toks = 0;
+        }
+        think_tag_tail.erase(0, 1);
+        while (!think_tag_tail.empty() && think_tag_tail.front() != lead) {
+          think_tag_tail.erase(0, 1);
+        }
+        if (think_tag_tail.empty()) break;
+      }
+    }
+    if (!think_tag_tail.empty() && !saw_non_tag_byte) {
+      // Entire token extended a live close-tag prefix; defer counting until confirmed mismatch or close.
+      ++pending_close_toks;
+      return res;
+    }
+    res.flushed_tokens += pending_close_toks + 1;
+    pending_close_toks = 0;
+    return res;
+  }
+
+  // Byte-stream detector for split-token opening tags (`<think>` or `[THINK]`) when think_start_id < 0.
+  // Returns true iff an eligible opening tag completed inside `sv` (updating tracker state to match Router).
+  bool feed_content_check_open_think(std::string_view sv, bool& think_open_allowed, bool allow_mid_think) {
+    const std::string_view open_tag = mistral_dialect ? std::string_view("[THINK]") : std::string_view("<think>");
+    const char lead = open_tag.front();
+    for (size_t i = 0; i < sv.size(); ++i) {
+      const char ch = sv[i];
+      if (!in_tool_block() && (think_open_allowed || allow_mid_think)) {
+        if (!think_tag_tail.empty() || ch == lead) {
+          const bool was_empty = think_tag_tail.empty();
+          if (was_empty) {
+            const bool eligible = think_open_allowed || (allow_mid_think && can_reenter_after());
+            if (!eligible) {
+              feed_content(std::string_view(&ch, 1));
+              if (think_open_allowed && ch != ' ' && ch != '\t' && ch != '\n' && ch != '\r') {
+                think_open_allowed = false;
+              }
+              continue;
+            }
+          }
+          think_tag_tail.push_back(ch);
+          if (think_tag_tail == open_tag) {
+            think_tag_tail.clear();
+            think_open_allowed = false;
+            on_enter_think();
+            if (i + 1 < sv.size()) {
+              // Any trailing bytes in the same token after `<think>` belong to reasoning; check for immediate close.
+              const auto rstep = feed_reasoning_token(sv.substr(i + 1));
+              if (rstep.closed) return false;
+            }
+            return true;
+          }
+          if (open_tag.size() > think_tag_tail.size() &&
+              open_tag.compare(0, think_tag_tail.size(), think_tag_tail) == 0) {
+            continue;
+          }
+          // Not an open tag: flush the buffered bytes as ordinary content.
+          std::string flushed;
+          flushed.swap(think_tag_tail);
+          feed_content(flushed);
+          if (think_open_allowed) {
+            for (char fc : flushed) {
+              if (fc != ' ' && fc != '\t' && fc != '\n' && fc != '\r') {
+                think_open_allowed = false;
+                break;
+              }
+            }
+          }
+          continue;
+        }
+      } else if (!think_tag_tail.empty()) {
+        std::string flushed;
+        flushed.swap(think_tag_tail);
+        feed_content(flushed);
+      }
+      feed_content(std::string_view(&ch, 1));
+      if (think_open_allowed && ch != ' ' && ch != '\t' && ch != '\n' && ch != '\r') {
+        think_open_allowed = false;
+      }
+    }
+    return false;
+  }
+
   // Non-mutating lookahead: returns true iff `<think>` / `[THINK]` immediately after `prefix`
-  // is allowed to re-enter reasoning (outside tool-call blocks and markdown triple-backtick
-  // fences, and either after an earlier think/tool block or at the start of a line).
+  // is allowed to re-enter reasoning (outside tool-call blocks, markdown fenced code blocks,
+  // and inline backtick code spans, and either after an earlier think/tool block or at line start).
   bool can_reenter_after(std::string_view prefix = {}) const {
     ThinkFenceTracker probe = *this;
     if (!prefix.empty()) probe.feed_content(prefix);
     if (probe.in_tool_block()) return false;
-    if (probe.bt_run >= 3) probe.in_code_fence = !probe.in_code_fence;
-    if (probe.in_code_fence) return false;
+    probe.flush_backtick_run();
+    if (probe.in_code_fence || probe.inline_code_ticks > 0) return false;
     return probe.seen_think_or_tool || probe.at_line_start;
   }
 
   void on_enter_think() {
     seen_think_or_tool = true;
     tag_tail.clear();
+    think_tag_tail.clear();
+    pending_close_toks = 0;
   }
 
   void on_exit_think() {
-    if (bt_run >= 3) in_code_fence = !in_code_fence;
-    bt_run = 0;
+    flush_backtick_run();
+    inline_code_ticks = 0;
+    prev_was_nl = false;
     seen_think_or_tool = true;
     at_line_start = true;
     tag_tail.clear();
+    think_tag_tail.clear();
+    pending_close_toks = 0;
   }
 
   void on_tool_event() { seen_think_or_tool = true; }
@@ -99,13 +251,21 @@ struct ThinkFenceTracker {
   void step_fence_char(char ch) {
     if (ch == '`') {
       ++bt_run;
-    } else {
-      if (bt_run >= 3) in_code_fence = !in_code_fence;
-      bt_run = 0;
+      prev_was_nl = false;
+      at_line_start = false;
+      return;
     }
-    if (ch == '\n' || ch == '\r') {
+    flush_backtick_run();
+    if (ch == '\n') {
+      if (prev_was_nl) inline_code_ticks = 0;  // CommonMark paragraph break resets unclosed inline code span
+      prev_was_nl = true;
       at_line_start = true;
-    } else if (ch != ' ' && ch != '\t') {
+    } else if (ch == '\r') {
+      at_line_start = true;
+    } else if (ch == ' ' || ch == '\t') {
+      // keep at_line_start & prev_was_nl
+    } else {
+      prev_was_nl = false;
       at_line_start = false;
     }
   }
@@ -117,8 +277,11 @@ struct ThinkFenceTracker {
     m_json_in_str = false;
     m_json_esc = false;
     tag_tail.clear();
-    if (bt_run >= 3) in_code_fence = !in_code_fence;
-    bt_run = 0;
+    think_tag_tail.clear();
+    pending_close_toks = 0;
+    flush_backtick_run();
+    inline_code_ticks = 0;
+    prev_was_nl = false;
     seen_think_or_tool = true;
     at_line_start = true;
   }
@@ -273,12 +436,11 @@ struct ThinkVocabInfo {
     }
     const uint8_t k = kind[static_cast<size_t>(tid)];
     if (k == kNormal) {
-      if (tr.bt_run >= 3) tr.in_code_fence = !tr.in_code_fence;
-      tr.bt_run = 0;
+      tr.flush_backtick_run();
+      tr.prev_was_nl = false;
       tr.at_line_start = false;
     } else if (k == kHorizWs) {
-      if (tr.bt_run >= 3) tr.in_code_fence = !tr.in_code_fence;
-      tr.bt_run = 0;
+      tr.flush_backtick_run();
     } else if (k == kExactBytes) {
       const std::string_view sv = bytes_of(tid);
       if (!sv.empty()) tr.feed_content(sv);

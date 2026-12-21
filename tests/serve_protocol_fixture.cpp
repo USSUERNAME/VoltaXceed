@@ -104,6 +104,7 @@ struct ScriptedBackend final : vx::serve::Backend {
   std::vector<bool> in_use;
   vx::serve::BackendStats st;
   bool throw_fault = false;
+  bool throw_resource_once = false;
   std::vector<int32_t> last_prompt;
   float last_cfg_relax_r = -1.f;
   float last_cfg_relax_prose = -2.f;
@@ -179,6 +180,10 @@ struct ScriptedBackend final : vx::serve::Backend {
   void decode(std::vector<vx::serve::DecodeItem>& items) override {
     std::lock_guard lk(mu);
     ++st.windows;
+    if (throw_resource_once && !items.empty()) {
+      throw_resource_once = false;
+      vx::fail_resource(items.back().slot, "grammar: mask computation budget exceeded");
+    }
     for (auto& it : items) {
       ++st.decode_rows;
       if (it.cfg) {
@@ -5879,10 +5884,176 @@ void test_v042_serve_protocol_thinking_tools_hardening() {
     }.dump());
     check(r2.reply.status == 200, "prefill <think> with think_end==-1 + json_object returns 200");
     const json j2 = json::parse(r2.reply.body);
+    const int exp_reason_toks = static_cast<int>(tok2.encode("reasoning", true).size());
     check(j2["choices"][0]["message"]["reasoning_content"] == "reasoning" &&
               j2["choices"][0]["message"]["content"] == "{\"a\":2}",
           "prefill <think> with think_end==-1 waits for literal </think> before enforcing json_object");
+    check(j2["usage"]["completion_tokens_details"]["reasoning_tokens"].get<int>() == exp_reason_toks,
+          "prefill <think> with think_end==-1 counts only reasoning tokens (excludes split </think> and final JSON)");
+    // Explicit reasoning_budget_tokens > 0 must be rejected with HTTP 400 when think_end == -1
+    auto r2_bud = api2.chat(json{
+        {"model", "m"},
+        {"messages", json::array({json{{"role", "user"}, {"content", "go"}}})},
+        {"reasoning_budget_tokens", 3},
+        {"temperature", 0},
+        {"stream", false},
+    }.dump());
+    check(r2_bud.reply.status == 400,
+          "explicit reasoning_budget_tokens > 0 rejected with 400 when think_end == -1");
     sched2.stop();
+
+    // 4c. Mistral dialect LiteralUntilThinkEnd (think_end == -1): verifies [^\x5D\x5B] GBNF compiles & split [/THINK] accounting
+    static constexpr const char* kMistralNoEndTmpl =
+        "{% for m in messages %}{{ m['content'] }}{% endfor %}[THINK]";
+    vx::serve::VocabData vdm = make_test_vocab(kMistralNoEndTmpl);
+    for (size_t i = 0; i < vdm.tokens.size(); ++i) {
+      if (vdm.tokens[i] == "<think>") vdm.tokens[i] = "[THINK]";
+      else if (vdm.tokens[i] == "</think>") vdm.tokens[i] = "NO_MTHINK_END";
+      else if (vdm.tokens[i] == "<tool_call>") vdm.tokens[i] = "[TOOL_CALLS]";
+    }
+    vx::serve::Tokenizer tokm(std::move(vdm));
+    vx::serve::ChatTemplate tmplm(kMistralNoEndTmpl, "", "<|im_end|>");
+    auto triem = make_trie(tokm);
+    ScriptedBackend backm(tokm.n_vocab(), tokm.data().eos);
+    vx::serve::Scheduler schedm(backm, sc);
+    vx::serve::Api apim(schedm, tokm, &tmplm, triem, mac);
+    auto idsm = tokm.encode("plan[/THINK]{\"ok\":1}", true);
+    idsm.push_back(tokm.data().eos);
+    backm.set_script(idsm);
+    auto rm = apim.chat(json{
+        {"model", "m"},
+        {"messages", json::array({json{{"role", "user"}, {"content", "go"}}})},
+        {"response_format", {{"type", "json_object"}}},
+        {"temperature", 0},
+        {"stream", false},
+    }.dump());
+    check(rm.reply.status == 200, "Mistral prefill [THINK] with think_end==-1 + json_object compiles GBNF and returns 200");
+    const json jm = json::parse(rm.reply.body);
+    const int exp_m_reason = static_cast<int>(tokm.encode("plan", true).size());
+    check(jm["choices"][0]["message"]["reasoning_content"] == "plan" &&
+              jm["choices"][0]["message"]["content"] == "{\"ok\":1}" &&
+              jm["usage"]["completion_tokens_details"]["reasoning_tokens"].get<int>() == exp_m_reason,
+          "Mistral split [/THINK] exits reasoning and counts exact reasoning_tokens");
+    schedm.stop();
+
+    // 4d. Inline Markdown backticks (`<think>`, ``<think>``) must NEVER truncate answer into reasoning_content
+    {
+      static constexpr const char* kInlineTmpl =
+          "{% for m in messages %}{{ m['content'] }}{% endfor %}";
+      vx::serve::VocabData vdi = make_test_vocab(kInlineTmpl);
+      vx::serve::Tokenizer toki(std::move(vdi));
+      vx::serve::ChatTemplate tmpli(kInlineTmpl, "", "<|im_end|>");
+      auto triei = make_trie(toki);
+      ScriptedBackend backi(toki.n_vocab(), toki.data().eos);
+      vx::serve::Scheduler schedi(backi, sc);
+      vx::serve::Api apii(schedi, toki, &tmpli, triei, mac);
+      auto idsi = toki.encode("<think>plan</think>Use `<think>` and ``<think>`` to begin.", true);
+      idsi.push_back(toki.data().eos);
+      backi.set_script(idsi);
+      auto ri = apii.chat(json{
+          {"model", "m"},
+          {"messages", json::array({json{{"role", "user"}, {"content", "explain"}}})},
+          {"temperature", 0},
+          {"stream", false},
+      }.dump());
+      check(ri.reply.status == 200, "inline-code <think> response returns 200");
+      const json ji = json::parse(ri.reply.body);
+      check(ji["choices"][0]["message"]["reasoning_content"] == "plan" &&
+                ji["choices"][0]["message"]["content"] == "Use `<think>` and ``<think>`` to begin.",
+            "inline backtick `<think>` and ``<think>`` stay in content without re-entering reasoning");
+      // Unclosed lone backtick resets across a paragraph break (\n\n) so real interleaved <think> still works
+      auto idsi2 = toki.encode("<think>p1</think>a `b\n\n<think>p2</think>done", true);
+      idsi2.push_back(toki.data().eos);
+      backi.set_script(idsi2);
+      auto ri2 = apii.chat(json{
+          {"model", "m"},
+          {"messages", json::array({json{{"role", "user"}, {"content", "explain2"}}})},
+          {"temperature", 0},
+          {"stream", false},
+      }.dump());
+      const json ji2 = json::parse(ri2.reply.body);
+      check(ri2.reply.status == 200 &&
+                ji2["choices"][0]["message"]["reasoning_content"] == "p1p2" &&
+                ji2["choices"][0]["message"]["content"] == "a `b\n\ndone",
+            "unclosed backtick resets across blank line so later real <think> re-enters reasoning");
+      schedi.stop();
+    }
+
+    // 4e. Unified hard_max_draft clamping helpers (clamp_draft_cap & clamp_tree_to_hard_cap)
+    {
+      vx::spec::TreePolicy pol{};
+      pol.max_nodes = 15;
+      pol.max_depth = 15;
+      pol.hard_max_draft = 2;
+      check(vx::spec::clamp_draft_cap(15, pol) == 2 && vx::spec::clamp_draft_cap(1, pol) == 1,
+            "clamp_draft_cap enforces hard_max_draft ceiling");
+      vx::spec::DraftTree dt;
+      dt.root_pos = 10;
+      for (int i = 0; i < 6; ++i) {
+        vx::spec::DraftNode nd;
+        nd.token = 100 + i;
+        nd.parent = (i == 0) ? -1 : (i - 1);
+        nd.depth = i;
+        nd.id = i;
+        nd.expanded = (i < 5);
+        if (i < 5) {
+          nd.children.push_back(i + 1);
+          nd.order.push_back(i + 1);
+        }
+        dt.nodes.push_back(std::move(nd));
+        if (i > 0) dt.inclusion.push_back(i);
+      }
+      // Also attach an extra branch off node 1 (node 6)
+      vx::spec::DraftNode br;
+      br.token = 200;
+      br.parent = 1;
+      br.depth = 2;
+      br.id = 6;
+      dt.nodes[1].children.push_back(6);
+      dt.nodes[1].order.push_back(6);
+      dt.nodes.push_back(std::move(br));
+      dt.inclusion.push_back(6);
+      vx::spec::clamp_tree_to_hard_cap(dt, pol);
+      const auto ord = dt.dfs_order();
+      check(dt.draft_nodes() == 2 && dt.nodes.size() == 3 && ord.size() == 3 &&
+                dt.nodes[1].children.size() == 1 && dt.nodes[1].children[0] == 2 &&
+                dt.nodes[2].children.empty() && !dt.nodes[2].expanded &&
+                dt.inclusion.size() == 2,
+            "clamp_tree_to_hard_cap truncates nodes/children/order/inclusion cleanly with valid dfs_order");
+    }
+
+    // 4f. Mid-window ResourceExhaustedError (e.g. verify() grammar budget exceeded) aborts window WITHOUT latching backend_faulted_
+    {
+      static constexpr const char* kErrTmpl =
+          "{% for m in messages %}{{ m['content'] }}{% endfor %}";
+      vx::serve::VocabData vde = make_test_vocab(kErrTmpl);
+      vx::serve::Tokenizer toke(std::move(vde));
+      vx::serve::ChatTemplate tmple(kErrTmpl, "", "<|im_end|>");
+      auto triee = make_trie(toke);
+      ScriptedBackend backe(toke.n_vocab(), toke.data().eos);
+      backe.throw_resource_once = true;
+      vx::serve::Scheduler schede(backe, sc);
+      vx::serve::Api apie(schede, toke, &tmple, triee, mac);
+      auto idse = toke.encode("ok", true);
+      idse.push_back(toke.data().eos);
+      backe.set_script(idse);
+      auto r_fail = apie.chat(json{
+          {"model", "m"},
+          {"messages", json::array({json{{"role", "user"}, {"content", "a"}}})},
+          {"temperature", 0},
+          {"stream", false},
+      }.dump());
+      check(r_fail.reply.status == 503, "ResourceExhaustedError during verify returns 503");
+      auto r_next = apie.chat(json{
+          {"model", "m"},
+          {"messages", json::array({json{{"role", "user"}, {"content", "b"}}})},
+          {"temperature", 0},
+          {"stream", false},
+      }.dump());
+      check(r_next.reply.status == 200,
+            "subsequent request succeeds (200) after ResourceExhaustedError — backend_faulted_ NOT latched");
+      schede.stop();
+    }
   }
 
   // 5) lang_guard.cpp: fullwidth <｜User｜>/<｜Assistant｜> turns + fullwidth/Mistral special tokens

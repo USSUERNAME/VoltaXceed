@@ -261,7 +261,8 @@ python3 benchmarks/prompts/qwen4_35b/gen_long_ctx.py
   --stages 0,1,2,3 --parallel tp_ep --drafter @embedded \
   --prompts benchmarks/prompts/qwen4_35b/parity.tok --engine-rows 24 --mode reproducible --lang-guard force
 
-# 3. Reproduce Qwen4-35B-A3B-KO VTQ-5.1bpw across 1x PCIe / 2x Pure PCIe / 4x NVLink2 (add/omit --no-relax for Lossless vs Default)
+# 3. Reproduce Qwen4-35B-A3B-KO VTQ-5.1bpw across 1x PCIe / 2x Pure PCIe / 4x NVLink2
+#    (v0.4.2+ defaults to 100% lossless `--no-relax`; replace `--no-relax` with `--relax 0.30 --relax-prose 0.10` for the historical pre-v0.4.2 relaxed profile)
 # [1x PCIe]:
 VX_DFLASH2_MODEL=./models/dflash2_qwen4 \
 ./build-volta/vx bench ./models/qwen4-vtq51/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw-00001-of-00003.gguf \

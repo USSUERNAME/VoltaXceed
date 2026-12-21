@@ -851,8 +851,9 @@ class Mistral5GpuBackend final : public serve::Backend {
         it.error_msg = "mistral5: context full";
         continue;
       }
-      const int want_d = std::min({it.policy.max_nodes, it.policy.max_depth, info_.auto_draft_nodes,
-                                   std::max(0, rem_ctx - 1)});
+      const int want_d = spec::clamp_draft_cap(
+          std::min({it.policy.max_nodes, it.policy.max_depth, info_.auto_draft_nodes, std::max(0, rem_ctx - 1)}),
+          it.policy);
       if (want_d > 0 && rem_ctx >= 2 && eng_->can_draft(it.slot)) {
         spec_idx.push_back(i);
       } else {
@@ -1114,7 +1115,9 @@ class Mistral5GpuBackend final : public serve::Backend {
           decs.emplace_back(it.seed);
 
           const int rem_ctx_k = std::max(0, info_.max_context - eng_->position(it.slot) - 1);
-          int d = std::min({it.policy.max_nodes, it.policy.max_depth, info_.auto_draft_nodes, rem_ctx_k});
+          int d = spec::clamp_draft_cap(
+              std::min({it.policy.max_nodes, it.policy.max_depth, info_.auto_draft_nodes, rem_ctx_k}),
+              it.policy);
           if (eng_->has_dflash2() && cur_wb > 1 && cur_wb <= 8) {
             d = std::min(d, std::max(1, (16 / static_cast<int>(cur_wb)) - 1));
           }

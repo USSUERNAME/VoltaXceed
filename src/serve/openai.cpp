@@ -2124,8 +2124,20 @@ struct Api::Impl {
       const json& kw = j["chat_template_kwargs"];
       think_budget = num_int(kw, "reasoning_budget_tokens", num_int(kw, "thinking_budget", think_budget));
     }
+    const bool explicit_think_budget =
+        (j.contains("reasoning_budget_tokens") && !j["reasoning_budget_tokens"].is_null()) ||
+        (j.contains("max_thinking_tokens") && !j["max_thinking_tokens"].is_null()) ||
+        (j.contains("chat_template_kwargs") && j["chat_template_kwargs"].is_object() &&
+         ((j["chat_template_kwargs"].contains("reasoning_budget_tokens") &&
+           !j["chat_template_kwargs"]["reasoning_budget_tokens"].is_null()) ||
+          (j["chat_template_kwargs"].contains("thinking_budget") &&
+           !j["chat_template_kwargs"]["thinking_budget"].is_null())));
     if (think_budget < -1)
       throw ApiError(400, "reasoning_budget_tokens must be >= -1", "invalid_request_error", "reasoning_budget_tokens");
+    if (explicit_think_budget && think_budget > 0 && think_end < 0) {
+      throw ApiError(400, "reasoning_budget_tokens requires a model vocabulary with a single closing thinking token",
+                     "invalid_request_error", "reasoning_budget_tokens");
+    }
     g.max_think_tokens = think_budget;
   }
 
@@ -2152,7 +2164,7 @@ vxth-t ::= "[" vxth-lb | "H" vxth-h | [^H[] vxth-end
 vxth-h ::= "[" vxth-lb | "I" vxth-i | [^I[] vxth-end
 vxth-i ::= "[" vxth-lb | "N" vxth-n | [^N[] vxth-end
 vxth-n ::= "[" vxth-lb | "K" vxth-k | [^K[] vxth-end
-vxth-k ::= "]" | "[" vxth-lb | [^][[] vxth-end
+vxth-k ::= "]" | "[" vxth-lb | [^\x5D\x5B] vxth-end
 )";
       } else {
         th_rules = R"(vxth-end ::= [^<] vxth-end | "<" vxth-lt

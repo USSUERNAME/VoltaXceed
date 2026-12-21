@@ -121,6 +121,25 @@ struct TreePolicy {
   std::string describe() const;
 };
 
+inline int clamp_draft_cap(int cap, const TreePolicy& pol) {
+  if (pol.hard_max_draft >= 0) cap = std::min<int>(cap, pol.hard_max_draft);
+  return std::max(0, cap);
+}
+
+inline void clamp_tree_to_hard_cap(DraftTree& t, const TreePolicy& pol) {
+  if (pol.hard_max_draft < 0 || t.nodes.empty()) return;
+  const size_t max_sz = static_cast<size_t>(pol.hard_max_draft) + 1u;
+  if (t.nodes.size() <= max_sz) return;
+  t.nodes.resize(max_sz);
+  const int32_t lim = static_cast<int32_t>(max_sz);
+  for (auto& nd : t.nodes) {
+    std::erase_if(nd.children, [lim](int32_t ch) { return ch >= lim; });
+    std::erase_if(nd.order, [lim](int32_t ch) { return ch >= lim; });
+    if (nd.children.empty()) nd.expanded = false;
+  }
+  std::erase_if(t.inclusion, [lim](int32_t idx) { return idx >= lim; });
+}
+
 // Drafter candidates per node an engine reads back (SpecConfig::draft_topk) for the policies it will serve: a chain uses
 // only the best candidate and its q, a deterministic tree its `branch` best, a sampled tree keeps `cap`; no drafting
 // policy keeps `cap`. The top-k kernel scans the vocabulary k + 2 times per row (~871 us at k = 10 on V100), and fewer
