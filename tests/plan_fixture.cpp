@@ -2049,6 +2049,64 @@ int main(int argc, char** argv) {
             tp_plan.stages[1].layer_begin == 0 && tp_plan.stages[1].layer_end == 48 &&
             tp_plan.stages[0].resident >= 0.999 && tp_plan.stages[1].resident >= 0.999,
             "PASS 24: plan_tp_ep on 2x80 GiB must replicate [0,48) dense layers and hold 100% sharded experts in VRAM");
+      const auto pin_tp_short = make_plan_in(2, 24ULL << 30, 12.0, false);
+      const auto tp_short = vx::multi::plan_tp_ep(pin_tp_short, {0, 1});
+      check(tp_short.fits, "PASS 24: short TP+EP plan is built");
+      check(tp_short.stages.size() == 2, "PASS 24: short TP+EP plan has two ranks");
+      check(tp_short.stages.size() == 2 &&
+                tp_short.stages[0].expert_vram < tp_short.stages[0].expert_total &&
+                tp_short.stages[1].expert_vram < tp_short.stages[1].expert_total,
+            "PASS 24: both short TP+EP ranks lack full expert residency");
+      const std::string tp_short_txt = vx::multi::describe_tp_ep_shortfall(pin_tp_short, tp_short);
+      check(tp_short_txt.find("rank 0 (dev 0)") != std::string::npos, "PASS 24: ledger names rank 0");
+      check(tp_short_txt.find("rank 1 (dev 1)") != std::string::npos, "PASS 24: ledger names rank 1");
+      check(tp_short_txt.find(", short ") != std::string::npos, "PASS 24: ledger reports short ranks");
+      check(tp_short_txt.find("total: short ") != std::string::npos, "PASS 24: ledger reports total shortfall");
+      check(std::count(tp_short_txt.begin(), tp_short_txt.end(), '\n') == 2,
+            "PASS 24: ledger has two newline characters");
+      check(vx::multi::describe_tp_ep_shortfall(pin_nvlink_80, tp_plan).find(", spare ") != std::string::npos,
+            "PASS 24: resident ledger reports spare capacity");
+      check(vx::multi::describe_tp_ep_shortfall(pin_nvlink_80, tp_plan).find("total: short 0.00 GB on 0 rank(s)") !=
+                std::string::npos,
+            "PASS 24: resident ledger reports no shortfall");
+
+      {
+        auto pin_caps = make_plan_in(3, 80ULL << 30, 12.0, false);
+        for (auto& layer_caps : pin_caps.layers) {
+          layer_caps.experts = 1'000'000'000ULL;
+          layer_caps.blob = 1'000'000'000ULL / 512;
+        }
+        pin_caps.expert_vram_caps_gb = {1.0, 1.0, 1.0};
+        pin_caps.tp_ep_expert_vram_caps_gb = {17.0, 14.0, 16.25};
+        auto cap_plan = vx::multi::plan_tp_ep(pin_caps, {2, 0, 1});
+        check(cap_plan.fits && cap_plan.stages.size() == 3,
+              "PASS 24: asymmetric TP/EP caps plan fits with 3 stages");
+        const std::string cap_text = vx::multi::describe_tp_ep_shortfall(pin_caps, cap_plan);
+        auto cap_rank_line = [&cap_text](int rank_caps) -> std::string {
+          const std::string cap_prefix = "rank " + std::to_string(rank_caps) + " ";
+          const size_t cap_start = cap_text.find(cap_prefix);
+          if (cap_start == std::string::npos) return "";
+          const size_t cap_end = cap_text.find('\n', cap_start);
+          return cap_text.substr(cap_start, cap_end == std::string::npos ? std::string::npos : cap_end - cap_start);
+        };
+        const std::string cap_line0 = cap_rank_line(0);
+        const std::string cap_line1 = cap_rank_line(1);
+        const std::string cap_line2 = cap_rank_line(2);
+        check(cap_line0.starts_with("rank 0 (dev 2)") && cap_line0.ends_with(", spare 0.25"),
+              "PASS 24: rank 0 (dev 2) spare 0.25 GB");
+        check(cap_line1.starts_with("rank 1 (dev 0)") && cap_line1.ends_with(", spare 1.00"),
+              "PASS 24: rank 1 (dev 0) spare 1.00 GB");
+        check(cap_line2.starts_with("rank 2 (dev 1)") && cap_line2.ends_with(", short 2.00"),
+              "PASS 24: rank 2 (dev 1) short 2.00 GB");
+        check(cap_text.find("total: short 2.00 GB on 1 rank(s), spare 1.25 GB") != std::string::npos,
+              "PASS 24: asymmetric TP/EP total shortfall and spare");
+        pin_caps.tp_ep_expert_vram_caps_gb.clear();
+        pin_caps.expert_vram_caps_gb = {16.0, 0.0, 17.5};
+        cap_plan = vx::multi::plan_tp_ep(pin_caps, {2, 0, 1});
+        const std::string cap_text2 = vx::multi::describe_tp_ep_shortfall(pin_caps, cap_plan);
+        check(cap_text2.find("total: short 16.00 GB on 1 rank(s), spare 1.50 GB") != std::string::npos,
+              "PASS 24: per-rank expert caps total shortfall and spare");
+      }
 
       const auto pin_pcie_80 = make_plan_in(2, 80ULL << 30, 12.0, false);
       check(vx::multi::select_parallel_mode(pin_pcie_80, {0, 1}) == vx::multi::ParallelMode::TpEp,

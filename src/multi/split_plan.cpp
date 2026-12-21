@@ -1588,6 +1588,22 @@ double min_order_p2p_bi_gbs(const PlanIn& in, const std::vector<int>& order) {
   return std::isfinite(min_bw) ? min_bw : 0.0;
 }
 
+uint64_t tp_ep_expert_capacity(const PlanIn& in, int c_idx, uint64_t room) {
+  const auto& eff_vram_caps =
+      !in.tp_ep_expert_vram_caps_gb.empty() ? in.tp_ep_expert_vram_caps_gb : in.expert_vram_caps_gb;
+  if (static_cast<size_t>(c_idx) < eff_vram_caps.size()) {
+    const double cap = eff_vram_caps[static_cast<size_t>(c_idx)];
+    if (std::isfinite(cap) && cap >= 0.0) {
+      const double scaled = cap * 1e9;
+      const uint64_t cap_b = (!std::isfinite(scaled) || scaled >= static_cast<double>(std::numeric_limits<uint64_t>::max()))
+                                 ? std::numeric_limits<uint64_t>::max()
+                                 : static_cast<uint64_t>(scaled);
+      room = std::min<uint64_t>(room, cap_b);
+    }
+  }
+  return room;
+}
+
 }  // namespace
 
 PlanOut plan_tp_ep_range(const PlanIn& in, const std::vector<int>& order, int layer_begin, int layer_end,
@@ -1780,19 +1796,7 @@ PlanOut plan_tp_ep_range(const PlanIn& in, const std::vector<int>& order, int la
       out.stages.clear();
       return out;
     }
-    uint64_t avail_exp = cd.vram - held;
-    const auto& eff_vram_caps =
-        !in.tp_ep_expert_vram_caps_gb.empty() ? in.tp_ep_expert_vram_caps_gb : in.expert_vram_caps_gb;
-    if (static_cast<size_t>(c_idx) < eff_vram_caps.size()) {
-      const double cap = eff_vram_caps[static_cast<size_t>(c_idx)];
-      if (std::isfinite(cap) && cap >= 0.0) {
-        const double scaled = cap * 1e9;
-        const uint64_t cap_b = (!std::isfinite(scaled) || scaled >= static_cast<double>(std::numeric_limits<uint64_t>::max()))
-                                   ? std::numeric_limits<uint64_t>::max()
-                                   : static_cast<uint64_t>(scaled);
-        avail_exp = std::min<uint64_t>(avail_exp, cap_b);
-      }
-    }
+    const uint64_t avail_exp = tp_ep_expert_capacity(in, c_idx, cd.vram - held);
     st.expert_vram = std::min<uint64_t>(avail_exp, st.expert_total);
     st.resident = st.expert_total > 0 ? static_cast<double>(st.expert_vram) / static_cast<double>(st.expert_total) : 1.0;
     st.hit = st.resident >= 0.999999 ? 1.0 : interp(in.hit, st.resident);
@@ -1814,6 +1818,52 @@ PlanOut plan_tp_ep_range(const PlanIn& in, const std::vector<int>& order, int la
 PlanOut plan_tp_ep(const PlanIn& in, const std::vector<int>& order) {
   PlanOut out = plan_tp_ep_range(in, order, 0, static_cast<int>(in.layers.size()), true, true);
   if (out.fits) evaluate_startup_budget(in, out);
+  return out;
+}
+
+std::string describe_tp_ep_shortfall(const PlanIn& in, const PlanOut& p) {
+  if (p.stages.empty()) return {};
+  std::string out;
+  uint64_t total_short = 0;
+  uint64_t total_spare = 0;
+  size_t short_ranks = 0;
+  for (size_t k = 0; k < p.stages.size(); ++k) {
+    const auto& st = p.stages[k];
+    int device = -1;
+    uint64_t vram = 0;
+    if (st.card >= 0 && static_cast<size_t>(st.card) < in.cards.size()) {
+      const auto& cd = in.cards[static_cast<size_t>(st.card)];
+      device = cd.device;
+      vram = cd.vram;
+    }
+    const uint64_t held = st.fixed + st.dense + st.state + st.tree + st.mtp + st.workspace;
+    const uint64_t room = vram > held ? vram - held : 0;
+    const uint64_t capacity = tp_ep_expert_capacity(in, st.card, room);
+    const uint64_t short_b = st.expert_vram < st.expert_total ? st.expert_total - st.expert_vram : 0;
+    const uint64_t spare_b = short_b == 0 && capacity > st.expert_total ? capacity - st.expert_total : 0;
+    std::string line = std::format(
+        "  rank {} (dev {}): VRAM {:.2f} GB, held {:.2f} "
+        "(fixed {:.2f} + dense {:.2f} + state {:.2f} + tree {:.2f} + mtp {:.2f} + workspace {:.2f}), "
+        "planned expert slice {:.2f}, fits {:.2f}",
+        k, device, vram / 1e9, held / 1e9, st.fixed / 1e9, st.dense / 1e9, st.state / 1e9,
+        st.tree / 1e9, st.mtp / 1e9, st.workspace / 1e9, st.expert_total / 1e9, st.expert_vram / 1e9);
+    if (capacity < room)
+      line += std::format(", capped at {:.2f}", capacity / 1e9);
+    if (short_b == 0)
+      line += std::format(", spare {:.2f}\n", spare_b / 1e9);
+    else
+      line += std::format(", short {:.2f}\n", short_b / 1e9);
+    out += line;
+    if (short_b != 0) {
+      total_short += short_b;
+      ++short_ranks;
+    }
+    total_spare += spare_b;
+  }
+  out += std::format(
+      "  total: short {:.2f} GB on {} rank(s), spare {:.2f} GB on the other rank(s); "
+      "state is the KV and recurrent state of all slots at the planned context",
+      total_short / 1e9, short_ranks, total_spare / 1e9);
   return out;
 }
 
@@ -3402,8 +3452,9 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
           const auto& st = tp_p.stages[rk];
           if (st.expert_vram < st.expert_total) {
             const auto& cd = in.cards[static_cast<size_t>(st.card)];
-            fail("--parallel tp_ep requires full per-rank VRAM residency, but rank {} (dev {}) fits only {:.2f}/{:.2f} GB of its expert slice (expert_vram < expert_total); use --parallel pp or --parallel auto",
-                 rk, cd.device, st.expert_vram / 1e9, st.expert_total / 1e9);
+            fail("--parallel tp_ep requires full per-rank VRAM residency, but rank {} (dev {}) fits only "
+                 "{:.2f}/{:.2f} GB of its expert slice (expert_vram < expert_total); use --parallel pp or --parallel auto\n{}",
+                 rk, cd.device, st.expert_vram / 1e9, st.expert_total / 1e9, describe_tp_ep_shortfall(in, tp_p));
           }
         }
         fail("--parallel tp_ep requires full per-rank VRAM residency (expert_vram < expert_total); use --parallel pp or --parallel auto");
