@@ -5902,6 +5902,104 @@ void test_v042_serve_protocol_thinking_tools_hardening() {
           "explicit reasoning_budget_tokens > 0 rejected with 400 when think_end == -1");
     sched2.stop();
 
+    // 4b-2. Inherited server default max_think_tokens > 0 (and -1 inheritance) must also reject with 400 when think_end == -1,
+    //       while explicit reasoning_budget_tokens=0 overrides server default cleanly with exact unclipped reasoning_tokens.
+    {
+      vx::serve::SchedConfig sc_def = sc;
+      sc_def.max_think_tokens = 3;
+      vx::serve::ApiConfig mac_def = mac;
+      mac_def.max_think_tokens = 3;
+      ScriptedBackend back2d(tok2.n_vocab(), tok2.data().eos);
+      vx::serve::Scheduler sched2d(back2d, sc_def);
+      vx::serve::Api api2d(sched2d, tok2, &tmpl2, trie2, mac_def);
+      back2d.set_script(ids2);
+      auto r_inh = api2d.chat(json{
+          {"model", "m"},
+          {"messages", json::array({json{{"role", "user"}, {"content", "go"}}})},
+          {"temperature", 0},
+          {"stream", false},
+      }.dump());
+      check(r_inh.reply.status == 400,
+            "inherited server max_think_tokens > 0 rejected with 400 when think_end == -1");
+      auto r_neg1 = api2d.chat(json{
+          {"model", "m"},
+          {"messages", json::array({json{{"role", "user"}, {"content", "go"}}})},
+          {"reasoning_budget_tokens", -1},
+          {"temperature", 0},
+          {"stream", false},
+      }.dump());
+      check(r_neg1.reply.status == 400,
+            "reasoning_budget_tokens=-1 inheriting positive server default rejected with 400 when think_end == -1");
+      auto r_zero = api2d.chat(json{
+          {"model", "m"},
+          {"messages", json::array({json{{"role", "user"}, {"content", "go"}}})},
+          {"response_format", {{"type", "json_object"}}},
+          {"reasoning_budget_tokens", 0},
+          {"temperature", 0},
+          {"stream", false},
+      }.dump());
+      check(r_zero.reply.status == 200,
+            "explicit reasoning_budget_tokens=0 overrides server default on think_end == -1");
+      const json jz = json::parse(r_zero.reply.body);
+      check(jz["usage"]["completion_tokens_details"]["reasoning_tokens"].get<int>() == exp_reason_toks,
+            "explicit reasoning_budget_tokens=0 counts exact unclipped reasoning_tokens on think_end == -1");
+      sched2d.stop();
+    }
+
+    // 4b-3. HTML close-tag prefix (`</p>`) at reasoning_budget_tokens boundary must NEVER overshoot budget
+    //       (neither single-token nor multi-token speculative decode)
+    {
+      static constexpr const char* kHtmlBudTmpl =
+          "{% for m in messages %}{{ m['content'] }}{% endfor %}";
+      vx::serve::VocabData vdh = make_test_vocab(kHtmlBudTmpl);
+      vx::serve::Tokenizer tokh(std::move(vdh));
+      vx::serve::ChatTemplate tmplh(kHtmlBudTmpl, "", "<|im_end|>");
+      auto trieh = make_trie(tokh);
+      for (int m_emit : {1, 4}) {
+        vx::serve::SchedConfig sch = sc;
+        if (m_emit > 1) {
+          sch.policy.max_nodes = 4;
+          sch.policy.max_depth = 4;
+        }
+        ScriptedBackend backh(tokh.n_vocab(), tokh.data().eos);
+        backh.max_spec_emit = m_emit;
+        vx::serve::Scheduler schedh(backh, sch);
+        vx::serve::Api apih(schedh, tokh, &tmplh, trieh, mac);
+        auto idsh = tokh.encode("<think>abcd</p>tail", true);
+        idsh.push_back(tokh.data().eos);
+        backh.set_script(idsh);
+        auto rh = apih.chat(json{
+            {"model", "m"},
+            {"messages", json::array({json{{"role", "user"}, {"content", "html"}}})},
+            {"reasoning_budget_tokens", 5},
+            {"temperature", 0},
+            {"stream", false},
+        }.dump());
+        check(rh.reply.status == 200, "HTML </p> at budget=5 returns 200");
+        const json jh = json::parse(rh.reply.body);
+        check(jh["choices"][0]["message"]["reasoning_content"] == "abcd" &&
+                  jh["usage"]["completion_tokens_details"]["reasoning_tokens"].get<int>() == 5,
+              "HTML </p> at budget=5 stops at 4 emitted reasoning tokens ('abcd') without overshooting to 'abcd</'");
+        // Also test HTML </p> mismatch right at token 5 (`ab</p>tail`, budget=5)
+        auto idsh2 = tokh.encode("<think>ab</p>tail", true);
+        idsh2.push_back(tokh.data().eos);
+        backh.set_script(idsh2);
+        auto rh2 = apih.chat(json{
+            {"model", "m"},
+            {"messages", json::array({json{{"role", "user"}, {"content", "html2"}}})},
+            {"reasoning_budget_tokens", 5},
+            {"temperature", 0},
+            {"stream", false},
+        }.dump());
+        const json jh2 = json::parse(rh2.reply.body);
+        check(rh2.reply.status == 200 &&
+                  jh2["choices"][0]["message"]["reasoning_content"] == "ab</" &&
+                  jh2["usage"]["completion_tokens_details"]["reasoning_tokens"].get<int>() == 5,
+              "HTML </p> mismatch at budget=5 closes cleanly at 'ab</' without overshoot");
+        schedh.stop();
+      }
+    }
+
     // 4c. Mistral dialect LiteralUntilThinkEnd (think_end == -1): verifies [^\x5D\x5B] GBNF compiles & split [/THINK] accounting
     static constexpr const char* kMistralNoEndTmpl =
         "{% for m in messages %}{{ m['content'] }}{% endfor %}[THINK]";

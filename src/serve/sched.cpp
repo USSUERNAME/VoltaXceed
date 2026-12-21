@@ -2327,7 +2327,8 @@ void Scheduler::deliver(Req& r, const std::vector<int32_t>& toks) {
   static const bool no_eos_stop = [] { const char* s = std::getenv("VX_NO_EOS_STOP"); return s && std::atoi(s) > 0; }();
   const auto& eos = b_.info().eos;
   const int rep_stop = r.g.repeat_stop >= 0 ? r.g.repeat_stop : c_.repeat_stop_tokens;
-  const int think_cap = r.g.max_think_tokens >= 0 ? r.g.max_think_tokens : c_.max_think_tokens;
+  const int raw_think_cap = r.g.max_think_tokens >= 0 ? r.g.max_think_tokens : c_.max_think_tokens;
+  const int think_cap = (r.g.think_end_id >= 0) ? raw_think_cap : 0;
   std::vector<int32_t> keep;
   keep.reserve(toks.size());
   Finish f = Finish::None;
@@ -2380,11 +2381,13 @@ void Scheduler::deliver(Req& r, const std::vector<int32_t>& toks) {
         }
       }
     } else {
+      const int eff_think_before = r.think_tokens + r.think_tracker.pending_close_toks;
+      const bool already_exhausted = (think_cap > 0 && eff_think_before >= think_cap);
       bool closed_now = false;
       int confirmed_think_toks = 1;
       if (r.g.think_end_id >= 0 && t == r.g.think_end_id) {
         closed_now = true;
-        confirmed_think_toks = 0;
+        confirmed_think_toks = r.think_tracker.pending_close_toks;
         r.think_tracker.on_exit_think();
       } else if (r.g.think_vocab) {
         const std::string_view sv = r.g.think_vocab->bytes_of(t);
@@ -2409,7 +2412,6 @@ void Scheduler::deliver(Req& r, const std::vector<int32_t>& toks) {
       } else {
         // If cumulative budget was already exhausted (e.g. re-entered <think> after using 100% of budget),
         // force-close on the uncommitted bonus token without incrementing r.think_tokens past think_cap.
-        const bool already_exhausted = (think_cap > 0 && r.think_tokens >= think_cap);
         if (!already_exhausted && confirmed_think_toks > 0) {
           if (think_cap > 0) {
             r.think_tokens = std::min(think_cap, r.think_tokens + confirmed_think_toks);
@@ -2417,11 +2419,13 @@ void Scheduler::deliver(Req& r, const std::vector<int32_t>& toks) {
             r.think_tokens += confirmed_think_toks;
           }
         }
-        if (think_cap > 0 && r.think_tokens + 16 >= think_cap) {
+        const int eff_think_now = r.think_tokens + r.think_tracker.pending_close_toks;
+        if (think_cap > 0 && eff_think_now + 16 >= think_cap) {
           r.suppress_overlap = true;
         }
-        if (think_cap > 0 && r.think_tokens >= think_cap && r.g.think_end_id >= 0 && i + 1 == toks.size()) {
+        if (think_cap > 0 && eff_think_now >= think_cap && r.g.think_end_id >= 0 && i + 1 == toks.size()) {
           if (!b_.has_inflight_overlap()) {
+            r.think_tokens = std::max(r.think_tokens, std::min(think_cap, eff_think_now));
             t = r.g.think_end_id;
             next_root = t;
             r.in_think = false;
@@ -2970,7 +2974,9 @@ DecodeItem Scheduler::item_for(Req& r, int need) const {
   if (!c_.reproducible && clamp_depth_rem_ && r.g.max_tokens > 0)
     room = std::min(room, std::max(0, r.g.max_tokens - r.generated - 1));
   it.policy.max_depth = std::min(it.policy.max_depth, std::max(0, room));
-  const int think_cap = r.g.max_think_tokens >= 0 ? r.g.max_think_tokens : c_.max_think_tokens;
+  const int raw_think_cap = r.g.max_think_tokens >= 0 ? r.g.max_think_tokens : c_.max_think_tokens;
+  const int think_cap = (r.g.think_end_id >= 0) ? raw_think_cap : 0;
+  const int eff_think_tokens = r.think_tokens + r.think_tracker.pending_close_toks;
   const bool can_enter_think =
       (r.g.think_start_id >= 0 || r.g.think_vocab != nullptr) && (r.think_open_allowed || r.g.allow_mid_think);
   // Clamp speculative draft window against remaining cumulative reasoning budget so a multi-token
@@ -2979,7 +2985,7 @@ DecodeItem Scheduler::item_for(Req& r, int need) const {
   // - Outside `<think>` when entry/re-entry is possible: opening `<think>` at index 0 leaves <= max_depth
   //   reasoning tokens in the same window -> require max_depth <= think_rem.
   if (think_cap > 0 && r.g.think_end_id >= 0 && (r.in_think || can_enter_think)) {
-    const int think_rem = std::max(0, think_cap - r.think_tokens);
+    const int think_rem = std::max(0, think_cap - eff_think_tokens);
     const int cap_d = r.in_think ? std::max(0, think_rem - 1) : think_rem;
     it.policy.max_depth = std::min(it.policy.max_depth, cap_d);
     it.policy.max_nodes = std::min(it.policy.max_nodes, cap_d);
@@ -2993,7 +2999,7 @@ DecodeItem Scheduler::item_for(Req& r, int need) const {
   const bool any_pf = !queue_.empty() || (inflight_.load(std::memory_order_relaxed) > static_cast<int>(active_.size())) ||
                       std::any_of(active_.begin(), active_.end(), [](const auto& a) { return a->state == Req::State::Prefill; });
   const bool near_think_cap =
-      (think_cap > 0 && (r.in_think || can_enter_think) && r.think_tokens + 16 >= think_cap);
+      (think_cap > 0 && (r.in_think || can_enter_think) && eff_think_tokens + 16 >= think_cap);
   it.suppress_overlap = r.suppress_overlap || near_think_cap;
   const int max_emit = 1 + std::max(it.policy.max_nodes, 5);
   it.more_follows = (rem > max_emit) && (room > max_emit) && !any_pf && !r.cancel_pending && !it.suppress_overlap;

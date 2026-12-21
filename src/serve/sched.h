@@ -185,6 +185,7 @@ class Scheduler {
   bool reproducible() const { return c_.reproducible; }
   uint64_t prefix_compat_hash() const;
   const Backend& backend() const { return b_; }
+  const SchedConfig& config() const { return c_; }
 
  private:
   struct Req;

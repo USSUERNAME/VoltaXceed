@@ -1161,6 +1161,15 @@ ApiConfig api_config(const Args& a, const ModelCtx* m = nullptr) {
   }
   c.max_think_tokens = a.geti("max-think-tokens", 0);
   if (c.max_think_tokens < 0) fail("--max-think-tokens {}: expected >= 0", c.max_think_tokens);
+  if (c.max_think_tokens > 0 && m && m->tok) {
+    const int32_t nv = m->mb ? m->mb->hp.effective_vocab() : m->tok->n_vocab();
+    const int32_t qe = m->tok->find("</think>");
+    const int32_t me = m->tok->find("[/THINK]");
+    const bool has_end = (qe >= 0 && qe < nv) || (me >= 0 && me < nv);
+    if (!has_end) {
+      fail("--max-think-tokens requires a model vocabulary with a single closing thinking token (</think> or [/THINK])");
+    }
+  }
   // Quality-safe default sampling for `vx serve` / `vx chat` when requests omit sampling parameters:
   // unfiltered T=1.0 / top_p=1.0 / top_k=0 / min_p=0.0 samples low-probability multilingual tail tokens
   // (CJK/Cyrillic leaks & gibberish words). All fields remain 100% overridable via CLI or per-request JSON.
