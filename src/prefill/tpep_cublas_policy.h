@@ -22,14 +22,23 @@ inline constexpr bool pf_skip_sparse_vtq(int64_t cells, int experts, bool tpep,
          cells < static_cast<int64_t>(experts) * static_cast<int64_t>(threshold);
 }
 
-inline int pf_vtq_min_cells() {
-  static const int threshold = [] {
-    const char* e = std::getenv("VX_PF_FITQ_CUBLAS_MIN_CELLS");
-    return e && *e ? std::max(0, std::atoi(e)) : 56;
-  }();
-  return threshold;
+template <class Dims>
+inline constexpr int pf_vtq_threshold(int model_layers, const Dims& d, int override_cells) noexcept {
+  if (override_cells >= 0)
+    return override_cells;
+  // Default only for Flash-Next 120B. Use full layer count even in PP. 35B opts in with 56.
+  return (model_layers == 48 && d.n_expert == 512 && d.n_used == 10 &&
+          d.H == 2560 && d.ff == 640 && d.vocab == 248320) ? 56 : 0;
 }
 
+template <class Dims>
+inline int pf_vtq_min_cells(int model_layers, const Dims& d) {
+  static const int override_cells = [] {
+    const char* e = std::getenv("VX_PF_FITQ_CUBLAS_MIN_CELLS");
+    return e && *e ? std::max(0, std::atoi(e)) : -1;
+  }();
+  return pf_vtq_threshold(model_layers, d, override_cells);
+}
 
 constexpr size_t kTpCublasMaxWElemsRoomy = 64ULL << 20;  // 128 MiB FP16 max weight buffer (skips lm_head)
 constexpr size_t kTpCublasMaxWElemsTight = 8ULL << 20;   //  16 MiB FP16 tight-VRAM cap (< 320 MiB free)

@@ -2003,7 +2003,7 @@ struct Prefiller::Impl {
       }
       if (moe_enabled && tpep_enabled &&
           pf_skip_sparse_vtq(static_cast<int64_t>(max_rows) * D.n_used, D.n_expert, false, true,
-                             scan.only_direct_vtq, pf_vtq_min_cells())) {
+                             scan.only_direct_vtq, pf_vtq_min_cells(I.n_model_layers, D))) {
         p.fitq_moe_possible = false;
       }
     }
@@ -3135,7 +3135,8 @@ struct Prefiller::Impl {
       const bool fitq_dn_prerot = fitq_t64_ok && (quant::fitq::is_fitq(static_cast<int>(w.t_down)) || vtq_dn_t64) && ((D.ff % 128) == 0);
       const bool skip_sparse_vtq = pf_skip_sparse_vtq(
           cells, D.n_expert, tpep != nullptr, fitq_t64_ok,
-          vtq_gu_t64 && vtq_dn_t64 && fitq_gu_prerot && fitq_dn_prerot, pf_vtq_min_cells());
+          vtq_gu_t64 && vtq_dn_t64 && fitq_gu_prerot && fitq_dn_prerot,
+          pf_vtq_min_cells(I.n_model_layers, D));
       const bool fitq_cublas_moe = !skip_sparse_vtq && !use_hilo && !pf_repro_or_exact() && !w.exp_tp &&
                                    (w.slab_gu == static_cast<int64_t>(D.ff) * (w.slab_gu / D.ff)) &&
                                    pf_fitq_cublas_moe_available(I.cfg.device, I.cfg.card.cc_major,
