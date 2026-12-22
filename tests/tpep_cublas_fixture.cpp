@@ -392,6 +392,14 @@ void test_v044_gguf_cublas_moe_and_wcache_cap() {
 
 int main() {
   try {
+    check(vx::gpu::pf_skip_sparse_vtq(56 * 512 - 1, 512, false, true, true, 56));
+    check(!vx::gpu::pf_skip_sparse_vtq(56 * 512, 512, false, true, true, 56));
+    check(!vx::gpu::pf_skip_sparse_vtq(56 * 512 + 1, 512, false, true, true, 56));
+    check(!vx::gpu::pf_skip_sparse_vtq(56 * 512 - 1, 512, false, true, true, 0));
+    check(!vx::gpu::pf_skip_sparse_vtq(56 * 512 - 1, 512, true, true, true, 56));
+    check(!vx::gpu::pf_skip_sparse_vtq(56 * 512 - 1, 512, false, false, true, 56));
+    check(!vx::gpu::pf_skip_sparse_vtq(56 * 512 - 1, 512, false, true, false, 56));
+    check(!vx::gpu::pf_skip_sparse_vtq(4096 * 10, 512, false, true, true, 56));
     test_cublas_once_loader_concurrent_success();
     test_cublas_once_loader_concurrent_failure();
     test_stream_bind_state_reattaches_workspace();

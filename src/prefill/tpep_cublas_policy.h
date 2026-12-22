@@ -5,11 +5,31 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <mutex>
 
 #include "core/ggml_types.h"
 
 namespace vx::gpu {
+
+// Grouped cuBLAS for VTQ is skipped when the cell count is too small
+// relative to the expert count and the configured threshold.
+inline constexpr bool pf_skip_sparse_vtq(int64_t cells, int experts, bool tpep,
+                                         bool t64_ok, bool direct_vtq,
+                                         int threshold) noexcept {
+  return !tpep && t64_ok && direct_vtq && experts > 0 && cells > 0 &&
+         threshold > 0 &&
+         cells < static_cast<int64_t>(experts) * static_cast<int64_t>(threshold);
+}
+
+inline int pf_vtq_min_cells() {
+  static const int threshold = [] {
+    const char* e = std::getenv("VX_PF_FITQ_CUBLAS_MIN_CELLS");
+    return e && *e ? std::max(0, std::atoi(e)) : 56;
+  }();
+  return threshold;
+}
+
 
 constexpr size_t kTpCublasMaxWElemsRoomy = 64ULL << 20;  // 128 MiB FP16 max weight buffer (skips lm_head)
 constexpr size_t kTpCublasMaxWElemsTight = 8ULL << 20;   //  16 MiB FP16 tight-VRAM cap (< 320 MiB free)
