@@ -16,6 +16,7 @@
 #include <thread>
 
 #include "core/cuda_arch_compat.h"
+#include "plan/vram_budget.h"
 #include "probe/probe.h"
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -532,6 +533,23 @@ void probe_gpus(Result& r, const Options& o) {
     bool have_free = false;
     bool dev_set = false;
     bool kernel_checked = false;
+    auto query_wddm_nvml_phys_free = [&]() -> uint64_t {
+#if defined(_WIN32)
+      if (p.tccDriver) return 0ULL;
+      if (nvml_h && nvml.memory_info) {
+        NvmlMemory mem{};
+        if (nvml.memory_info(nvml_h, &mem) == 0 && mem.free > 0) {
+          if (mem.total > 0 && static_cast<uint64_t>(mem.total) > g.vram_total) {
+            g.vram_total = static_cast<uint64_t>(mem.total);
+          }
+          return static_cast<uint64_t>(mem.free);
+        }
+      }
+      return plan::nvml_phys_free_bytes_for_pci(g.pci_bus_id.c_str());
+#else
+      return 0ULL;
+#endif
+    };
     if (o.measure_links && dev_selected && g.error.empty()) {
       const cudaError_t se = cudaSetDevice(d);
       if (se == cudaSuccess) {
@@ -543,6 +561,12 @@ void probe_gpus(Result& r, const Options& o) {
           g.vram_free = fr;
           if (tot > 0 && static_cast<uint64_t>(tot) > g.vram_total) {
             g.vram_total = static_cast<uint64_t>(tot);
+          }
+          // On Windows WDDM, cudaMemGetInfo can over-report free VRAM relative to physical desktop residency;
+          // bound by NVML physical free matched by PCI bus ID (already reflecting our active context).
+          const uint64_t phys_free = query_wddm_nvml_phys_free();
+          if (phys_free > 0 && phys_free < g.vram_free) {
+            g.vram_free = phys_free;
           }
           have_free = true;
         } else {
@@ -624,6 +648,13 @@ void probe_gpus(Result& r, const Options& o) {
     if (g.driver_model.empty()) {
       g.driver_model = p.tccDriver ? "TCC" : "WDDM";
     }
+    if (!have_free && !dev_set && !p.tccDriver && g.error.empty()) {
+      const uint64_t phys_free = plan::nvml_phys_free_bytes_for_pci(g.pci_bus_id.c_str());
+      if (phys_free > 0) {
+        g.vram_free = phys_free;
+        have_free = true;
+      }
+    }
 #endif
     if (!have_free && !o.measure_links && (!have_nvml || !nvml_h || nvml_mem_failed) && dev_selected && g.error.empty()) {
       // Fallback when NVML is unavailable or fails per-device (e.g. WSL2 / Docker / MIG) AND d is in the requested device set:
@@ -638,6 +669,10 @@ void probe_gpus(Result& r, const Options& o) {
           g.vram_free = fr;
           if (tot > 0 && static_cast<uint64_t>(tot) > g.vram_total) {
             g.vram_total = static_cast<uint64_t>(tot);
+          }
+          const uint64_t phys_free = query_wddm_nvml_phys_free();
+          if (phys_free > 0 && phys_free < g.vram_free) {
+            g.vram_free = phys_free;
           }
           have_free = true;
         } else {

@@ -105,6 +105,7 @@ struct TreePolicy {
   bool allow_cross_req_suffix = true;           // false when request disables cross-request reuse (--no-reuse / vx_reuse=false)
   double row_scale = 1.0;                       // MTP-2: regime-aware marginal row cost scale for DepthRule
   int32_t burst_max_nodes = 0;                  // E-1: adaptive R=4 -> R=8 burst cap for deterministic chains when path_q >= burst_path_q
+  int32_t hard_max_draft = -1;                  // hard upper bound on drafted nodes/depth including adaptive burst (< 0 = none)
   double burst_path_q = 1.0;                    // E-1: cumulative confidence threshold at max_depth to unlock burst_max_nodes
   float burst_q_conf = 0.f;                     // E-1: per-step confidence floor for burst nodes past max_depth
   double d2_qconf = -1.0;                       // depth-1 per-step confidence floor override (< 0 = off)
@@ -119,6 +120,25 @@ struct TreePolicy {
   bool chain() const { return kind == ProposalMode::Deterministic && branch == 1; }
   std::string describe() const;
 };
+
+inline int clamp_draft_cap(int cap, const TreePolicy& pol) {
+  if (pol.hard_max_draft >= 0) cap = std::min<int>(cap, pol.hard_max_draft);
+  return std::max(0, cap);
+}
+
+inline void clamp_tree_to_hard_cap(DraftTree& t, const TreePolicy& pol) {
+  if (pol.hard_max_draft < 0 || t.nodes.empty()) return;
+  const size_t max_sz = static_cast<size_t>(pol.hard_max_draft) + 1u;
+  if (t.nodes.size() <= max_sz) return;
+  t.nodes.resize(max_sz);
+  const int32_t lim = static_cast<int32_t>(max_sz);
+  for (auto& nd : t.nodes) {
+    std::erase_if(nd.children, [lim](int32_t ch) { return ch >= lim; });
+    std::erase_if(nd.order, [lim](int32_t ch) { return ch >= lim; });
+    if (nd.children.empty()) nd.expanded = false;
+  }
+  std::erase_if(t.inclusion, [lim](int32_t idx) { return idx >= lim; });
+}
 
 // Drafter candidates per node an engine reads back (SpecConfig::draft_topk) for the policies it will serve: a chain uses
 // only the best candidate and its q, a deterministic tree its `branch` best, a sampled tree keeps `cap`; no drafting

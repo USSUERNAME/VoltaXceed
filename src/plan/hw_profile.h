@@ -628,6 +628,7 @@ inline DpReplicaChoice select_optimal_dp_replicas(int n_cards, int eff_conc, uin
 struct ServeSafetyFit {
   int slots = 1;
   int ctx = 4096;
+  int vram_fit_ctx = 4096;  // max context that fits in VRAM at `slots` (even when pin_ctx keeps `ctx` larger)
   bool disable_auto_mtp = false;
   bool disable_s4_prefill = false;
   bool clamped = false;
@@ -658,6 +659,7 @@ inline ServeSafetyFit resolve_kv_budget(uint64_t eff_vram_b, uint64_t stage_dens
     return include_extra ? (base + extra_kv.bytes_for(s, c)) : base;
   };
   if (eff_vram_b == 0) {
+    out.vram_fit_ctx = out.ctx;
     out.fixed_no_kv_bytes = stage_dense_b + s4_min_ws_b + runtime_fixed_b + auto_mtp_b;
     out.kv_total_bytes = calc_kv(out.slots, out.ctx, true);
     return out;
@@ -697,8 +699,50 @@ inline ServeSafetyFit resolve_kv_budget(uint64_t eff_vram_b, uint64_t stage_dens
       out.clamped = true;
     }
   }
+  out.vram_fit_ctx = out.ctx;
+  if (pin_ctx && calc_kv(out.slots, out.ctx, extra_active) > avail_for_kv) {
+    int fit_c = out.ctx;
+    while (fit_c > 512 && calc_kv(out.slots, fit_c, extra_active) > avail_for_kv) {
+      if (fit_c > 4096) {
+        fit_c = std::max(4096, (fit_c / 2) & ~63);
+      } else {
+        fit_c = (fit_c > 2048) ? 2048 : (fit_c > 1024 ? 1024 : 512);
+      }
+    }
+    const uint64_t slot_fixed = static_cast<uint64_t>(out.slots) * eff_state_slot;
+    if (avail_for_kv > slot_fixed) {
+      const uint64_t per_tok_all = static_cast<uint64_t>(out.slots) * eff_kv_tok;
+      if (per_tok_all > 0) {
+        int exact_c = static_cast<int>(((avail_for_kv - slot_fixed) / per_tok_all) & ~63ULL);
+        exact_c = std::clamp(exact_c, 512, out.ctx);
+        while (exact_c > 512 && calc_kv(out.slots, exact_c, extra_active) > avail_for_kv) {
+          exact_c = std::max(512, exact_c - 64);
+        }
+        if (exact_c > fit_c && calc_kv(out.slots, exact_c, extra_active) <= avail_for_kv) {
+          fit_c = exact_c;
+        }
+      }
+    }
+    out.vram_fit_ctx = fit_c;
+  }
   out.kv_total_bytes = calc_kv(out.slots, out.ctx, extra_active);
   return out;
+}
+
+// Computes the VRAM KV page pool cap when pinned --ctx exceeds VRAM and active KvTier::Ram overflow
+// is enabled. Returns 0 when KvTier::Ram overflow should not be activated; otherwise returns the exact
+// usable VRAM page budget within `fit.slots * fit.vram_fit_ctx`, floored only to the engine's minimum
+// required usable pages (`max(1, fit.slots)` matching `engine_impl.cuh`), never a hardcoded 64-page floor.
+inline int resolve_kv_ram_vram_pool_pages(const ServeSafetyFit& fit, int max_context,
+                                          bool pin_ctx, bool kv_ram_ok,
+                                          int page_tokens = 64) {
+  if (!pin_ctx || !kv_ram_ok) return 0;
+  if (fit.vram_fit_ctx <= 0 || fit.vram_fit_ctx >= max_context || fit.vram_fit_ctx < 2048) return 0;
+  const int pt = std::max(1, page_tokens);
+  const int min_req_pages = std::max(1, fit.slots);
+  const int64_t total_vram_tokens = static_cast<int64_t>(min_req_pages) * static_cast<int64_t>(fit.vram_fit_ctx);
+  const int fit_pages = static_cast<int>(total_vram_tokens / pt);
+  return std::max(min_req_pages, fit_pages);
 }
 
 }  // namespace vx::plan

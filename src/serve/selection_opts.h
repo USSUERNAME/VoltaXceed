@@ -178,7 +178,8 @@ inline void resolve_serve_relax_defaults(const std::map<std::string, std::string
     fail("--disable relax cannot be combined with --relax / --relax-prose");
   }
 
-  const bool dflt_on = !exact_or_repro && !dis_relax && !no_relax_flag && !env_dr_off;
+  const bool dflt_on =
+      (sel.fast_preset || opt_in_relax) && !exact_or_repro && !dis_relax && !no_relax_flag && !env_dr_off;
   const double rr = has_key("relax") ? explicit_relax_val : (dflt_on ? 0.30 : 0.0);
   if (rr < 0.0 || rr > 1.0) fail("--relax {}: expected a value in [0, 1]", rr);
   if (has_key("relax") && !opt_in_relax && rr > 0.0 && static_cast<float>(rr) < 0.30f) {
@@ -186,7 +187,11 @@ inline void resolve_serve_relax_defaults(const std::map<std::string, std::string
   }
   out_relax_r = static_cast<float>(rr);
 
-  const double rp = has_key("relax-prose") ? explicit_relax_prose_val : ((rr > 0.0 && !env_dr_off) ? 0.10 : -1.0);
+  const bool explicit_zero_relax = has_key("relax") && explicit_relax_val == 0.0;
+  const double rp = (explicit_zero_relax && !has_key("relax-prose"))
+                        ? 0.0
+                        : (has_key("relax-prose") ? explicit_relax_prose_val
+                                                  : ((rr > 0.0 && !env_dr_off) ? 0.10 : 0.0));
   if (has_key("relax-prose") && (rp < -1.0 || rp > 1.0)) {
     fail("--relax-prose {}: expected a value in [-1, 1]", rp);
   }

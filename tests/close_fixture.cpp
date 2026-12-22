@@ -1682,7 +1682,7 @@ int main() try {
         check(api.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":4})").reply.status == 200);
       }
 
-      // 5. "stream": "true" -> 400 (not 500), OpenAI "max_tokens" <= 0 -> 400 (null/omitted -> 200), Ollama "num_predict": -1 -> 200, "logprobs": true -> 400, "seed": -1 -> 200
+      // 5. "stream": "true" -> 400 (not 500), OpenAI "max_tokens" <= 0 -> 400 (null/omitted -> 200), Ollama "num_predict": -1 -> 200, "logprobs" -> 200 (invalid ranges -> 400), "seed": -1 -> 200
       check(api.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":"true"})").reply.status == 400);
       check(api.completions(R"({"prompt":"hi","stream":"true"})").reply.status == 400);
       check(vx::serve::ollama_chat(api, R"({"messages":[{"role":"user","content":"hi"}],"stream":"true"})", "test-model").reply.status == 400);
@@ -1690,8 +1690,18 @@ int main() try {
       check(api.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":-1})").reply.status == 400);
       check(api.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":null,"seed":-1})").reply.status == 200);
       check(vx::serve::ollama_chat(api, R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"options":{"num_predict":-1,"seed":-1}})", "test-model").reply.status == 200);
-      check(api.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":4,"logprobs":true})").reply.status == 400);
-      check(api.completions(R"({"prompt":"hi","stream":false,"max_tokens":4,"logprobs":1})").reply.status == 400);
+      {
+        const auto lp_chat = api.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":4,"logprobs":true,"top_logprobs":2})");
+        check(lp_chat.reply.status == 200);
+        const auto lp_cj = json::parse(lp_chat.reply.body);
+        check(lp_cj["choices"][0]["logprobs"]["content"].is_array() && !lp_cj["choices"][0]["logprobs"]["content"].empty());
+        const auto lp_comp = api.completions(R"({"prompt":"hi","stream":false,"max_tokens":4,"logprobs":1})");
+        check(lp_comp.reply.status == 200);
+        const auto lp_kj = json::parse(lp_comp.reply.body);
+        check(lp_kj["choices"][0]["logprobs"]["tokens"].is_array() && !lp_kj["choices"][0]["logprobs"]["tokens"].empty());
+        check(api.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":4,"top_logprobs":2})").reply.status == 400);
+        check(api.completions(R"({"prompt":"hi","stream":false,"max_tokens":4,"logprobs":9})").reply.status == 400);
+      }
 
       // 6. Content parts array: text parts -> 200, multimodal image_url -> 400, Ollama images -> 400, client disconnect cancels wait_reply
       check(api.chat(R"({"messages":[{"role":"user","content":[{"type":"text","text":"hello "},{"type":"text","text":"world"}]}],"stream":false,"max_tokens":3})").reply.status == 200);
@@ -2078,11 +2088,15 @@ int main() try {
           check(rcb_api.chat(
               R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":2,"temperature":0.0,"vx_relax_prose":0.05})").reply.status == 400);
 
-          // Tool schema with tool_choice="auto" keeps greedy relax active (no forced grammar)
+          // Tool schema with tool_choice="auto" stays lossless (relax_r == 0) unless explicitly overridden via vx_relax
           rcb.last_cfg_relax_r.store(-1.0f);
           check(rcb_api.chat(
               R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":2,"temperature":0.0,"tool_choice":"auto","tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}]})").reply.status == 200);
-          check(rcb.last_cfg_relax_r.load() > 0.29f);
+          check(rcb.last_cfg_relax_r.load() == 0.0f);
+          rcb.last_cfg_relax_r.store(-1.0f);
+          check(rcb_api.chat(
+              R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":2,"temperature":0.0,"vx_relax":0.45,"tool_choice":"auto","tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}]})").reply.status == 200);
+          check(rcb.last_cfg_relax_r.load() > 0.44f && rcb.last_cfg_relax_r.load() < 0.46f);
 
           // Server started with relax_disabled = true (--relax 0 / --no-relax) rejects per-request vx_relax > 0 with 400
           vx::serve::ApiConfig dis_ac = ac_api;

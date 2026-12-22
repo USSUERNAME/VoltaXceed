@@ -160,16 +160,17 @@ export VX_DFLASH2_DEVICE2=5
 export VX_DFLASH2_WORKER_CPU=46                  # `./build-volta/vx probe`로 확인한 로컬 NUMA 물리 코어 번호 지정
 export VX_DFLASH2_WORKER2_CPU=47
 
-# 1. VTQ-5.1bpw C=1 단일 스트림 피크 측정 (0-ULP C=1 수락 궤적을 위해 --opt-in pf_hi 생략)
+# 1. VTQ-5.1bpw C=1 단일 스트림 피크 측정 (구버전 완화 수락 프로파일: `--relax 0.30 --relax-prose 0.10`;
+#    0-ULP C=1 수락 궤적을 위해 `--opt-in pf_hi` 생략)
 numactl --physcpubind=40,41,42,43,44,45 --preferred=5 \
   ./build-volta/vx bench ./models/VTQ-5.1bpw/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw-00001-of-00003.gguf \
   --stages 0,1,2,3 --parallel tp_ep \
   --set ./benchmarks/prompts/qwen4_35b/sparkdash/code_c1.json --each-item \
   --n 1 --slots 1 --rows 16 --ctx 4096 \
-  --reps 4 --max-tokens 256 --no-think --no-reuse \
+  --reps 4 --max-tokens 256 --relax 0.30 --relax-prose 0.10 --no-think --no-reuse \
   --out ./c1_1000tok_result.json
-# 100% 엄격 무손실 그리디(`886.28 tok/s`)는 `--no-relax` 추가,
-# T=0.7 무손실 기각 샘플링(`763.28 tok/s` EN Code / `804.50 tok/s` KO Struct)은 `--temperature 0.7 --no-relax` 추가.
+# 100% 엄격 무손실 그리디(`886.28 tok/s`, `v0.4.2`부터 기본값)는 `--relax ...` 제거(또는 `--no-relax`),
+# T=0.7 무손실 기각 샘플링(`763.28 tok/s` EN Code / `804.50 tok/s` KO Struct)은 `--temperature 0.7 --no-relax` 사용.
 
 # DFlash2 (`--no-relax`)와 비투기 타깃 디코딩(`--draft 0`) 간 256/256 토큰 ID 1:1 일치 검증:
 #   `--each-item`을 제외하고 `--no-relax --reps 1 --out ./c1_dflash2_lossless.json` 및 `VX_DFLASH2_MODEL="" ... --draft 0 --no-relax --reps 1 --out ./c1_target_ref.json` 실행 후:

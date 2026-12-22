@@ -38,10 +38,14 @@
 #include "core/ggml_types.h"
 #include "core/json.h"
 #include "core/parse_util.h"
+#include "ds41/ds41_config.h"
+#include "ds41/ds41_remote_aux.h"
+#include "ds41/vxds_format.h"
 #include "gguf/gguf.h"
 #include "gpu/engine.h"
 #include "kern/registry.h"
 #include "core/kv_mode.h"
+#include "mistral5/mistral5_remote_aux.h"
 #include "model/qwen4exp.h"
 #include "plan/hw_profile.h"
 #include "plan/ledger.h"
@@ -63,6 +67,8 @@ namespace vx::serve { const GpuHooks* gpu_hooks(); }
 namespace vx {
 // S1 GPU path (src/cli/vx_gpu_cmd.cpp): vx run, vx gpu-kcheck. -1 = not a GPU command.
 int gpu_command(const std::string& cmd, const std::vector<std::string>& pos, const std::map<std::string, std::string>& opt);
+// S4 prefill path (src/cli/vx_pf_cmd.cpp): vx prefill, vx pf-kcheck, vx pf-oomtest. -1 = not a prefill command.
+int pf_command(const std::string& cmd, const std::vector<std::string>& pos, const std::map<std::string, std::string>& opt);
 }  // namespace vx
 #endif
 
@@ -111,7 +117,8 @@ const std::set<std::string> kMainValueOpts = {
     "stage-stop-gap", "stage-link", "choice-out", "device", "expert-vram-gb", "expert-ram-gb",
     "vram-margin-gb", "popularity", "pull-ctas", "load-threads", "load-cpus", "ple-cache-gb",
     "ple-io-threads", "stop-ids", "max-active", "registry-json", "kl-dump", "tokens-out", "dump-kv",
-    "stages", "split", "parallel", "draft", "reps", "prefill-ws-mb", "route-tau", "pf-far-topk", "pf-far-near"};
+    "stages", "split", "parallel", "draft", "reps", "prefill-ws-mb", "route-tau", "pf-far-topk", "pf-far-near",
+    "bind", "port", "gpus", "aux-peer", "remote-aux", "listen", "vram-reserve-mb"};
 
 Args parse(int argc, char** argv, int from, const std::set<std::string>& flags) {
   Args a;
@@ -234,6 +241,53 @@ void write_file(const std::string& path, const std::string& text) {
 // ---- inspect ------------------------------------------------------------------------------------
 int cmd_inspect(const Args& a) {
   if (a.pos.empty()) fail("usage: vx inspect <model.gguf> [--json FILE]");
+  if (ds41::is_deepseek_v41_model_path(utf8_path(a.pos[0]))) {
+    ds41::ResolvedDs41Paths rp;
+    std::string rerr;
+    if (!ds41::resolve_deepseek_v41_paths(utf8_path(a.pos[0]), &rp, &rerr)) fail("deepseek_v41: {}", rerr);
+    const char* fmt_s = ds41::VxdsShard::source_format_name(rp.format);
+    std::printf("Model files (%s)\n", fmt_s);
+    uint64_t core_bytes = 0;
+    std::error_code ec;
+    for (const auto& cp : rp.core_paths) {
+      const uint64_t sz = std::filesystem::is_regular_file(cp, ec) ? std::filesystem::file_size(cp, ec) : 0;
+      core_bytes += sz;
+      std::printf("  %s  %llu bytes (%.3f GB)\n", cp.filename().string().c_str(),
+                  static_cast<unsigned long long>(sz), gb(sz));
+    }
+    auto print_sidecar = [&](const char* role, const std::filesystem::path& sp) {
+      if (sp.empty()) return;
+      const uint64_t sz = std::filesystem::is_regular_file(sp, ec) ? std::filesystem::file_size(sp, ec) : 0;
+      std::printf("  [%s] %s  %llu bytes (%.3f GB)\n", role, sp.filename().string().c_str(),
+                  static_cast<unsigned long long>(sz), gb(sz));
+    };
+    print_sidecar("dspark", rp.dspark_path);
+    print_sidecar("engram", rp.engram_path);
+    print_sidecar("vision", rp.vision_path);
+    std::printf("Model  deepseek_v41: %d layers, hidden %d, vocab %d, max_pos %d\n",
+                ds41::Config::kNumLayers, ds41::Config::kDim, ds41::Config::kVocabSize, ds41::Config::kMaxPosEmbed);
+    std::printf("  experts %d (top-%d) + %d shared, expert ffn %d, HC %d streams\n",
+                ds41::Config::kNumRoutedExperts, ds41::Config::kNumExpertsPerTok, ds41::Config::kNumSharedExperts,
+                ds41::Config::kMoeInterDim, ds41::Config::kHcMult);
+    std::printf("  MLA: %d q heads, head dim %d (rope %d), q_lora %d, o_lora %d (%d groups); Engram layers 1, 14\n",
+                ds41::Config::kNumHeads, ds41::Config::kHeadDim, ds41::Config::kRopeHeadDim,
+                ds41::Config::kQLoraRank, ds41::Config::kOLoraRank, ds41::Config::kOGroups);
+    std::printf("Bytes  core %.3f GB (%zu shard(s))\n", gb(core_bytes), rp.core_paths.size());
+    if (a.has("json")) {
+      JsonWriter j;
+      j.begin_object()
+          .key("arch").value(std::string("deepseek_v41"))
+          .key("format").value(std::string(fmt_s))
+          .key("core_shards").value(static_cast<int64_t>(rp.core_paths.size()))
+          .key("core_bytes").value(static_cast<int64_t>(core_bytes))
+          .key("has_dspark").value(!rp.dspark_path.empty())
+          .key("has_engram").value(!rp.engram_path.empty())
+          .key("has_vision").value(!rp.vision_path.empty())
+          .end_object();
+      write_file(a.get("json"), j.str() + "\n");
+    }
+    return 0;
+  }
   const auto mf = gguf::ModelFiles::open(utf8_path(a.pos[0]));
   std::printf("Model files\n");
   uint64_t all = 0;
@@ -242,7 +296,7 @@ int cmd_inspect(const Args& a) {
     for (const auto& t : sh.tensors) sum += t.nbytes;
     all += sum;
     std::printf("  %s  %llu bytes, GGUF v%u, %zu tensors, %zu keys, data at %llu, tensor bytes %llu\n",
-                sh.path.filename().string().c_str(), static_cast<unsigned long long>(sh.file_size), sh.version,
+                platform::path_to_utf8(sh.path.filename()).c_str(), static_cast<unsigned long long>(sh.file_size), sh.version,
                 sh.tensors.size(), sh.kv.size(), static_cast<unsigned long long>(sh.data_start),
                 static_cast<unsigned long long>(sum));
   }
@@ -404,7 +458,7 @@ int cmd_plan(const Args& a) {
   std::optional<vx::KvMode> explicit_kv;
   if (a.has("kv")) {
     const std::string kv_str = a.get("kv");
-    if (!kv_str.empty() && kv_str != "auto") {
+    if (!vx::kv_mode_is_auto(kv_str)) {
       explicit_kv = vx::parse_kv_mode(kv_str);
       if (!explicit_kv.has_value()) {
         fail("--kv {}: expected f16, k32, f32, k16v8, i8, k8v4, q4, or auto", kv_str);
@@ -522,8 +576,11 @@ int cmd_plan(const Args& a) {
     if (!a.has("cards")) {
       for (const auto& g : r.gpus)
         if (g.error.empty() && dev_selected(g.index)) {
+          const bool ctx_created = std::any_of(r.links.begin(), r.links.end(),
+                                               [&](const auto& l) { return l.gpu == g.index; });
           const uint64_t eff_vram =
-              plan::effective_card_vram_budget(g.vram_total, g.vram_free, g.driver_model, g.index);
+              plan::effective_card_vram_budget(g.vram_total, g.vram_free, g.driver_model, g.index,
+                                               nullptr, ctx_created);
           in.cards.push_back({eff_vram, "GPU " + std::to_string(g.index) + " " + g.name, g.integrated});
           probed_card_devs.push_back(g.index);
         }
@@ -2060,11 +2117,14 @@ void usage() {
       "  vx stage-trial <model.gguf> --cards D0,D1,.. --prompts FILE[,..] [--bench N] [--keep K] [--choice-out FILE]\n"
       "  vx split <model.gguf> [--stages auto|0,1] [--split auto] [--parallel auto|pp|tp_ep|hybrid] [--kv f16|k32|f32|k16v8|i8|k8v4|q4]\n"
       "  vx run <model.gguf> --prompts FILE[,..] [--gen N] [--batch] [--bench N] [--stages 0,1] [--kv f16|k32|f32|k16v8|i8|k8v4|q4]\n"
+      "  vx prefill <model.gguf> --prompts FILE[,..] [--bench N] [--chunk C] [--sub S] [--kv f16|k32|f32|k16v8|i8|k8v4|q4]\n"
       "  vx gpu-kcheck [<model.gguf> | --synthetic] [--device D] [--rows N] [--timing]\n"
-      "  vx serve <model.gguf> [--host 127.0.0.1] [--port 8080] [--drafter <vxd>] [--kv f16|k32|f32|k16v8|i8|k8v4|q4] [--max-active N]\n"
+      "  vx serve <model.gguf> [--host 127.0.0.1] [--port 8080] [--drafter <vxd>] [--vision] [--kv f16|k32|f32|k16v8|i8|k8v4|q4] [--max-active N]\n"
+      "  vx ds41-aux-worker [--bind 0.0.0.0] [--port 29410] [--gpus 0,1,2] [--once]\n"
+      "  vx m5-aux-worker <model.gguf> [--listen 0.0.0.0:19800] [--gpus 0,1,2] [--vram-reserve-mb 384] [--load-threads N] [--once]\n"
       "  vx chat <model.gguf> [--drafter <vxd>] [--kv f16|k32|f32|k16v8|i8|k8v4|q4] [--system <text>] [--max-tokens <N>]\n"
       "  vx bench [<model.gguf> | --backend mock] [--n 1,2,4,8] [--max-tokens N] [--mode default|exact|reproducible]\n"
-      "  vx ctl <status|sleep|wake|cancel ID> [--url http://127.0.0.1:8080/v1] [--api-key K]\n"
+      "  vx ctl <status|sleep|wake|cancel ID|swap MODEL|lora [NAME SCALE]> [--url http://127.0.0.1:8080/v1] [--api-key K]\n"
       "  vx pull [<preset|owner/repo>] [--list] [--dir DIR] [--rev REV] [--yes] [--check] [--conns N] [--no-hf-token]\n"
       "  vx fetch-mtp <out-dir> [--yes] [--check] [--no-hf-token] [--conns N] [--python PATH] [--tool PATH]\n"
       "  vx export-tokenizer <model.gguf> <out-dir>\n"
@@ -2072,6 +2132,110 @@ void usage() {
       "  vx sim                                         full-system hardware & policy optimality simulator\n"
       "  vx env [--json FILE|-]                         list supported public VX_* environment variables\n"
       "  vx version | --version | -V\n");
+}
+
+int cmd_ds41_aux_worker(const Args& a) {
+#if defined(VX_HAVE_CUDA) && defined(__linux__) && defined(__x86_64__)
+  if (!a.pos.empty()) fail("vx ds41-aux-worker: unexpected positional argument '{}'", a.pos.front());
+  for (const auto& [k, _] : a.opt) {
+    if (k != "bind" && k != "port" && k != "gpus" && k != "once" && k != "help") {
+      fail("vx ds41-aux-worker: unsupported option '--{}'", k);
+    }
+  }
+  ds41::RemoteAuxWorkerConfig wcfg;
+  if (a.has("bind")) wcfg.bind_ip = a.get("bind");
+  if (a.has("port")) {
+    const int p = parse_strict_int(a.get("port"), "--port");
+    if (p <= 0 || p > 65535) fail("vx ds41-aux-worker: --port {} out of range [1, 65535]", p);
+    wcfg.port = static_cast<uint16_t>(p);
+  }
+  if (a.has("gpus")) {
+    const std::string gs = a.get("gpus");
+    size_t p = 0;
+    while (p < gs.size()) {
+      size_t q = gs.find(',', p);
+      if (q == std::string::npos) q = gs.size();
+      const std::string part = gs.substr(p, q - p);
+      if (!part.empty()) {
+        const int id = parse_strict_int(part, "--gpus");
+        if (id < 0 || id > 64) fail("vx ds41-aux-worker: --gpus index {} out of range [0, 64]", id);
+        wcfg.gpu_ids.push_back(id);
+      }
+      p = q + 1;
+    }
+  }
+  wcfg.once = a.has("once");
+  std::string err;
+  if (!ds41::run_remote_aux_worker(wcfg, &err)) {
+    std::fprintf(stderr, "vx ds41-aux-worker: %s\n", err.empty() ? "failed" : err.c_str());
+    return 1;
+  }
+  return 0;
+#else
+  (void)a;
+  std::fprintf(stderr, "vx ds41-aux-worker: requires a Linux x86_64 CUDA (sm_70) build\n");
+  return 1;
+#endif
+}
+
+int cmd_m5_aux_worker(const Args& a) {
+  if (a.pos.empty()) {
+    fail("usage: vx m5-aux-worker <model.gguf> [--listen HOST:PORT] [--bind IP] [--port PORT] [--gpus 0,1,2] [--vram-reserve-mb 384] [--load-threads N] [--once]");
+  }
+  if (a.pos.size() > 1) {
+    fail("vx m5-aux-worker: unexpected positional argument '{}'", a.pos[1]);
+  }
+  for (const auto& [k, _] : a.opt) {
+    if (k != "listen" && k != "bind" && k != "port" && k != "gpus" && k != "vram-reserve-mb" &&
+        k != "load-threads" && k != "once" && k != "help") {
+      fail("vx m5-aux-worker: unsupported option '--{}'", k);
+    }
+  }
+  mistral5::M5AuxWorkerConfig wcfg;
+  wcfg.model_path = a.pos[0];
+  if (a.has("listen")) {
+    if (!mistral5::parse_m5_remote_aux_spec(a.get("listen"), &wcfg.bind_ip, &wcfg.port, mistral5::kM5RaDefaultPort)) {
+      fail("vx m5-aux-worker: invalid --listen '{}'", a.get("listen"));
+    }
+  }
+  if (a.has("bind")) wcfg.bind_ip = a.get("bind");
+  if (a.has("port")) {
+    const int p = parse_strict_int(a.get("port"), "--port");
+    if (p <= 0 || p > 65535) fail("vx m5-aux-worker: --port {} out of range [1, 65535]", p);
+    wcfg.port = static_cast<uint16_t>(p);
+  }
+  if (a.has("gpus")) {
+    const std::string gs = a.get("gpus");
+    size_t p = 0;
+    while (p < gs.size()) {
+      size_t q = gs.find(',', p);
+      if (q == std::string::npos) q = gs.size();
+      const std::string part = gs.substr(p, q - p);
+      if (!part.empty()) {
+        const int id = parse_strict_int(part, "--gpus");
+        if (id < 0 || id > 64) fail("vx m5-aux-worker: --gpus index {} out of range [0, 64]", id);
+        wcfg.gpu_ids.push_back(id);
+      }
+      p = q + 1;
+    }
+  }
+  if (a.has("vram-reserve-mb")) {
+    const uint64_t mb = parse_strict_u64(a.get("vram-reserve-mb"), "--vram-reserve-mb");
+    if (mb > 65536ULL) fail("vx m5-aux-worker: --vram-reserve-mb {} out of range [0, 65536]", mb);
+    wcfg.vram_reserve_mb = mb;
+  }
+  if (a.has("load-threads")) {
+    const int lt = parse_strict_int(a.get("load-threads"), "--load-threads");
+    if (lt < 0 || lt > 256) fail("vx m5-aux-worker: --load-threads {} out of range [0, 256]", lt);
+    wcfg.load_threads = lt;
+  }
+  wcfg.once = a.has("once");
+  std::string err;
+  if (!mistral5::run_m5_aux_worker(wcfg, &err)) {
+    std::fprintf(stderr, "vx m5-aux-worker: %s\n", err.empty() ? "failed" : err.c_str());
+    return 1;
+  }
+  return 0;
 }
 
 int cmd_env(const Args& a) {
@@ -2171,6 +2335,7 @@ int main(int argc, char** argv) {
     bool probe_has_json_file = false;
     bool probe_has_partial = false;
     bool probe_has_remeasure = false;
+    bool plan_is_ds41 = false;
     for (int k = 2; k < argc; ++k) {
       const std::string ak(argv[k]);
       if (cmd == "plan") {
@@ -2182,6 +2347,8 @@ int main(int argc, char** argv) {
           if (lv == "1" || lv == "true" || lv == "on") plan_notice_on = true;
           else if (lv == "0" || lv == "false" || lv == "off") plan_notice_on = false;
           else plan_notice_invalid = true;  // route invalid value to uniform flag validator
+        } else if (!ak.empty() && ak[0] != '-' && ds41::is_deepseek_v41_model_path(utf8_path(ak))) {
+          plan_is_ds41 = true;
         }
       }
       if (cmd == "probe") {
@@ -2190,7 +2357,7 @@ int main(int argc, char** argv) {
         if (ak == "--no-mem" || ak == "--no-link" || ak == "--no-gpu" || ak == "--cpus" || ak.rfind("--cpus=", 0) == 0) probe_has_partial = true;
       }
     }
-    if (cmd == "plan" && (plan_notice_on || plan_notice_invalid)) s6 = true;
+    if (cmd == "plan" && (plan_notice_on || plan_notice_invalid || plan_is_ds41)) s6 = true;
     if (cmd == "probe" && !probe_has_json_file && (probe_has_remeasure || !probe_has_partial)) s6 = true;
 #if defined(VX_HAVE_CUDA)
     if (s6) return vx::serve::command(cmd, argc, argv, vx::serve::gpu_hooks());
@@ -2198,9 +2365,86 @@ int main(int argc, char** argv) {
     if (s6) return vx::serve::command(cmd, argc, argv, nullptr);
 #endif
   }
+  if (cmd == "prefill" || cmd == "pf-kcheck" || cmd == "pf-oomtest") {
+#if defined(VX_HAVE_CUDA)
+    try {
+      static const std::set<std::string> kPfBoolFlags = {
+          "timing", "check-together", "check-mixed", "check-window", "release-after-fail",
+          "single", "auto-size", "ple-map", "drop-file-cache", "help"};
+      static const std::set<std::string> kPfBool01Flags = {"verify", "allow-hdd", "no-relax", "pf-lastdead"};
+      std::vector<std::string> pos;
+      std::map<std::string, std::string> opt;
+      for (int i = 2; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "-h" || arg == "--help") {
+          std::printf(
+              "vx prefill — " CX_BRAND_NAME " prefill tools\n"
+              "  vx prefill <model.gguf> --prompts FILE[,FILE..] [options]\n"
+              "  vx pf-kcheck <model.gguf> [--rows N] [--timing]\n"
+              "  vx pf-oomtest <model.gguf> --prompts FILE[,FILE..] [--hold-free-gb G] [--release-after-fail]\n");
+          return 0;
+        }
+        if (arg.rfind("--", 0) == 0) {
+          const std::string rest = arg.substr(2);
+          const size_t eq = rest.find('=');
+          const std::string key = eq != std::string::npos ? rest.substr(0, eq) : rest;
+          if (kPfBool01Flags.count(key)) {
+            if (eq != std::string::npos) {
+              const std::string val = rest.substr(eq + 1);
+              if (auto nb = vx::cli::norm_bool01(val)) opt[key] = *nb;
+              else fail("--{}: invalid boolean value '{}' (expected 1|0|true|false|on|off)", key, val);
+            } else if (i + 1 < argc) {
+              if (auto nb = vx::cli::norm_bool01(argv[i + 1])) {
+                opt[key] = *nb;
+                ++i;
+              } else {
+                opt[key] = "1";
+              }
+            } else {
+              opt[key] = "1";
+            }
+          } else if (kPfBoolFlags.count(key)) {
+            if (eq == std::string::npos) {
+              opt[key] = "1";
+            } else {
+              const std::string val = rest.substr(eq + 1);
+              if (auto nb = vx::cli::norm_bool01(val)) {
+                if (*nb == "1") opt[key] = "1";
+                else opt.erase(key);
+              } else {
+                fail("--{}: invalid boolean value '{}' (expected 1|0|true|false|on|off)", key, val);
+              }
+            }
+          } else if (eq != std::string::npos) {
+            opt[key] = rest.substr(eq + 1);
+          } else if (i + 1 < argc && std::strncmp(argv[i + 1], "--", 2) != 0) {
+            opt[key] = argv[++i];
+          } else {
+            fail("--{} needs a value", key);
+          }
+        } else {
+          pos.push_back(arg);
+        }
+      }
+      if (const auto it = opt.find("kv"); it != opt.end()) {
+        if (!vx::kv_mode_is_auto(it->second) && !vx::parse_kv_mode(it->second))
+          fail("unknown --kv mode '{}': expected f16, k32, f32, k16v8, i8, k8v4, q4, or auto", it->second);
+      }
+      plan::normalize_cli_gpu_selection_opts(opt);
+      const int r = vx::pf_command(cmd, pos, opt);
+      return r >= 0 ? r : 1;
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "vx %s: %s\n", cmd.c_str(), e.what());
+      return 1;
+    }
+#else
+    std::fprintf(stderr, "vx %s: requires a CUDA build (built with VX_CUDA=OFF)\n", cmd.c_str());
+    return 1;
+#endif
+  }
   try {
     static const std::set<std::string> known_cmds = {
-        "inspect", "probe", "plan", "dequant", "ref", "sim", "env", "version"
+        "inspect", "probe", "plan", "dequant", "ref", "sim", "env", "version", "ds41-aux-worker", "m5-aux-worker"
 #if defined(VX_HAVE_CUDA)
         , "split", "run", "gpu-kcheck", "stage-plan", "stage-trial"
 #endif
@@ -2210,7 +2454,7 @@ int main(int argc, char** argv) {
       usage();
       return 1;
     }
-    const std::set<std::string> flags = {"no-mem", "no-link", "no-gpu", "no-prefill", "probe", "remeasure", "tensors", "lookahead", "skip-renorm", "batch", "check-invariance", "timing", "synthetic", "registry", "stage2", "ple-map", "drop-file-cache", "allow-hdd", "notice", "help"};
+    const std::set<std::string> flags = {"no-mem", "no-link", "no-gpu", "no-prefill", "probe", "remeasure", "tensors", "lookahead", "skip-renorm", "batch", "check-invariance", "timing", "synthetic", "registry", "stage2", "ple-map", "drop-file-cache", "allow-hdd", "notice", "once", "help"};
     const Args a = parse(argc, argv, 2, flags);
     if (a.has("help")) {
       usage();
@@ -2221,7 +2465,7 @@ int main(int argc, char** argv) {
     }
     if (a.has("kv")) {
       const std::string kv_str = a.get("kv");
-      if (!kv_str.empty() && kv_str != "auto" && !vx::parse_kv_mode(kv_str).has_value()) {
+      if (!vx::kv_mode_is_auto(kv_str) && !vx::parse_kv_mode(kv_str).has_value()) {
         fail("--kv {}: expected f16, k32, f32, k16v8, i8, k8v4, q4, or auto", kv_str);
       }
     }
@@ -2235,6 +2479,8 @@ int main(int argc, char** argv) {
     if (cmd == "ref") return cmd_ref(a);
     if (cmd == "sim") return cmd_sim(a);
     if (cmd == "env") return cmd_env(a);
+    if (cmd == "ds41-aux-worker") return cmd_ds41_aux_worker(a);
+    if (cmd == "m5-aux-worker") return cmd_m5_aux_worker(a);
 #if defined(VX_HAVE_CUDA)
     if (cmd == "split") {
       const int rc = vx::gpu_command("split", a.pos, a.opt);

@@ -1240,8 +1240,7 @@ struct Session {
         if ((fmask >> b) & 1ULL) {
           slot_kv_valid2[static_cast<size_t>(b)] = 0;
           if (engine2 && b < engine2->kv_slots) {
-            engine2->slot_ctx_len[b] = 0;
-            if (b == 0) engine2->ctx_len = 0;
+            engine2->reset_slot(b);
           }
         }
       }
@@ -1262,8 +1261,7 @@ struct Session {
       if (multi_ingest_w2_targeted[i] && !ok2) {
         if (r < static_cast<int>(slot_kv_valid2.size())) slot_kv_valid2[static_cast<size_t>(r)] = 0;
         if (engine2 && r < engine2->kv_slots) {
-          engine2->slot_ctx_len[r] = 0;
-          if (r == 0) engine2->ctx_len = 0;
+          engine2->reset_slot(r);
         }
       }
     }
@@ -2470,14 +2468,15 @@ struct Session {
         try {
           const bool dmtp_multi_w = (engine && is_dmtp && engine->kv_slots > 1);
           const bool slot_ok = dmtp_multi_w
-              ? (dj.req == 0 && engine->slot_ctx_len[0] == dj.pos)
+              ? (dj.req >= 0 && dj.req < engine->kv_slots && engine->slot_ctx_len[dj.req] == dj.pos)
               : (engine && active_live_req == dj.req && engine->ctx_len == dj.pos);
           if (engine && is_dmtp && dj.seq == last_dmtp_seq && slot_ok &&
               dj.pos + 1 < max_ctx && dj.B >= 3 && dj.t1_tok >= 0) {
-            if (dmtp_multi_w) engine->ctx_len = engine->slot_ctx_len[0];
+            if (dmtp_multi_w) engine->ctx_len = engine->slot_ctx_len[dj.req];
             engine->run_draft_block_dmtp_staged(dj.root, dj.t1_tok, dj.pos, dj.B,
                                                 dj.need_h2d, dmtp_hid_ev, dr.toks, dr.probs, dj.guard_on,
-                                                dr.alt_toks, dr.alt_probs, dj.want_topi ? dr.topi : nullptr);
+                                                dr.alt_toks, dr.alt_probs, dj.want_topi ? dr.topi : nullptr,
+                                                dmtp_multi_w ? dj.req : 0);
             dr.valid = true;
             dr.has_topi = dj.want_topi;
             dr.req = dj.req;
@@ -3110,6 +3109,26 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
       s->dmtp_r16_ms = 12.20f;
     }
     s->dmtp_batch_min_cap = 3;  // Qwen4 N=4 @ R=16: allow batched DMTP entry at cap=3 (block_size B=8)
+  } else if (s->H == 3072) {
+    // Mistral 5 / NemoChonk-Nano-95B (40 layers, H=3072, V=262144) calibrated defaults
+    s->gamma = 1.15f;
+    s->gamma_relax = 0.72f;
+    s->use_suffix = true;
+    if (s->target_offload) {
+      s->dmtp_r2_ms = 24.0f;
+      s->dmtp_r3_ms = 26.0f;
+      s->dmtp_r4_ms = 28.0f;
+      s->dmtp_r8_ms = 38.0f;
+      s->dmtp_r12_ms = 48.0f;
+      s->dmtp_r16_ms = 58.0f;
+    } else {
+      s->dmtp_r2_ms = 9.80f;
+      s->dmtp_r3_ms = 10.40f;
+      s->dmtp_r4_ms = 11.20f;
+      s->dmtp_r8_ms = 13.40f;
+      s->dmtp_r12_ms = 15.40f;
+      s->dmtp_r16_ms = 17.50f;
+    }
   } else if (s->target_offload) {
     s->dmtp_r2_ms = 14.00f;
     s->dmtp_r3_ms = 14.80f;
@@ -3300,7 +3319,11 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
       base_model_hint.total_model_vram_bytes = base_model_hint.dense_bytes + base_model_hint.routed_expert_bytes;
     }
     auto is_dedicated_aux_dev = [&](int d_dev) -> bool {
-      return d_dev != s->target_device && ep_div <= 1;
+      if (d_dev == s->target_device) return false;
+      if (!peer_devices.empty()) {
+        return std::find(peer_devices.begin(), peer_devices.end(), d_dev) == peer_devices.end();
+      }
+      return ep_div <= 1;
     };
     auto hint_for_draft_dev = [&](int d_dev) -> ModelFootprintHint {
       // Dedicated single-GPU auxiliary card (not co-located with target): holds only the drafter, zero target weights.
@@ -3331,7 +3354,7 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
       std::filesystem::path mdir = vx::platform::utf8_path(s->model_dir);
       if (std::filesystem::is_regular_file(mdir, ec)) mdir = mdir.parent_path();
       const bool is_fn = (s->H == 2560);
-      const bool has_248k_vocab = (s->vocab >= 248320);
+      const bool has_248k_vocab = (s->vocab == 248320 && (s->H == 2048 || s->H == 2560));
       std::vector<std::filesystem::path> search_dirs;
       search_dirs.push_back(mdir);
       if (!mf.shards().empty()) {
@@ -3471,7 +3494,8 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
     if (!s->is_dmtp && s->draft_device == target_device && s->draft_device2 < 0 && peer_devices.size() >= 2) {
       s->engine->init_peer_tp(peer_devices);
     }
-    if (!solo_explicit && !s->is_dmtp && s->draft_device >= 0 && s->draft_device != target_device) {
+    if (!solo_explicit && !s->is_dmtp && s->draft_device >= 0 && s->draft_device != target_device &&
+        s->engine->vocab_head <= 65536 && s->engine->kH <= 2560) {
       s->solo_lookahead = true;
     }
     if (s->is_dmtp) {
@@ -4052,6 +4076,279 @@ void invalidate_req(Session* s, int req) {
       s->active_live_req = -1;
     }
   }
+}
+
+bool snapshot_req(Session* s, int req, SlotSnapshot& out) {
+  out = {};
+  if (!s) return false;
+  std::lock_guard<std::mutex> lk(s->mu);
+  if (!s->engine || req < 0 || req >= static_cast<int>(s->slot_kv_valid.size())) return false;
+  const bool multi_slot = (s->engine->kv_slots > 1);
+  if (multi_slot) {
+    if (req >= s->engine->kv_slots) return false;
+  } else {
+    if (s->active_live_req != req) return false;
+  }
+  s->flush_staged_commit_unlocked();
+  s->wait_worker_idle();
+  if (!s->slot_kv_valid[static_cast<size_t>(req)]) return false;
+  const int kv_end = s->slot_kv_end[static_cast<size_t>(req)];
+  if (kv_end <= 0) return false;
+
+  const int phys_slot = multi_slot ? req : 0;
+  const auto& eng = *s->engine;
+  const int n_layers = eng.kLayers;
+  const int kv_dim = eng.kKVDim;
+  const int ring_mask = eng.kv_ring_mask;
+  if (ring_mask > 0 && !eng.kv_ring_covers(phys_slot, kv_end)) return false;
+  const int written_max = (phys_slot >= 0 && phys_slot < kMaxBatchReqs) ? eng.slot_kv_written_max[phys_slot] : (kv_end - 1);
+  const int n_rows = (ring_mask > 0)
+                         ? std::min(std::max(kv_end, written_max + 1), eng.kv_ring_cap)
+                         : std::min(kv_end, eng.max_ctx);
+  if (n_layers <= 0 || kv_dim <= 0 || n_rows <= 0 || n_rows > eng.kv_ring_cap) return false;
+
+  const size_t per_layer_bytes = static_cast<size_t>(n_rows) * static_cast<size_t>(kv_dim) * sizeof(__half);
+  const size_t total_bytes = static_cast<size_t>(n_layers) * per_layer_bytes;
+  out.k_data.resize(total_bytes);
+  out.v_data.resize(total_bytes);
+
+  {
+    D2DevGuard dev_guard;
+    if (cudaSetDevice(s->draft_device) != cudaSuccess) {
+      (void)cudaGetLastError();
+      out = {};
+      return false;
+    }
+    if (cudaStreamSynchronize(eng.st) != cudaSuccess) {
+      (void)cudaGetLastError();
+      out = {};
+      return false;
+    }
+    const size_t slot_off = static_cast<size_t>(phys_slot) * eng.kv_slot_stride;
+    for (int l = 0; l < n_layers; ++l) {
+      if (!eng.d_k_cache[l] || !eng.d_v_cache[l] ||
+          cudaMemcpy(out.k_data.data() + static_cast<size_t>(l) * per_layer_bytes,
+                     eng.d_k_cache[l] + slot_off, per_layer_bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
+          cudaMemcpy(out.v_data.data() + static_cast<size_t>(l) * per_layer_bytes,
+                     eng.d_v_cache[l] + slot_off, per_layer_bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        (void)cudaGetLastError();
+        out = {};
+        return false;
+      }
+    }
+    // Drain any inflight secondary-drafter H2D from shared s->h_stage before clearing s->ingest_inflight.
+    if (s->ingest_inflight && s->engine2 && !s->w2_dead.load(std::memory_order_acquire)) {
+      if (cudaSetDevice(s->draft_device2) != cudaSuccess ||
+          (s->ingest_done_ev2 ? cudaEventSynchronize(s->ingest_done_ev2) != cudaSuccess
+                              : (s->engine2->st && cudaStreamSynchronize(s->engine2->st) != cudaSuccess))) {
+        (void)cudaGetLastError();
+        s->w2_dead.store(true, std::memory_order_release);
+      }
+    }
+  }
+  s->ingest_inflight = false;
+  s->draft_inflight = false;
+  out.valid = true;
+  out.kv_end = kv_end;
+  out.kv_written_max = written_max;
+  out.n_rows = n_rows;
+  out.n_layers = n_layers;
+  out.kv_dim = kv_dim;
+  out.kv_ring_mask = ring_mask;
+  return true;
+}
+
+bool restore_req(Session* s, int req, const SlotSnapshot& snap) {
+  if (!s || !snap.valid || snap.kv_end <= 0 || snap.n_rows <= 0) return false;
+  std::lock_guard<std::mutex> lk(s->mu);
+  if (!s->engine || req < 0 || req >= static_cast<int>(s->slot_kv_valid.size())) return false;
+  const bool multi_slot = (s->engine->kv_slots > 1);
+  if (multi_slot) {
+    if (req >= s->engine->kv_slots) return false;
+  } else {
+    if (s->active_live_req >= 0 && s->active_live_req != req) return false;
+  }
+  auto& eng = *s->engine;
+  if (snap.n_layers != eng.kLayers || snap.kv_dim != eng.kKVDim || snap.kv_ring_mask != eng.kv_ring_mask ||
+      snap.n_rows > eng.kv_ring_cap || snap.kv_end > eng.max_ctx ||
+      snap.kv_written_max < 0 || snap.kv_written_max >= eng.max_ctx) {
+    return false;
+  }
+  const int min_rows = (eng.kv_ring_mask > 0)
+                           ? std::min(std::max(snap.kv_end, snap.kv_written_max + 1), eng.kv_ring_cap)
+                           : snap.kv_end;
+  if (snap.n_rows < min_rows) return false;
+  if (eng.kv_ring_mask > 0) {
+    const int k_lo = std::max(0, snap.kv_end - (eng.kWindow - 1));
+    const int min_valid = std::max(0, snap.kv_written_max - eng.kv_ring_cap + 1);
+    if (k_lo < min_valid) return false;
+  }
+  const size_t per_layer_bytes = static_cast<size_t>(snap.n_rows) * static_cast<size_t>(snap.kv_dim) * sizeof(__half);
+  const size_t total_bytes = static_cast<size_t>(snap.n_layers) * per_layer_bytes;
+  if (snap.k_data.size() != total_bytes || snap.v_data.size() != total_bytes) return false;
+
+  disarm_l45_only(s);
+  if (!multi_slot) {
+    s->multi_bypass = false;
+    s->staged_commit.valid = false;
+    s->pending_ho_valid = false;
+    s->expected_seq = 0;
+    s->expected_from_spec = false;
+    s->expected_spec_l45_seq = 0;
+    s->expected_req = -1;
+  } else {
+    if (s->staged_commit.valid && s->staged_commit.req == req) {
+      s->staged_commit.valid = false;
+    } else {
+      s->flush_staged_commit_unlocked();
+    }
+    if (s->pending_ho_valid && s->pending_ho_req == req) s->pending_ho_valid = false;
+    if (s->expected_req == req) {
+      s->expected_seq = 0;
+      s->expected_from_spec = false;
+      s->expected_spec_l45_seq = 0;
+      s->expected_req = -1;
+    }
+  }
+  s->wait_worker_idle();
+  if (!multi_slot || s->dmtp_res.req == req) s->dmtp_res.valid = false;
+  if (!multi_slot || s->dmtp_job.req == req) s->dmtp_job = {};
+  if (s->dmtp_hid_req == req) s->dmtp_hid_req = -1;
+  if (req >= 0 && req < kMaxBatchReqs) s->dmtp_hid_staged_slot[req] = false;
+  if (!multi_slot) {
+    s->w0_ticket = {};
+    s->w0_n_tickets = 0;
+    for (auto& tk : s->w0_tickets) tk = {};
+    s->expected_spec_idx = 0;
+    s->w0_pending_a1_pred_idx = 0;
+    s->w0_pred_valid = false;
+    s->w0_pending_a1_pred_lseq = 0;
+    s->pending_req = -1;
+    for (auto& pr : s->prop_ring) pr.valid = false;
+  } else {
+    if (s->w0_pred_valid && s->w0_pred_req == req) s->w0_pred_valid = false;
+    for (auto& pr : s->prop_ring)
+      if (pr.req == req) pr.valid = false;
+    for (int pd = 0; pd < s->multi_predraft_count; ++pd) {
+      if (s->multi_predraft[pd].req == req) s->multi_predraft[pd].valid = false;
+    }
+  }
+
+  const int phys_slot = multi_slot ? req : 0;
+  auto drain_eng2_if_inflight = [&]() {
+    if (s->ingest_inflight && s->engine2 && !s->w2_dead.load(std::memory_order_acquire)) {
+      if (cudaSetDevice(s->draft_device2) != cudaSuccess ||
+          (s->ingest_done_ev2 ? cudaEventSynchronize(s->ingest_done_ev2) != cudaSuccess
+                              : (s->engine2->st && cudaStreamSynchronize(s->engine2->st) != cudaSuccess))) {
+        (void)cudaGetLastError();
+        s->w2_dead.store(true, std::memory_order_release);
+      }
+    }
+  };
+  auto fail_restore = [&]() -> bool {
+    D2DevGuard dev_guard_fail;
+    drain_eng2_if_inflight();
+    s->set_slot_valid_both(req, 0);
+    s->slot_kv_end[static_cast<size_t>(req)] = 0;
+    if (multi_slot) {
+      eng.reset_slot(phys_slot);
+      if (s->engine2 && !s->w2_dead.load(std::memory_order_acquire) && phys_slot < s->engine2->kv_slots) {
+        s->engine2->reset_slot(phys_slot);
+      }
+    } else {
+      eng.reset();
+      if (s->engine2 && !s->w2_dead.load(std::memory_order_acquire)) {
+        s->engine2->reset();
+      }
+      if (s->active_live_req == req) s->active_live_req = -1;
+    }
+    s->ingest_inflight = false;
+    s->draft_inflight = false;
+    return false;
+  };
+  bool e2_restored = false;
+  {
+    D2DevGuard dev_guard;
+    if (cudaSetDevice(s->draft_device) != cudaSuccess || cudaStreamSynchronize(eng.st) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return fail_restore();
+    }
+    const size_t slot_off = static_cast<size_t>(phys_slot) * eng.kv_slot_stride;
+    for (int l = 0; l < snap.n_layers; ++l) {
+      if (!eng.d_k_cache[l] || !eng.d_v_cache[l] ||
+          cudaMemcpy(eng.d_k_cache[l] + slot_off,
+                     snap.k_data.data() + static_cast<size_t>(l) * per_layer_bytes, per_layer_bytes,
+                     cudaMemcpyHostToDevice) != cudaSuccess ||
+          cudaMemcpy(eng.d_v_cache[l] + slot_off,
+                     snap.v_data.data() + static_cast<size_t>(l) * per_layer_bytes, per_layer_bytes,
+                     cudaMemcpyHostToDevice) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return fail_restore();
+      }
+    }
+    eng.slot_ctx_len[phys_slot] = snap.kv_end;
+    eng.slot_kv_written_max[phys_slot] = snap.kv_written_max;
+    if (phys_slot == 0) eng.ctx_len = snap.kv_end;
+
+    if (s->engine2 && !s->w2_dead.load(std::memory_order_acquire)) {
+      auto& eng2 = *s->engine2;
+      const bool e2_in_bounds = (phys_slot < eng2.kv_slots);
+      const bool e2_compat = e2_in_bounds &&
+                             snap.n_layers == eng2.kLayers && snap.kv_dim == eng2.kKVDim &&
+                             snap.kv_ring_mask == eng2.kv_ring_mask && snap.n_rows <= eng2.kv_ring_cap &&
+                             snap.kv_end <= eng2.max_ctx;
+      if (e2_compat) {
+        bool e2_cuda_ok = (cudaSetDevice(s->draft_device2) == cudaSuccess &&
+                           (!eng2.st || cudaStreamSynchronize(eng2.st) == cudaSuccess));
+        if (e2_cuda_ok) {
+          const size_t slot_off2 = static_cast<size_t>(phys_slot) * eng2.kv_slot_stride;
+          for (int l = 0; l < snap.n_layers && e2_cuda_ok; ++l) {
+            if (!eng2.d_k_cache[l] || !eng2.d_v_cache[l] ||
+                cudaMemcpy(eng2.d_k_cache[l] + slot_off2,
+                           snap.k_data.data() + static_cast<size_t>(l) * per_layer_bytes, per_layer_bytes,
+                           cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaMemcpy(eng2.d_v_cache[l] + slot_off2,
+                           snap.v_data.data() + static_cast<size_t>(l) * per_layer_bytes, per_layer_bytes,
+                           cudaMemcpyHostToDevice) != cudaSuccess) {
+              e2_cuda_ok = false;
+            }
+          }
+        }
+        if (e2_cuda_ok) {
+          eng2.slot_ctx_len[phys_slot] = snap.kv_end;
+          eng2.slot_kv_written_max[phys_slot] = snap.kv_written_max;
+          if (phys_slot == 0) eng2.ctx_len = snap.kv_end;
+          e2_restored = true;
+        } else {
+          (void)cudaGetLastError();
+          s->w2_dead.store(true, std::memory_order_release);
+        }
+      } else {
+        // Out-of-bounds or shape-incompatible secondary drafter slot: keep engine2 alive for other slots,
+        // drain any inflight H2D from shared h_stage, and reset this slot if in bounds.
+        drain_eng2_if_inflight();
+        if (e2_in_bounds) eng2.reset_slot(phys_slot);
+      }
+    }
+  }
+  s->ingest_inflight = false;
+  s->draft_inflight = false;
+  s->slot_kv_end[static_cast<size_t>(req)] = snap.kv_end;
+  s->slot_kv_valid[static_cast<size_t>(req)] = 1;
+  if (req >= 0 && req < 64) {
+    const uint64_t clr = ~(1ULL << req);
+    s->w0_slot_fail_mask.fetch_and(clr, std::memory_order_acq_rel);
+  }
+  if (req >= 0 && req < static_cast<int>(s->slot_kv_valid2.size())) {
+    s->slot_kv_valid2[static_cast<size_t>(req)] = e2_restored ? 1 : 0;
+    if (e2_restored && req < 64) {
+      const uint64_t clr = ~(1ULL << req);
+      s->w2_slot_fail_mask.fetch_and(clr, std::memory_order_acq_rel);
+    }
+  }
+  if (!multi_slot) s->active_live_req = req;
+  if (s->pending_req == req) s->pending_req = -1;
+  return true;
 }
 
 void on_commit(Session* s, int req, const void* d_tap_buf,
@@ -4791,24 +5088,44 @@ void on_commit(Session* s, int req, const void* d_tap_buf,
     }
     if (s->engine2 && (!multi_slot || (kv_slot >= 0 && kv_slot < s->engine2->kv_slots)) &&
         !s->w2_dead.load(std::memory_order_acquire)) {
-      try {
-        const int e2_slot = multi_slot ? kv_slot : 0;
-        s->engine2->slot_ctx_len[e2_slot] = positions[0];
-        if (e2_slot == 0) s->engine2->ctx_len = positions[0];
-        s->engine2->ingest_context_host(ingest_ptr, positions, count, e2_slot);
-        eng2_launched = true;
-        if (s->ingest_done_ev2) {
-          if (cudaSetDevice(s->draft_device2) != cudaSuccess ||
-              cudaEventRecord(s->ingest_done_ev2, s->engine2->st) != cudaSuccess) {
-            s->w2_dead.store(true, std::memory_order_release);
-            (void)cudaGetLastError();
-          } else {
-            s->ingest_inflight = true;
-          }
+      const int e2_slot = multi_slot ? kv_slot : 0;
+      bool e2_can_ingest = false;
+      if (positions[0] == 0) {
+        if (req >= 0 && req < static_cast<int>(s->slot_kv_valid2.size())) {
+          s->slot_kv_valid2[static_cast<size_t>(req)] = 1;
+          if (req < 64) s->w2_slot_fail_mask.fetch_and(~(1ULL << req), std::memory_order_acq_rel);
         }
-      } catch (...) {
-        s->w2_dead.store(true, std::memory_order_release);
-        (void)cudaGetLastError();
+        s->engine2->reset_slot(e2_slot);
+        e2_can_ingest = true;
+      } else if (s->slot_valid2(req) &&
+                 s->engine2->slot_ctx_len[e2_slot] >= positions[0] &&
+                 s->engine2->kv_ring_covers(e2_slot, positions[0])) {
+        e2_can_ingest = true;
+      } else {
+        if (req >= 0 && req < static_cast<int>(s->slot_kv_valid2.size())) {
+          s->slot_kv_valid2[static_cast<size_t>(req)] = 0;
+        }
+        s->engine2->reset_slot(e2_slot);
+      }
+      if (e2_can_ingest) {
+        try {
+          s->engine2->slot_ctx_len[e2_slot] = positions[0];
+          if (e2_slot == 0) s->engine2->ctx_len = positions[0];
+          s->engine2->ingest_context_host(ingest_ptr, positions, count, e2_slot);
+          eng2_launched = true;
+          if (s->ingest_done_ev2) {
+            if (cudaSetDevice(s->draft_device2) != cudaSuccess ||
+                cudaEventRecord(s->ingest_done_ev2, s->engine2->st) != cudaSuccess) {
+              s->w2_dead.store(true, std::memory_order_release);
+              (void)cudaGetLastError();
+            } else {
+              s->ingest_inflight = true;
+            }
+          }
+        } catch (...) {
+          s->w2_dead.store(true, std::memory_order_release);
+          (void)cudaGetLastError();
+        }
       }
     }
     if (is_prefill || !packed5.empty()) {
@@ -5539,6 +5856,12 @@ void note_dmtp_skip_low_t1(Session* s) {
 bool capture_dmtp_hidden(Session* s, int req, const float* d_mixed_row, int hidden_dim, cudaStream_t target_st) {
   if (!s || !s->engine || !s->is_dmtp || !d_mixed_row || hidden_dim != s->engine->kH) return false;
   if (!s->slot_valid(req)) return false;
+  if (s->engine->kv_slots > 1) {
+    if (!capture_dmtp_hidden_slot(s, req, d_mixed_row, hidden_dim, target_st)) return false;
+    s->dmtp_hid_need_h2d = s->dmtp_hid_need_h2d_slot[req];
+    s->dmtp_hid_req = req;
+    return true;
+  }
   D2DevGuard dev_guard;
   if (cudaSetDevice(s->target_device) != cudaSuccess) {
     (void)cudaGetLastError();
@@ -5733,7 +6056,8 @@ bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
                         int max_verify_rows,
                         int max_save_branches,
                         const std::vector<int>* verify_buckets,
-                        std::vector<int32_t>* out_topi) {
+                        std::vector<int32_t>* out_topi,
+                        bool return_all_raw) {
   if (out_ms) *out_ms = 0.0;
   out_ext_tokens.clear();
   out_ext_q.clear();
@@ -5809,17 +6133,18 @@ bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
   } else {
     const bool dmtp_multi = (s->engine->kv_slots > 1);
     const bool slot_ok = dmtp_multi
-        ? (req == 0 && s->engine->slot_ctx_len[0] == root_pos)
+        ? (req >= 0 && req < s->engine->kv_slots && s->engine->slot_ctx_len[req] == root_pos)
         : (s->active_live_req == req && s->engine->ctx_len == root_pos);
     if (!slot_ok || root_pos + 1 >= s->max_ctx) {
       return false;
     }
-    if (dmtp_multi) s->engine->ctx_len = s->engine->slot_ctx_len[0];
+    if (dmtp_multi) s->engine->ctx_len = s->engine->slot_ctx_len[req];
     {
       D2DevGuard dev_guard;
       s->engine->run_draft_block_dmtp_staged(root_token, t1_token, root_pos, B,
                                              s->dmtp_hid_need_h2d, s->dmtp_hid_ev, raw_toks, raw_probs, cur_guard,
-                                             raw_alt_toks, raw_alt_probs, want_topi ? raw_topi : nullptr);
+                                             raw_alt_toks, raw_alt_probs, want_topi ? raw_topi : nullptr,
+                                             dmtp_multi ? req : 0);
     }
     draft_exec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     wait_ms = draft_exec_ms;
@@ -5830,7 +6155,7 @@ bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
   while (lim < lim_cap && raw_toks[lim] >= 0) ++lim;
   if (lim <= 0) return false;  // Depleted (e.g. vocab/guard mask): fall back cleanly to Native MTP!
   DmtpBucketCostParams cp;
-  cp.dmtp_full = want_topi || s->dmtp_full;
+  cp.dmtp_full = want_topi || return_all_raw || s->dmtp_full;
   cp.cutoff_mode = s->cutoff_mode;
   cp.dmtp_bucket_cost = s->dmtp_bucket_cost;
   cp.legacy_cost = s->legacy_cost;

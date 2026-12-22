@@ -2075,7 +2075,7 @@ struct Engine::Impl {
     const bool tp_exp_env = [&] {
       const char* e = std::getenv("VX_TP_EXPERT_TP");
       if (e && *e) return std::atoi(e) != 0;
-      return cfg.sel.mode == Mode::Exact;
+      return !cfg.prefer_ep_over_exp_tp && cfg.sel.mode == Mode::Exact;
     }();
     const int kv_h0 = tp_dense_active ? (tp_rank * D_full.kv_heads) / tp_world : 0;
     for (int j = 0; j < le - lb; ++j) {
@@ -3262,15 +3262,15 @@ struct Engine::Impl {
           pb.flags = dalloc<unsigned int>(1, &buf_bytes);
         }
         if (!reg.find("pf_gemm_hilo", T_Q6_K, 2048, cfg.card, cfg.sel))
-          kern::register_s4_prefill_entries(reg, 1 << 24, false, false);
+          kern::register_s4_prefill_entries(reg, 1 << 24, false, resolve_pf_far_env().hi_default_on);
         pf_prepare_smem_for_capture();
         pf_r_gemm_on = true;
-        const bool pf_hi_dis = cfg.sel.has_disable("pf_hi") || cfg.sel.has_disable("pf-hi") || cfg.sel.has_disable("pf_gemm_hi");
+        const bool pf_hi_dis = pf_hi_disabled(cfg.sel);
         const bool pf_hi_req = (cfg.sel.has_opt_in("pf_hi") || cfg.sel.has_opt_in("pf-hi")) && !pf_hi_dis;
         Selection sel_hi_probe = cfg.sel;
         sel_hi_probe.opt_in.push_back("pf_hi");
         const bool pf_hi_reg_ok = reg.find("pf_gemm_hi", T_Q6_K, 2048, cfg.card, pf_hi_req ? cfg.sel : sel_hi_probe) != nullptr;
-        if (pf_hi_req && pf_hi_reg_ok) record_lossy("pf-hi (opt-in)");
+        if (pf_hi_req && pf_hi_reg_ok) record_lossy("pf-hi");
         else if (cfg.prefill_allowed && !pf_hi_dis && pf_hi_reg_ok && pf_hi_dense64_on && pf_r_max_rows >= 64 &&
                  !cfg.sel.verify && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance)
           record_lossy("pf-hi-dense64");
@@ -3568,13 +3568,16 @@ struct Engine::Impl {
     size_t free_b = 0, total_b = 0;
     VX_CK(cudaMemGetInfo(&free_b, &total_b));
 #if defined(_WIN32)
+    double wddm_clamped_off = 0.0;
     if (!cfg.sim_vram_applied && total_b > 0) {
       int tcc = 0;
       (void)cudaDeviceGetAttribute(&tcc, cudaDevAttrTccDriver, cfg.device);
       if (!tcc) {
+        const size_t raw_free_b = free_b;
         const uint64_t used_b = dev_bytes + cfg.loss_mtp_bytes + cfg.loss_workspace_bytes;
         const size_t wddm_cap = wddm_proc_cap_bytes(total_b, false);
         free_b = std::min(free_b, wddm_cap > used_b ? static_cast<size_t>(wddm_cap - used_b) : 0);
+        if (raw_free_b > free_b) wddm_clamped_off = static_cast<double>(raw_free_b - free_b);
       }
     }
 #endif
@@ -3597,7 +3600,20 @@ struct Engine::Impl {
         if (budget > max_bgt) budget = max_bgt;
       }
     } else {
-      const double bgt = static_cast<double>(free_b) - cfg.vram_margin_gb * 1e9 - graph_reserve -
+      double eff_margin_b = cfg.vram_margin_gb * 1e9;
+#if defined(_WIN32)
+      // Compensate for WDDM headroom already shaved off raw_free_b by wddm_proc_cap_bytes
+      // (matching moe_stage_host.cuh and s3_bridge.cuh) while preserving >= VX_WDDM_POST_MARGIN_MB floor.
+      if (wddm_clamped_off > 0.0) {
+        double wddm_post_mb = 256.0;
+        if (const char* s_pm = std::getenv("VX_WDDM_POST_MARGIN_MB"); s_pm && *s_pm) {
+          const double pm = std::atof(s_pm);
+          if (std::isfinite(pm) && pm > 0.0 && pm <= 1e6) wddm_post_mb = pm;
+        }
+        eff_margin_b = std::max(wddm_post_mb * 1e6, eff_margin_b - wddm_clamped_off);
+      }
+#endif
+      const double bgt = static_cast<double>(free_b) - eff_margin_b - graph_reserve -
                          static_cast<double>(total_reserve_b);
       budget = bgt > 0 ? static_cast<uint64_t>(bgt) : 0;
     }
@@ -4078,7 +4094,7 @@ struct Engine::Impl {
     a.flags = pb.flags;
     const Entry* pe_hilo = reg.find("pf_gemm_hilo", w.type, 2048, cfg.card, cfg.sel);
     if (!pe_hilo) return false;
-    const bool pf_hi_dis = cfg.sel.has_disable("pf_hi") || cfg.sel.has_disable("pf-hi") || cfg.sel.has_disable("pf_gemm_hi");
+    const bool pf_hi_dis = pf_hi_disabled(cfg.sel);
     const bool pf_hi_req = (cfg.sel.has_opt_in("pf_hi") || cfg.sel.has_opt_in("pf-hi")) && !pf_hi_dis;
     const bool auto_pf_hi_d64 = cfg.prefill_allowed && !pf_hi_dis && pf_hi_dense64_on && R >= 64 && w.nrows < 32768 && w.type != T_F32 &&
                                 !cfg.sel.verify && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance;

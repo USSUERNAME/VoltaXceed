@@ -5,6 +5,7 @@
 // layer's non-resident experts streamed once per pass, a Mixed window's decode rows through the decode steps on the
 // same pass. Tools: the vx-prefill executable (src/prefill/prefill.cmake).
 #include "prefill/pf_engine.cuh"
+#include "prefill/pp_chunk_policy.h"
 
 namespace vx::gpu {
 namespace s4track {
@@ -215,6 +216,7 @@ void run_hch_prefill_pp(const std::vector<gpu::Engine::Impl*>& stages, std::vect
   } dev_restore{prev_dev};
   std::vector<gpu::Prefiller::Impl*> ex(static_cast<size_t>(n), nullptr);
   int chunk = INT_MAX;
+  int min_sub = INT_MAX;
   int stream_stages = 0;
   int ram_stream_stages = 0;
   for (int k = 0; k < n; ++k) {
@@ -222,6 +224,7 @@ void run_hch_prefill_pp(const std::vector<gpu::Engine::Impl*>& stages, std::vect
     ex[static_cast<size_t>(k)] = &gpu::pf_executor(*stages[static_cast<size_t>(k)]);  // admission failure has submitted no run
     if (ex[static_cast<size_t>(k)]->pp) fail("prefill pipeline: stage {} executor is in another pipelined run", k);
     chunk = std::min(chunk, ex[static_cast<size_t>(k)]->C);
+    min_sub = std::min(min_sub, ex[static_cast<size_t>(k)]->S);
     if (!ex[static_cast<size_t>(k)]->sbuf.empty() || ex[static_cast<size_t>(k)]->tier_owner != nullptr) ++stream_stages;
     if (stages[static_cast<size_t>(k)]->n_ram > 0 || ex[static_cast<size_t>(k)]->tier_owner != nullptr) ++ram_stream_stages;
   }
@@ -237,8 +240,7 @@ void run_hch_prefill_pp(const std::vector<gpu::Engine::Impl*>& stages, std::vect
     if (ram_stream_stages == 0 && stream_stages <= 1 && n >= 2) {
       // V regime (all weights in VRAM across pipeline stages; at most terminal MTP stage has pre-grow sbuf):
       // adaptive smaller chunks reduce pipeline fill/drain bubble and enable zero-extra-VRAM P2P double buffering.
-      const int target = tokens <= 24576 ? 1024 : (tokens <= 65536 ? 1536 : 2048);
-      chunk = std::min(chunk, target);
+      chunk = gpu::select_pp_v_regime_chunk(tokens, chunk, min_sub);
       sub_run = chunk;
     } else if (n >= 2 && tokens > 8256) {
       // VR/VRS offloading regime on multi-card PP: cap pass chunk to 8256 (covering 8K+template in 1 pass,
@@ -453,6 +455,8 @@ void run_hch_prefill_tpep(const std::vector<gpu::Engine::Impl*>& stages, std::ve
   gpu::PfTpEp coord;
   coord.world = n;
   coord.logit_rows = std::max(1, lrows);
+  (void)coord.init_abort_flag();
+  coord.reset_abort_flag();
   {
     bool ld_ok = true;
     const auto& r0 = *requests[0];
@@ -529,6 +533,16 @@ void run_hch_prefill_tpep(const std::vector<gpu::Engine::Impl*>& stages, std::ve
       v.peer_flag[p] = ex[static_cast<size_t>(p)]->tpep_flag;
     }
     v.local_timeout = ek->tpep_timeout;
+    if (coord.abort_flag_host) {
+      VX_CK(cudaSetDevice(stages[static_cast<size_t>(k)]->cfg.device));
+      void* d_ab = nullptr;
+      if (cudaHostGetDevicePointer(&d_ab, static_cast<void*>(coord.abort_flag_host), 0) == cudaSuccess) {
+        v.abort_flag = static_cast<volatile uint32_t*>(d_ab);
+      } else {
+        (void)cudaGetLastError();
+        v.abort_flag = coord.abort_flag_dev;
+      }
+    }
     v.term_logits = host_link ? hs.term_logits : term_ex->logits;
     v.term_logits_flag = term_ex->tpep_lflag;
     if (host_link) {
@@ -563,6 +577,8 @@ void run_hch_prefill_tpep(const std::vector<gpu::Engine::Impl*>& stages, std::ve
       try {
         VX_CK(cudaSetDevice(stages[static_cast<size_t>(k)]->cfg.device));
         e->run_begin(*requests[static_cast<size_t>(k)], chunk, sub, nullptr, true);
+        // Ensure ALL ranks complete run_begin() + cuBLAS/MoE/split/w_cache prewarm before ANY rank queues GPU NVLink barriers.
+        coord.host_barrier();
         e->run_advance(std::numeric_limits<int>::max(), false);
         e->run_finish();
         if (const unsigned f = e->flags())
@@ -602,7 +618,10 @@ void run_hch_prefill_tpep(const std::vector<gpu::Engine::Impl*>& stages, std::ve
     ek->tpep = nullptr;
     ek->tpep_view = {};
   }
-  if (!clean && host_link) hs.detach();
+  if (!clean) {
+    if (host_link) hs.detach();
+    coord.detach_abort_flag();
+  }
   cudaSetDevice(prev_dev);
   drained = clean;
   if (first >= 0) std::rethrow_exception(err[static_cast<size_t>(first)]);
@@ -786,6 +805,8 @@ void run_hch_prefill_hybrid(const std::vector<gpu::Engine::Impl*>& stages,
       auto& coord = *coords[static_cast<size_t>(g)];
       coord.world = static_cast<int>(W);
       coord.logit_rows = is_term_g ? std::max(1, lrows_g[static_cast<size_t>(g)]) : 1;
+      (void)coord.init_abort_flag();
+      coord.reset_abort_flag();
       {
         bool ld_ok = is_term_g;
         const auto& r0 = *requests[grp.stage_begin];
@@ -865,6 +886,16 @@ void run_hch_prefill_hybrid(const std::vector<gpu::Engine::Impl*>& stages,
           v.peer_flag[p] = ex[pk]->tpep_flag;
         }
         v.local_timeout = ek->tpep_timeout;
+        if (coord.abort_flag_host) {
+          VX_CK(cudaSetDevice(stages[k]->cfg.device));
+          void* d_ab = nullptr;
+          if (cudaHostGetDevicePointer(&d_ab, static_cast<void*>(coord.abort_flag_host), 0) == cudaSuccess) {
+            v.abort_flag = static_cast<volatile uint32_t*>(d_ab);
+          } else {
+            (void)cudaGetLastError();
+            v.abort_flag = coord.abort_flag_dev;
+          }
+        }
         v.term_logits = is_term_g ? (grp.host_link ? hs->term_logits : term_ex->logits) : nullptr;
         v.term_logits_flag = is_term_g ? term_ex->tpep_lflag : nullptr;
         if (grp.host_link) {
@@ -902,6 +933,7 @@ void run_hch_prefill_hybrid(const std::vector<gpu::Engine::Impl*>& stages,
       try {
         VX_CK(cudaSetDevice(stages[static_cast<size_t>(k)]->cfg.device));
         e->run_begin(*requests[static_cast<size_t>(k)], chunk, sub_g[static_cast<size_t>(g)], nullptr, true);
+        if (coords[static_cast<size_t>(g)]) coords[static_cast<size_t>(g)]->host_barrier();
         e->run_advance(std::numeric_limits<int>::max(), false);
         e->run_finish(/*defer_ws_lend=*/true);
         if (const unsigned f = e->flags())
@@ -968,6 +1000,7 @@ void run_hch_prefill_hybrid(const std::vector<gpu::Engine::Impl*>& stages,
       }
     } else {
       if (hs_list[static_cast<size_t>(g)]) hs_list[static_cast<size_t>(g)]->detach();
+      if (coords[static_cast<size_t>(g)]) coords[static_cast<size_t>(g)]->detach_abort_flag();
     }
     ps.h_stage[0] = nullptr;
     ps.h_stage[1] = nullptr;
@@ -988,14 +1021,21 @@ namespace vx::gpu {
 PfTimes pf_run_tpep_stages(const std::vector<Engine*>& stages,
                            const std::vector<PfRequest>& base_reqs,
                            bool host_link,
-                           int32_t* next_out) {
+                           int32_t* next_out,
+                           std::vector<PfRequest>* results_out) {
   const size_t n = stages.size();
   if (n < 2) fail("pf_run_tpep_stages: need >= 2 stages, got {}", n);
   std::vector<Engine::Impl*> impls;
   impls.reserve(n);
   for (Engine* e : stages) {
     if (!e) fail("pf_run_tpep_stages: null stage");
-    impls.push_back(&e->impl());
+    auto& im = e->impl();
+    for (size_t l = 0; l < im.L.size(); ++l) {
+      if (im.L[l].exp_tp) {
+        fail("pf_run_tpep_stages: S4 TP+EP prefill does not support TP-sharded experts (exp_tp on layer {}); set VX_TP_EXPERT_TP=0", l);
+      }
+    }
+    impls.push_back(&im);
   }
   std::vector<std::vector<PfRequest>> per_reqs(n, base_reqs);
   std::vector<std::vector<PfRequest>*> per_ptrs(n);
@@ -1014,20 +1054,28 @@ PfTimes pf_run_tpep_stages(const std::vector<Engine*>& stages,
   if (const char* ec = std::getenv("VX_PF_TPEP_CHUNK"); ec && std::atoi(ec) > 0) ch = std::min(ch, std::atoi(ec));
   out.passes = ch > 0 ? static_cast<int>((toks + static_cast<size_t>(ch) - 1) / static_cast<size_t>(ch)) : 1;
   if (next_out && !per_reqs.back().empty()) *next_out = per_reqs.back().back().next;
+  if (results_out) *results_out = std::move(per_reqs.back());
   return out;
 }
 
 PfTimes pf_run_hybrid_stages(const std::vector<Engine*>& stages,
                              const std::vector<PfHybridGroup>& groups,
                              const std::vector<PfRequest>& base_reqs,
-                             int32_t* next_out) {
+                             int32_t* next_out,
+                             std::vector<PfRequest>* results_out) {
   const size_t n = stages.size();
   if (n < 2 || groups.size() < 2) fail("pf_run_hybrid_stages: need >= 2 stages and >= 2 groups");
   std::vector<Engine::Impl*> impls;
   impls.reserve(n);
   for (Engine* e : stages) {
     if (!e) fail("pf_run_hybrid_stages: null stage");
-    impls.push_back(&e->impl());
+    auto& im = e->impl();
+    for (size_t l = 0; l < im.L.size(); ++l) {
+      if (im.L[l].exp_tp) {
+        fail("pf_run_hybrid_stages: S4 Hybrid prefill does not support TP-sharded experts (exp_tp on layer {}); set VX_TP_EXPERT_TP=0", l);
+      }
+    }
+    impls.push_back(&im);
   }
   std::vector<vx::spec::internal::HybridPrefillGroup> hgs;
   hgs.reserve(groups.size());
@@ -1050,12 +1098,14 @@ PfTimes pf_run_hybrid_stages(const std::vector<Engine*>& stages,
   if (const char* ec = std::getenv("VX_PF_PP_CHUNK"); ec && std::atoi(ec) > 0) ch = std::min(ch, std::atoi(ec));
   out.passes = ch > 0 ? static_cast<int>((toks + static_cast<size_t>(ch) - 1) / static_cast<size_t>(ch)) : 1;
   if (next_out && !per_reqs.back().empty()) *next_out = per_reqs.back().back().next;
+  if (results_out) *results_out = std::move(per_reqs.back());
   return out;
 }
 
 PfTimes pf_run_pp_stages(const std::vector<Engine*>& stages,
                          const std::vector<PfRequest>& base_reqs,
-                         int32_t* next_out) {
+                         int32_t* next_out,
+                         std::vector<PfRequest>* results_out) {
   const size_t n = stages.size();
   if (n < 2) fail("pf_run_pp_stages: need >= 2 stages, got {}", n);
   std::vector<Engine::Impl*> impls;
@@ -1082,6 +1132,7 @@ PfTimes pf_run_pp_stages(const std::vector<Engine*>& stages,
   if (const char* ec = std::getenv("VX_PF_PP_CHUNK"); ec && std::atoi(ec) > 0) ch = std::min(ch, std::atoi(ec));
   out.passes = ch > 0 ? static_cast<int>((toks + static_cast<size_t>(ch) - 1) / static_cast<size_t>(ch)) : 1;
   if (next_out && !per_reqs.back().empty()) *next_out = per_reqs.back().back().next;
+  if (results_out) *results_out = std::move(per_reqs.back());
   return out;
 }
 }  // namespace vx::gpu

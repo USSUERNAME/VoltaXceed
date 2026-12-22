@@ -1,161 +1,249 @@
 # VoltaXceed
 
-**English** · [한국어](README.ko.md) · [**1,000+ tok/s Showcase**](docs/SHOWCASE_QWEN4_1000TOK_V100.md) · [**Optimal Setup Guide**](docs/OPTIMAL_SETUP_GUIDE.md) · [Benchmarks](docs/BENCHMARKS.md) · [Models & Drafters](docs/MODELS.md) · [Precision Modes](docs/PRECISION_MODES.md) · [CLI & Env Reference](docs/CLI_AND_ENV.md) · [Architecture](docs/ARCHITECTURE.md)
+<p align="center">
+  <strong>English</strong> &nbsp;|&nbsp; <a href="README.ko.md">한국어</a>
+</p>
 
-[![Target: NVIDIA Volta sm_70](https://img.shields.io/badge/Target-NVIDIA%20Volta%20sm__70-76B900.svg)](#scope--requirements)
-[![CUDA](https://img.shields.io/badge/CUDA-12.8%20%7C%2012.9-blue.svg)](docs/CLI_AND_ENV.md#1-build-instructions-linux-x86_64--volta-sm_70--cuda-128--129)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+<p align="center">
+  <a href="#scope--requirements"><img src="https://img.shields.io/badge/Target-NVIDIA%20Volta%20sm__70-76B900.svg" alt="Target: NVIDIA Volta sm_70" /></a>
+  <a href="docs/CLI_AND_ENV.md#1-build-instructions-linux-x86_64--volta-sm_70--cuda-128--129"><img src="https://img.shields.io/badge/CUDA-12.8%20%7C%2012.9-blue.svg" alt="CUDA 12.8 | 12.9" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT" /></a>
+</p>
 
-VoltaXceed is a standalone C++20/CUDA inference engine built specifically to run **`qwen4exp`-family MoE models** (**Qwen4-35B-A3B** `35B MoE`, **Qwen3.8-Flash-Next** `120B MoE`) and **Mistral 5 (`mistral5`) hybrid MoE models** (**NemoChonk-Nano-95B-A7B-Preview** `95B/7B active`) at maximum throughput on **NVIDIA Volta (`sm_70`) GPUs** (Tesla V100 16/32 GB, Titan V) with native **[VTQ 1.0](https://github.com/wjsghk7664/VTQ)** Direct-`HMMA.884` Tensor Core kernels, automatic 3-tier `VRAM ↔ Pinned RAM ↔ SSD` offloading, speculative decoding (`DFlash2-B16` / `DMTP` / Native `MTP`), prompt-aware `--lang-guard`, and an OpenAI/Anthropic/Ollama-compatible HTTP server.
+**VoltaXceed** is a standalone C++20/CUDA inference engine engineered specifically for **NVIDIA Volta (`sm_70`: Tesla V100 16/32 GB, Titan V)** GPUs.
+It runs **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next (120B)**, and **Mistral 5 (95B)** at maximum throughput with native **[VTQ 1.0](https://github.com/wjsghk7664/VTQ)** Direct-`HMMA.884` Tensor Core kernels, automatic 3-tier `VRAM ↔ Pinned RAM ↔ SSD` offloading, speculative decoding (`DFlash2-B16` / `DMTP` / Native `MTP`), prompt-aware `--lang-guard`, and an OpenAI/Anthropic/Ollama-compatible HTTP server.
+
+**Jump to:** [Quick Start](#quick-start) · [1,000+ tok/s Showcase](#volta-sm_70-showcase-100226-toks-on-tesla-v100) · [Benchmarks](#standard-pure-factory-stock-benchmarks) · [Setup Cheat-Sheet](#optimal-setup-cheat-sheet-sm_70-v100) · [What's New](#whats-new-in-v044) · [Docs](#documentation-map)
 
 ---
 
-## Volta `sm_70` Showcase: Breaking `1,002.26 tok/s` Single-Stream Decode & `10,148.6 tok/s` `4K` Pure Prefill on 2017 Tesla V100 (`Qwen4-35B-A3B-KO VTQ-5.1bpw`)
+## Volta `sm_70` Showcase: `1,002.26 tok/s` on Tesla V100
 
 <p align="center">
   <img src="assets/voltaxceed_qwen4_1000tok_live.gif" alt="VoltaXceed Live 1,000+ tok/s Decode on NVIDIA Tesla V100" width="92%" />
 </p>
 
-- **`volta-doctor` Zero-Flash Clock-Tuned (`6× V100` `4+2` Special Showcase Topology, Within Factory `300 W` SXM2 TDP, Stock VFE Voltage, `ECC DBE = 0`)**: On `6× Tesla V100-SXM2-16GB` (`4× TP-EP-4` Target + `2×` Dual-GPU `DFlash2-B16` Lookahead, `100% ALL-VRAM` experts), **`Qwen4-35B-A3B-KO` ([VTQ-5.1bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw) · [VTQ 1.0](https://github.com/wjsghk7664/VTQ))** reaches **`1,002.26 tok/s`** single-stream (`C = 1` Default `T = 0.0`, `E[τ] = 11.59`, `3/3` consecutive reps `> 1,001 tok/s`, `TTFT = 62.0 ms`), **`886.28 tok/s` EN Code / `872.72 tok/s` KO Structured** in **100% Strict Lossless mode (`--no-relax`, exact `256/256` greedy `sample_token_ids` match vs `--draft 0` target)**, **`804.50 tok/s` KO Structured** in **`T = 0.7` Lossless Sampling**, and **`10,148.6 tok/s` at `4K` (`0.404 s`) · `8,699.7 tok/s` at `16K` · `8,537.0 tok/s` at `32K`** in standalone `vx-prefill --opt-in pf_hi` ([volta-doctor](https://github.com/wjsghk7664/volta-doctor)).
-- **100% Pure Factory Stock on the Same `4+2` / `4+1` Showcase Rig (`300 W` Default TDP, `877.5 MHz` HBM2, `<= 1,530 MHz` Stock SM, Zero Overclock)**: Reaches **`797.67 tok/s`** Default (`4+2`, `E[τ] = 10.52`), **`748.34 tok/s`** (`4+1`) / **`745.71 tok/s`** (`4+2`) in **100% Strict Lossless (`--no-relax`)**, and **`9,297.7 tok/s`** (`4K` `vx-prefill --opt-in pf_hi`, `0.441 s`) — matching the `+23–26%` physical HBM2/SM clock ratio 1:1.
-- **Full 10-Domain Tables, Hardware Disclosure & Step-by-Step Reproduction Recipe**: **[docs/SHOWCASE_QWEN4_1000TOK_V100.md](docs/SHOWCASE_QWEN4_1000TOK_V100.md)**
+Running **`Qwen4-35B-A3B-KO`** ([VTQ-5.1bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw) · [VTQ 1.0](https://github.com/wjsghk7664/VTQ)) on **`6× Tesla V100-SXM2-16GB`** (`4× TP-EP-4` Target + `2×` Dual-GPU `DFlash2-B16` Lookahead, `100% ALL-VRAM`, `ECC DBE = 0`):
+
+- **Clock-Tuned (`volta-doctor`, within factory `300 W` TDP & stock VFE voltage)**:
+  - Single-stream Relaxed (`C=1`, `T=0.0`, `--relax 0.30 --relax-prose 0.10`, pre-`v0.4.2` relaxed profile): **`1,002.26 tok/s`** (`E[τ]=11.59`, `3/3` reps `> 1,001 tok/s`, `TTFT = 62.0 ms`)
+  - **100% Strict Lossless (`v0.4.2` default / `--no-relax`)**: **`886.28 tok/s`** (EN Code) / **`872.72 tok/s`** (KO Struct) — exact `256/256` match vs target
+  - **`T=0.7` Lossless Sampling**: **`804.50 tok/s`** (KO Struct)
+  - **Pure Prefill (`vx-prefill --opt-in pf_hi`)**: **`10,148.6 tok/s`** (`4K`, `0.404 s`) · **`8,699.7`** (`16K`) · **`8,537.0`** (`32K`)
+- **100% Pure Factory Stock (`300 W` TDP, `877.5 MHz` HBM2, `<= 1,530 MHz` SM, zero OC)**:
+  - Relaxed (`4+2`, `--relax 0.30 --relax-prose 0.10`): **`797.67 tok/s`** (`E[τ]=10.52`) · **Strict Lossless (`v0.4.2` default / `--no-relax`)**: **`748.34 tok/s`** (`4+1`) / **`745.71 tok/s`** (`4+2`)
+  - **Pure Prefill (`4K`)**: **`9,297.7 tok/s`** (`0.441 s`)
+- Full 10-domain tables, hardware disclosure, and reproduction steps: **[docs/SHOWCASE_QWEN4_1000TOK_V100.md](docs/SHOWCASE_QWEN4_1000TOK_V100.md)** ([volta-doctor](https://github.com/wjsghk7664/volta-doctor))
 
 ---
 
-### Scope & Requirements
-VoltaXceed is intentionally specialized rather than a general-purpose framework:
-- **GPU**: NVIDIA Volta `sm_70` (`Tesla V100-SXM2 / PCIe 16/32 GB`, `Titan V 12 GB`).
-- **Platform**: Linux `x86_64` (`AVX2`), **CUDA 12.8 / 12.9** (NVIDIA dropped `sm_70` in CUDA 13.x), and the **NVIDIA proprietary kernel driver `< R590`** (`nvidia-open` does not support Volta).
-- **Models**: `Qwen4-35B-A3B` (`40L / 256E`) and `Qwen3.8-Flash-Next` (`48L / 512E`) (`general.architecture == "qwen4exp"`) across **44** weight formats (`1.5–16 bpw`, including GGUF-native **[VTQ 1.0](https://github.com/wjsghk7664/VTQ)** Volta Tensor Quant `VTQ_T2..T5`, calibration-free `FITQ-128`, custom `NL3`/`NL4`, and standard `llama.cpp`-compatible GGUF formats `IQ3_*`..`Q8_0`/`BF16`), plus **`NemoChonk-Nano-95B-A7B-Preview`** (`40L`: `32× GDP + 8× Sparse MQA/DSA`, `3`-stream Wide Residual, `512E` [`top-10`] Latent MoE, Tekken v15, `general.architecture == "mistral5"`), whose routed MoE experts require **VTQ 1.0** (`VTQ_T2..T5`, GGUF types `64..69`) while dense/attention/embedding/LM-head weights support `Q8_0` (`Q8S` when `K % 128 == 0`), `F16`, `BF16`, and `F32` (with sidecar `mistral5_mtp` auto-discovered from GGUF metadata `mistral5.mtp.file` or set via `--drafter <path>` / `--no-drafter`).
-- **Verification & Reproducibility**: GitHub Actions runs host-only builds (`-DVX_CUDA=OFF`, `CTest 11/11`), ASan+UBSan sanitizers, and Volta `sm_70` CUDA 12.9 compile/smoke checks (`-DVX_WERROR=ON`). Physical V100 benchmarks and `vx gpu-kcheck` / `vx-prefill pf-kcheck` results below are directly measured on local V100 hardware using the committed prompt sets in [`benchmarks/prompts/`](benchmarks/prompts/README.md) (`SHA256SUMS.txt`); see [docs/BENCHMARKS.md](docs/BENCHMARKS.md#6-reproducing-benchmarks--verification-gates) to reproduce them on your own V100 rig.
-
-> **NEW — Full Volta `sm_70` Support & Deep Optimization for `Mistral 5` (`NemoChonk-Nano-95B-A7B-Preview`, `mistral5` + `mistral5_mtp`)**: Dedicated Volta `sm_70` engine (`src/mistral5/`) for Mistral 5's `40`-layer hybrid architecture (`32×` Gated Delta Product + `8×` Sparse MQA/DSA, `3`-stream Wide Residual, `512`-expert [`top-10`] Latent MoE across all `7` VTQ 1.0 tiers `2.2–5.1bpw`), featuring **zero-stack Volta `HMMA.884` VTQ/DSA/GDP prefill**, **GPU Top-K Sampler + GPU Grammar Bitmask + Lossless Grammar Jump-Forward (`VX_GRAMMAR_JUMP=1`)**, **Zero-Fence `LL8` Direct-PUSH NVLink2 & 128-bit `uint4` 1-Root Reduce-Broadcast collectives**, **automatic Linux IOMMU-aware PCIe P2P / persistent-pool AVX2+F16C host AllReduce**, **CUDA-Graph MTP KV warmup**, **double-buffered pinned S3 offload metadata**, **Tekken v15 (`tekken-num3`)** UTF-8 tokenizer, and **Mistral v15 `[THINK]` & parallel `[TOOL_CALLS]`** OpenAI/Anthropic/Ollama serving. Verified on `4× V100 NVLink` (`4.2bpw`, `300 W` TDP): **`308.14 tok/s`** Default Relaxed (`EN Struct`, `E[τ]=3.46`), **`256.99 tok/s`** EN Struct / **`252.62 tok/s`** EN Code / **`240.68 tok/s`** EN Guided JSON (**100% lossless `T=0.0`**, `+48.6%` Guided), **`250.39 tok/s`** EN Struct / **`230.41 tok/s`** EN Code / **`228.67 tok/s`** KO Code (**100% lossless `T=0.7`**, `+63–84%`), **`165.85–169.31 tok/s`** RAW, **`5,579.0 / 4,839.3 / 4,640.2 tok/s`** (`4K/16K/32K`, **`+30–39%`**) pure prefill, and **`216.99 tok/s`** Guided / **`210.93 tok/s`** Struct on just **`2× V100 Pure PCIe`** (`2.2bpw`, `100%` VRAM, no NVLink) with `vx gpu-kcheck --mode exact|reproducible` PASS (`bit_diffs = 0` all 3 gates; full tables in [docs/BENCHMARKS.md](docs/BENCHMARKS.md#25-mistral-5-nemochonk-nano-95b-a7b-preview-verified-volta-sm_70-benchmarks)).
->
-> **`v0.3.9` Highlights (Full AmpereXceed Wave 1–4 Backport + Adaptive Variable Relaxed Acceptance, 7-Mode KV `Q4`+QJL / `KvTier::Ram`, HiCache L2/L3 NVMe, Runtime LoRA, Anthropic API & Volta `m8n8k4` Fused `lm_head+argmax`)**: Adds per-request **Adaptive Variable Relaxed Acceptance (`VX_ADAPTIVE_RELAX=1`)** preserving VoltaXceed's default `relax=0.30/0.10` (`--no-relax` disables) while eliminating high-acceptance static-relax slowdowns (`4× V100` stock `EN Struct` `702.7 →` **`732.1 tok/s +4.2%`**, `KO Struct` **`765.6 tok/s`** [`+43.7` vs `v0.3.8`], `EN Prose` `0` false backoffs; `2× V100 120B` `KO Struct 253.2` / `EN Prose 131.6 tok/s +13.1%`), **Lossless Grammar Jump-Forward (`VX_GRAMMAR_JUMP=1`)** (`4× V100` lossless `EN Schema-Guided JSON` **`467.7 tok/s +21.9%`** vs `v0.3.8`, `KO Guided` median **`487.2 tok/s +19.4%`**, `1× V100` **`244.2 tok/s +13.8%`**), **Suffix Decoding 2.0 (`SharedSuffixPool`)** with strict `--no-reuse` privacy (`+15.8 tok/s` lossless `EN Struct`, **`744.4 tok/s`** `KO Struct`), **DFlash2 Low-VRAM Diet + Volta `m8n8k4` Q4** (`1× V100` VRAM experts **`4,285 → 4,761 +11.1%`**, misses `-25.6%`, `EN Prose +6.3%`, TTFT `352 → 304 ms`), **7-Mode KV (`Q4`+1-bit QJL / `K16V8` / `K8V4`) + Lossless `KvTier::Ram` + `VramBudgetPlan` Rung 1–5**, **HiCache L2 RAM + L3 NVMe (`.vxp`)**, **Anthropic `/v1/messages` + Live Hot-Swap `/v1/models/swap` + Runtime GGUF LoRA (`/v1/lora`) + `--ko-en-penalty` + Top-N-Sigma / Lossless XTC**, **Volta `m8n8k4` Fused `lm_head+argmax`**, and **12-TU No-RDC parallel CUDA builds** — all verified on live V100 hardware with `0` prefill regression (`14,506 / 13,718 tok/s` `4K/16K`), `ctest 11/11`, `gpu-kcheck`, `pf-kcheck`, and `vx-spec check 33/33` ([docs/BENCHMARKS.md](docs/BENCHMARKS.md) · [CHANGELOG.md](CHANGELOG.md)).
->
-> **`v0.3.8` Highlights (All-Topology Volta `sm_70` Prefill Wave 1–3 — Up to `+61.6%` Pure-Stock Prefill, `14,531` `pf_hi` / `15,986 tok/s` `32K` `--mode fast` on `4× V100`, `7,818 tok/s` on `120B`)**: Ports a `128×128` XOR-swizzled `HMMA.884` QSA indexer (`pf_idx_c5_gemm_kernel`), register-prefetched 2-stage WY GDN recurrence (`0` stack spill), 2D zero-division `Q8_0` dequantizers + fused `EPI_SILU_DIV4` + `64 MiB` `w_cache` slabs (`512 MiB` margin), 4-stream LPT concurrent `cuBLAS` MoE + 2-stage FLOP-balanced `pipe_gu` overlap + zero-VRAM ping-pong double-buffered MoE (`512 MiB` `w_dn_f16` headroom) + packed 5-slot metadata slab, persistent `TpEpHostStaging` reuse + default-on `VX_PF_LASTDEAD=1` (`Default`/`fast` modes, auto-disabled in `exact`/`lossless`/`reproducible`), VRAM-tiered Volta `ideal_sel` (`960/480/240`), CUDA Graph capture guards, and zero-spill narrow-`M` FP16/F32 dense GEMM kernels (`M <= 16` FP16 & fused `w.alpha+w.beta` `T_F32`). At 100% pure factory stock (`300 W / 877.5 MHz`, zero env overrides), **all 6 canonical topologies × `4K/16K/32K` (18/18 cells)** improve with `100%` identical `next token`: `Qwen4-35B` reaches **`4,247 / 4,721 / 4,451 tok/s`** (`1× PCIe`, `+26.6–38.2%`), **`5,623 / 5,575 / 5,564 tok/s`** (`2× Pure PCIe`, **`+61.6%`** at `4K`), and **`14,531 / 13,756 / 13,525 tok/s`** `pf_hi` (`+16.8–27.4%`) / **`15,082 / 15,986 tok/s`** `--mode fast` (`16K/32K`, `+25.1% / +36.6%`) on `4× NVLink2`; `Qwen3.8-Flash-Next 120B` reaches **`6,702 / 6,534 / 6,178 tok/s`** `pf_hi` (`+9.3–22.7%`) and **`7,818 / 7,639 tok/s`** `--mode fast` (`16K/32K`, `4× NVLink2`, [docs/BENCHMARKS.md](docs/BENCHMARKS.md) · [CHANGELOG.md](CHANGELOG.md)).
->
-> **`v0.3.7` Highlights (Opt-In Pure-Korean Chat `--lang-guard auto-ko-only|force-ko-only` & Verified English-Specialized `EN-DFlash2-B16` Drafters)**: Adds opt-in `--lang-profile ko` (`--lang-guard auto-ko-only|force-ko-only`) for pure-Korean chat/writing users who want zero unwanted English or foreign-script mixing (ignoring chat-template role headers `system`/`user`/`assistant`/`tool` and auto-disarming on English/code prompts without affecting general/coding users), highlights production quality presets prominently across README & docs ([docs/QUALITY_GUIDE.md](docs/QUALITY_GUIDE.md)), and publishes pure-stock (`300 W / 877.5 MHz`) A/B results for English-specialized `DFlash2-B16` drafters (**`806.46 tok/s`** `EN Code` / **`510.36 tok/s`** `+12.0%` `EN Free JSON` on `Qwen4-35B` `4× V100`; **`570.29 tok/s`** `+11.2%` `E[τ] = 13.39` on `Qwen3.8-Flash-Next 120B` `4+1`, [docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
->
-> **`v0.3.6` Highlights (Unified `lossless`/`fast` Presets, Global English/Latin `--lang-profile`, Pure-EN 64K Draft Vocabs & Quality Guides)**: Adds one-flag `--mode lossless` (`F32 KV`, zero lossy kernels, lossless `VTQ`/`FITQ` `dense2` + strict `DFlash2`) and `--mode fast` (`pf_hi + pf_far + pf_lastdead + relax`, lifting `4× V100 NVLink` stock `Qwen4 VTQ-5.1bpw` pure prefill to **`12,052.7 tok/s` at `16K` `+13.2%` / `11,703.8 tok/s` at `32K` `+27.9%`**, or **`14,544 / 13,712 / 13,566 tok/s`** with `--pf-far-topk 2 --route-tau 0.13`, `3/3` identical `next token`), individual per-lever CLI/env overrides (`--route-tau`, `--pf-far-topk`, `--pf-far-near`, `--pf-lastdead`, `--repeat-penalty`, `--dry-multiplier`), hardened `--lang-guard auto` + global **`--lang-profile ko-en|en|latin`** (`--lang-guard auto-en|force-en`), pure-English 64K draft vocabularies (`assets/qwen4_en_vocab64k_ids.txt`, `assets/qwen38fn_en_vocab64k_ids.txt`, **`99.86%`** EN coverage, **`14.4×`** fewer English draft OOVs), and bilingual quality setup guides ([docs/QUALITY_GUIDE.md](docs/QUALITY_GUIDE.md) · [docs/PRECISION_MODES.md](docs/PRECISION_MODES.md) · [CHANGELOG.md](CHANGELOG.md)).
->
-> **`v0.3.5` Highlights (All-Topology Volta Prefill & Decode Roofline Maximization — `12,442 tok/s` Stock `4K` Prefill, `+105%` `120B` `32K` Prefill & `+42%` `1×16GB` `120B` Decode)**: Adds Volta `HMMA.884` multi-query causal FlashAttention-2 (`pos < 2048`), 2-stage column-decoupled parallel WY GDN recurrence, zero-spill 4-way weight-sharing & fused `Gate+Up+SiLU` Direct-`VTQ` `HMMA.884` MoE prefill kernels (`pf_gemm_vtq_t64_4way_gu_silu_kernel` / `pf_gemm_vtq_t64_4way_kernel`, `0` spills across all 6 VTQ tiers) + SMEM-staged coalesced 128B-line VTQ dequantizer (`1.94×` faster, `631 GB/s` HBM2 output), Sequence-Parallel (`SP`) `TP-EP` prefill with INT8/FP16 host & NVLink collectives and idle-VRAM FP16 dense/HC `cuBLAS` weight caching, `PP` `FP16` host-link wire + `8256`-token pass chunking, `chain7`/`chain6` `VR` offload MTP depth unlocking (`E[τ]` `3.98 → 7.97` on `1×16GB` `120B`), GPU/AVX2 `int64` grammar bitmasks (`+25–40%` schema-guided JSON), and 4-stream `16`-peer-CTA `TP-EP` host-mailbox AllReduce — building on `v0.3.4`'s **[VTQ 1.0](https://github.com/wjsghk7664/VTQ)** Direct-`HMMA.884` + AVX2 `int8` runtime, `3-peer` NVLink2 `LL16`, and Dual-GPU `DFlash2-B16` lookahead. See [docs/SHOWCASE_QWEN4_1000TOK_V100.md](docs/SHOWCASE_QWEN4_1000TOK_V100.md), [docs/OPTIMAL_SETUP_GUIDE.md](docs/OPTIMAL_SETUP_GUIDE.md), [docs/BENCHMARKS.md](docs/BENCHMARKS.md), and [CHANGELOG.md](CHANGELOG.md).
-
----
-
-## Standard Pure Factory-Stock (`300 W` SXM2 / `250 W` PCIe, `877.5 MHz` HBM2) Benchmarks — 6 Canonical Topologies
-
-To keep benchmark maintenance clean and reproducible across releases, VoltaXceed maintains **6 canonical pure factory-stock configurations** (`1× V100-16GB PCIe`, `2× V100-16GB Pure PCIe`, and `4× V100-16GB NVLink 2.0` across **`Qwen4-35B-A3B-KO VTQ-5.1bpw`** and **`Qwen3.8-Flash-Next 120B VTQ-3.4bpw`**). Every cell below is **directly measured at 100% factory stock clocks (`877.5 MHz` HBM2, `<= 1,530 MHz` SM, `300 W` default SXM2 TDP, `ECC DBE = 0`)** using Best-of-3 (excluding warmup): decode columns reflect the verified `v0.3.5` 10-domain `sparkDash` (EN) + `sparkDash-KO` (KO) baseline (`--max-tokens 256 --no-think --no-reuse`, parity-verified on `v0.3.8`), and **Pure Prefill `4K / 16K / 32K`** columns are directly re-measured on **`VoltaXceed v0.3.8`** with zero environment overrides.
-
-> **Mode & Prefill Disclosure**: **100% Lossless** uses `--no-relax` (exact target distribution at both `T = 0.0` and `T = 0.7`). **Default (`T = 0.0`)** uses quality-gated **Adaptive Variable Relaxed Acceptance** (`--relax 0.30, prose=0.10`, `VX_ADAPTIVE_RELAX=1`, non-lossless; automatically bypasses to strict `0.0` on high-acceptance domains). **Pure Prefill** is TTFT-separated via standalone `vx-prefill --opt-in pf_hi` (`4K / 16K / 32K`, zero env overrides); with **`--mode fast`**, `4× NVLink 2.0` stock prefill reaches **`14,517.8 / 15,082.1 / 15,985.7 tok/s`** (`Qwen4-35B`) and **`6,764.3 / 7,817.8 / 7,639.3 tok/s`** (`120B Flash-Next`) with `100%` identical `next token`. Full 10-domain breakdowns (including `v0.3.9` Grammar Jump-Forward, Adaptive Relax, and `1× V100` diet A/B gains) and `KL` quality ladders live in **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**.
-
-| Model (`VTQ 1.0` Tier) | V100 Topology (Stock `300 W` / `877.5 MHz`) | Parallelism & Drafter | **100% Lossless `T=0.0`** (`Peak` · `Code` · `E[τ]`) | **100% Lossless `T=0.7`** (`Peak` · `Code`) | **Default `T=0.0`** (`Peak` · `Code`) | **Pure Prefill `4K / 16K / 32K`** (`v0.3.8`, `--opt-in pf_hi`, `tok/s`) |
-| :--- | :--- | :--- | ---: | ---: | ---: | ---: |
-| **`Qwen4-35B-A3B-KO`** (`VTQ-5.1bpw`) | **`1× V100-16GB`** (PCIe + DDR4 Offload) | Single (`VR` `VTQ-Direct` + AVX2 `int8`, `DFlash2-B16`) | **`391.55`** (`Code 291.82`, `E[τ] 7.97`) | **`351.90`** (`Code 229.02`) | **`387.74`** (`Code 288.04`) | **`4,246.9` / `4,720.6` / `4,450.8`** |
-| **`Qwen4-35B-A3B-KO`** (`VTQ-5.1bpw`) | **`2× V100-16GB`** (Pure PCIe, No NVLink) | `TP-EP-2` (`--stage-link host`, `0` miss, `DFlash2-B16`) | **`530.83`** (`Code 529.51`, `E[τ] 9.11`) | **`470.52`** (`Code 389.19`) | **`531.59`** (`Code 531.14`) | **`5,622.7` / `5,574.7` / `5,564.3`** |
-| **`Qwen4-35B-A3B-KO`** (`VTQ-5.1bpw`) | **`4× V100-16GB`** (NVLink 2.0, `64 GB`) | `TP-EP-4` (`0` miss, `DFlash2-B16`) | **`742.02`** (`Code 742.02`, `E[τ] 9.33`) | **`662.74`** (`Code 607.96`) | **`787.69`** (`Code 787.69`) | **`14,530.9` / `13,755.8` / `13,525.0`** |
-| **`Qwen3.8-Flash-Next`** (`120B`, `VTQ-3.4bpw`) | **`1× V100-16GB`** (PCIe + DDR4 Offload) | Single (`VR` `VTQ-Direct` + AVX2 `int8`, `mtp.vxd`) | **`178.02`** (`Code 115.50`, `E[τ] 7.97`) | **`168.15`** (`Code 103.15`) | **`179.38`** (`Code 112.78`) | **`1,147.9` / `1,914.8` / `1,876.5`** |
-| **`Qwen3.8-Flash-Next`** (`120B`, `VTQ-3.4bpw`) | **`2× V100-16GB`** (Pure PCIe, No NVLink) | `PP-2` (`--stage-link host` `VTQ-Direct` + AVX2 `int8`, `mtp.vxd`) | **`271.43`** (`Code 179.42`, `E[τ] 7.15`) | **`248.68`** (`Code 188.55`) | **`257.35`** (`Code 183.73`) | **`1,503.0` / `2,541.3` / `2,755.2`** |
-| **`Qwen3.8-Flash-Next`** (`120B`, `VTQ-3.4bpw`) | **`4× V100-16GB`** (NVLink 2.0, `64 GB`) | `TP-EP-4` (`0` miss, `100%` All-VRAM + `mtp.vxd`) | **`405.07`** (`Code 344.93`, `E[τ] 7.50`) | **`382.58`** (`Code 346.52`) | **`403.31`** (`Code 377.70`) | **`6,702.4` / `6,533.6` / `6,178.0`** |
-
-*(Why `VTQ-3.4bpw` for `Qwen3.8-Flash-Next 120B`? At `55.05 GB` core / `3.50` effective bpw, `VTQ-3.4bpw` is the highest-precision `VTQ 1.0` tier that fits `100%` All-VRAM on `4× 16 GB` [`64 GB`] V100 rigs with `0` expert misses and generous `f16` KV headroom while streaming cleanly over `1×` / `2×` PCIe.)*
-
-### Supported Special & Heterogeneous Volta Topologies
-Beyond the 6 canonical configurations maintained above, `VoltaXceed`'s `--stages auto` planner and 3-tier `VRAM ↔ Pinned RAM ↔ SSD` runtime natively support diverse single-card, mixed-VRAM, odd-GPU, and hybrid Volta layouts (see **[docs/OPTIMAL_SETUP_GUIDE.md](docs/OPTIMAL_SETUP_GUIDE.md)** and **[profiles/volta/README.md](profiles/volta/README.md)** for copy-paste launch flags):
-- **Single-Card Large / Compact Volta**: `1× V100-32GB` (`100%` All-VRAM `Qwen4 VTQ-4.5/5.1bpw` up to `128K` context) and `Titan V 12GB` (`VR` offload or compact `VTQ-2.2bpw`).
-- **Asymmetric Mixed-VRAM PCIe**: `16 + 32 GB` (`48 GB` L1-balanced `PP-2`) and `16 + 16 + 32 GB` (`64 GB` All-VRAM `PP-3`, `0` expert misses on `Qwen3.8-Flash-Next 3.4bpw`).
-- **Odd-Count (`3×`) & Cross-NUMA (`SYS`) Multi-GPU**: `3× V100` **Pure `EP-3`** (`--parallel tp_ep`, replicated dense layers + 3-way sharded routed experts when `16 % 3 != 0`), `2+1` (`2× TP-EP-2` Target + `1×` Dedicated `DFlash2-B16`), and `4×` Cross-NUMA `SYS` PCIe.
-- **`5×` & `6×` Hybrid, Dedicated-Drafter & Multi-Replica Layouts**: `1+4 NVLink Hybrid` (`1×` PCIe `PP` prefix + `4×` NVLink2 `TP-EP-4` suffix, including `Prefix-S3` for `82.7 GB` `5.1bpw` on `80 GB` VRAM), `4+1` (`4×` Target + `1×` Dedicated `DFlash2-B16` / `DMTP-v4`), **`4+2` Dual-Drafter Lookahead** ([1,002.26 tok/s Showcase](docs/SHOWCASE_QWEN4_1000TOK_V100.md)), and Multi-Replica Serving (`2× TP-EP-2` on `4×` GPUs or `2× [TP-EP-2 + DFlash2]` on `6×` GPUs via `--stages "0,1;2,3"`).
-- **3-Tier `VRAM + Pinned RAM + NVMe SSD` (`VRS`)**: Direct `O_DIRECT` + `io_uring` asynchronous SSD expert/PLE streaming (`vx-tier`) when host RAM is smaller than full `Q8_0` / `BF16` (`251 GB`) model weights.
-
-### Mistral 5 (`NemoChonk-Nano-95B-A7B-Preview`, `mistral5` + `mistral5_mtp`) Verified Volta `sm_70` Summary
-Directly measured on Tesla `V100-SXM2-16GB` (`300.00 W` factory TDP, `volta-doctor` `877–1080 MHz` HBM2, `ECC DBE = 0`, Best-of-3 excluding warmup on standard `sparkDash` / `sparkDash-KO`; full 10-domain tables in **[docs/BENCHMARKS.md](docs/BENCHMARKS.md#25-mistral-5-nemochonk-nano-95b-a7b-preview-verified-volta-sm_70-benchmarks)**):
-
-| Topology (`VTQ 1.0` Tier) | Residency & Parallelism | **RAW `T=0.0`** (`tok/s`) | **100% Lossless MTP `T=0.0`** (`Peak` · `Code` · `Guided`) | **100% Lossless MTP `T=0.7`** (`top_k=40, top_p=0.95`) | **Default Relaxed `T=0.0`** (`Peak` · `Code`) | **Pure Prefill `4K / 16K / 32K`** (`vx-prefill`, `tok/s`) |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| **`1× V100-16GB` PCIe** (`4.2bpw`, Quality) | `S3` Offload (`23.3%` VRAM) | `8.49` | `7.85` (`E[τ] 2.33`, `64/64` exact) | — | — | **`546.8`** (`4K`) |
-| **`1× V100-16GB` PCIe** (`2.2bpw`) | `S3` Offload (`45.5%` VRAM) | `20.11` | `17.43` (`E[τ] 2.17`, `en_paris`) | — | — | **`1,162.0`** (`4K`) |
-| **`2× V100-16GB` Pure PCIe** (`4.2bpw`, Quality) | `TP-EP-2` `S3` Offload (`56.0%` VRAM) | `18.92` | `18.79` (`E[τ] 2.33`, `64/64` exact) | — | — | **`1,036.6`** (`4K`) |
-| **`2× V100-16GB` Pure PCIe** (`2.2bpw`) | `TP-EP-2` (`100%` VRAM, `uint4` P2P, `graph=on`) | `133.81` | **`216.99`** (`Struct 210.93`, `Code 206.17`) | **`175.85`** (`Code 159.94`, `E[τ] 3.28`) | **`225.62`** (`Code 189.98`) | **`2,821.6` / `2,637.6` / `2,493.2`** |
-| **`4× V100-16GB` NVLink 2.0** (`4.2bpw`) | `TP-EP-4` (`100%` VRAM, `LL8` NVLink) | `169.31` *(Struct `165.85`)* | **`256.99`** (`Code 252.62`, `Guided 240.68`) | **`250.39`** (`Code 230.41`, `KO Code 228.67`) | **`308.14`** (`Code 280.66`, `E[τ] 3.46`) | **`5,579.0` / `4,839.3` / `4,640.2`** |
-| **`6× V100-16GB`** (`5.1bpw`) | `TP-EP-6` (`100%` VRAM, 1-Root `uint4` RB) | `121.07` *(Struct `120.27`)* | **`149.37`** (`Code 131.25`, `Guided 123.64`) | **`124.26`** (`Struct 124.16`, `Code 116.76`) | **`161.53`** (`Code 152.64`, `E[τ] 3.64`) | **`2,764.5` / `2,652.6` / `2,586.8`** |
-
----
-
-## Optimal Real-World Setup Cheat-Sheet (`sm_70` V100)
-
-Choosing the right codec (`VTQ` vs `FITQ`), parallelism (`TP-EP` vs `PP` vs Multi-Replica), and drafter for your exact V100 rig makes a **`1.3×–2.3×` difference** in real-world throughput:
-
-| V100 Hardware | Best `Qwen4-35B-A3B` Pick | Best `Qwen3.8-Flash-Next` (`120B`) Pick | Key Topology & Parallelism Rule |
-| :--- | :--- | :--- | :--- |
-| **`1× V100-16GB`** *(PCIe/SXM2)* | `qwen4-vtq-5.1bpw` / `qwen4-4.2bpw` (`AVX2 int8` offload) or `qwen4-vtq-2.2bpw` (`0`-miss VRAM) | `flash-vtq-3.4bpw` or `flash-3.4bpw` (`AVX2 int8` offload, `>= 96 GB` RAM) | Both `VTQ` and `FITQ` run 8-wide `AVX2 int8` CPU expert lanes in parallel with PCIe; `4.2bpw` / `2.2bpw` keep more experts in `16 GB` VRAM. |
-| **`1× V100-32GB`** | **`qwen4-vtq-4.5bpw`** (`128K` KV) or **`qwen4-vtq-5.1bpw`** | `flash-vtq-3.4bpw` (`AVX2 int8` offload) | `100%` All-VRAM `VTQ` Direct-`HMMA.884` + co-resident `DFlash2-B16` (`--stages 0 --lang-guard auto`). |
-| **`2× V100-16GB`** *(Pure PCIe **or** NVLink2)* | **`qwen4-vtq-5.1bpw`** (`--stages 0,1 --parallel tp_ep`) | `flash-vtq-3.4bpw` (`PP-2` offload) or `flash-vtq-2.2bpw` (`48 GB`: `16+32G`) | **Even on pure PCIe without NVLink**, run `Qwen4-35B` with **`--stages 0,1 --parallel tp_ep` + `DFlash2-B16`** (much faster than `PP-2`!). |
-| **`4× V100-16GB`** *(64 GB NVLink2)* | **`qwen4-vtq-5.1bpw`** (`C=1`: `TP-EP-4`; `C=8+`: `--stages "0,1;2,3"`) | **`flash-vtq-3.4bpw`** (`55.05 GB` core, `0` miss, `TP-EP-4`) | Stay inside the **`100%` static VRAM cliff** (`3.4bpw` `0`-miss beats `3.7bpw` `98%`-VRAM by `+35%` on `64 GB`). |
-| **`6× V100-16GB`** *(96 GB NVLink2)* | **`qwen4-vtq-5.1bpw`**: **`4+2`** ([1,002.26 tok/s Showcase](docs/SHOWCASE_QWEN4_1000TOK_V100.md)) | **`flash-vtq-5.1bpw`** (`82.7 GB` core, `100%` All-VRAM) | `4× TP-EP-4` Target (`--stages 0,1,2,3 --parallel tp_ep`) + `2×` Dual `DFlash2-B16` (`VX_DFLASH2_DEVICE=4 VX_DFLASH2_DEVICE2=5`). |
-
-- **Full Copy-Paste Templates (`1×..6×` PCIe/NVLink), Acceptance/Temperature Recipes, NUMA Core Rules & `volta-doctor` Clock-Tuning Checklist**: **[docs/OPTIMAL_SETUP_GUIDE.md](docs/OPTIMAL_SETUP_GUIDE.md)**
-
----
-
-## Quickstart
+## Quick Start
 
 ### 1. Build (Linux `x86_64`, CUDA 12.8 / 12.9, GCC 13–14)
+
 ```bash
 cmake -S . -B build-volta -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build-volta -j
 ```
-*(No GPU? Build host-only with `-DVX_CUDA=OFF` to run `ctest`, `vx sim`, `vx inspect`, and `vx plan --cards ...`.)*
 
-### 2. Pick a Companion Quantized Model
-- **Qwen4-35B-A3B (`Hugging Face: karwin7664`, embedded official Dec 7 MTP `e45bb95` + `DFlash2-B16` + community GGUFs)**:
-  - **VTQ 1.0 Volta Tensor Quant (`2.2 → 5.1 bpw`, standalone encoder: [wjsghk7664/VTQ](https://github.com/wjsghk7664/VTQ))**: [VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw), [4.5bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-4.5bpw), [4.2bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-4.2bpw), [3.7bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-3.7bpw), [3.4bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-3.4bpw), [2.8bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-2.8bpw), and [2.2bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-2.2bpw) (`vx pull qwen4-vtq-5.1bpw`).
-  - **Block-16 Speculative Drafters**: [Qwen4-35B-A3B-KO-DFlash2-B16](https://huggingface.co/karwin7664/Qwen4-35B-A3B-KO-DFlash2-B16) (`vx pull qwen4-dflash2-b16`, `790 MB`, recommended), [Qwen4-35B-A3B-KO-DMTP-B16](https://huggingface.co/karwin7664/Qwen4-35B-A3B-KO-DMTP-B16) (`vx pull qwen4-dmtp-b16`), and [Qwen4-35B-A3B-KO-DMTP-v4](https://huggingface.co/karwin7664/Qwen4-35B-A3B-KO-DMTP-v4) (`vx pull qwen4-dmtp-v4`).
-  - **FITQ-128 & Full `Q8_0` Standard GGUF**: [VX-Qwen4-35B-A3B-KO-FITQ-4.2bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-4.2bpw) (`vx pull qwen4-4.2bpw`), [FITQ-4.5bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-4.5bpw), [FITQ-2.2bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-2.2bpw), and [VX-Qwen4-35B-A3B-KO-Q8_0](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-Q8_0) (`38.13 GB` core).
-- **Qwen3.8-Flash-Next (`120B MoE`, `Hugging Face: karwin7664`, bundled `mtp.vxd`)**:
-  - **VTQ 1.0 Volta Tensor Quant (`2.2 → 5.1 bpw`)**: [VX-P6-Uncensored-VTQ-3.4bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-VTQ-3.4bpw) (`vx pull flash-vtq-3.4bpw`, **`55.05 GB` `64 GB` All-VRAM & `1×/2×` PCIe canonical baseline**), [VTQ-5.1bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-VTQ-5.1bpw) (`96 GB`), [VTQ-4.2bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-VTQ-4.2bpw) (`80 GB` `1+4` Hybrid), and [VTQ-2.2bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-VTQ-2.2bpw) (`48 GB` All-VRAM).
-  - **FITQ-128 & Compact `NL3`**: [VX-P6-Uncensored-FITQ-3.4bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-FITQ-3.4bpw) (`vx pull flash-3.4bpw`), [VX-P6-Uncensored-NL3-CNY256](https://huggingface.co/karwin7664/VX-P6-Uncensored-NL3-CNY256) (`55.5 GB`), and [VX-P6-Uncensored-NL3-XXS](https://huggingface.co/karwin7664/VX-P6-Uncensored-NL3-XXS) (`46.5 GB`); full catalog in [docs/MODELS.md](docs/MODELS.md).
+> [!NOTE]
+> No Volta GPU on the build machine? Pass `-DVX_CUDA=OFF` to build host-only tools (`ctest`, `vx sim`, `vx inspect`, `vx plan --cards ...`).
 
-### 3. Pull, Inspect, Chat, or Serve
+### 2. Pull a Pre-Quantized Model & Speculative Drafter
+
 ```bash
-# Pull a curated quantized model (resumable + SHA-256 verified) and inspect public VX_* env vars
+# List curated Hugging Face presets (resumable + SHA-256 verified)
 ./build-volta/vx pull --list
+
+# Qwen4-35B-A3B VTQ 5.1bpw + recommended Block-16 DFlash2 drafter
 ./build-volta/vx pull qwen4-vtq-5.1bpw --dir ./models/qwen4-vtq51 --yes
-./build-volta/vx env
-
-# Check detected V100 GPUs and 3-tier memory plan
-./build-volta/vx probe
-./build-volta/vx plan ./models/qwen4-vtq51/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw-00001-of-00003.gguf --notice
-
-# Interactive terminal chat (strict lossless greedy requires --temperature 0 --no-relax; --lang-guard auto for Qwen4 KO/EN)
-./build-volta/vx chat /path/to/model-00001.gguf --stages auto --lang-guard auto --temperature 0 --no-relax
-
-# OpenAI & Ollama-compatible HTTP server on 127.0.0.1:8080 (with /metrics and streaming tool calls)
-./build-volta/vx serve /path/to/model-00001.gguf --stages auto --lang-guard auto \
-  --temperature 0.6 --top-p 0.90 --top-k 30 --min-p 0.05 --host 127.0.0.1 --port 8080
-
-# [Opt-In] Pure-Korean chat (blocks English & foreign leaks on pure-Korean prompts; auto-disarms on code/EN): --lang-guard auto-ko-only
-# [Opt-In] Global English-only (blocks Hangul/CJK leaks + auto-selects pure-EN 64K draft vocab): --lang-guard auto-en
+./build-volta/vx pull qwen4-dflash2-b16 --dir ./models/qwen4-dflash2-b16 --yes
 ```
 
-> **Output Quality Guide**: To eliminate foreign-script mixing, unwanted English mixing in Korean chat, or garbled/coined words, see **[docs/QUALITY_GUIDE.md](docs/QUALITY_GUIDE.md)** for recommended sampler settings (`--temperature 0.6 --top-p 0.90 --top-k 30 --min-p 0.05`, `repetition_penalty=1.0`, optional `--dry-multiplier 0.6`) and task-matched `--lang-guard` profiles (`auto` / `auto-ko-only` / `force-ko-only` / `auto-en`).
+<details>
+<summary><b>Curated Companion Model &amp; Drafter Catalog (Hugging Face: <code>karwin7664</code>)</b></summary>
+
+- **Qwen4-35B-A3B** *(embedded official Dec 7 MTP `e45bb95` + `DFlash2-B16` + community GGUFs)*:
+  - **VTQ 1.0 (`2.2 → 5.1 bpw`, encoder: [wjsghk7664/VTQ](https://github.com/wjsghk7664/VTQ))**: [5.1bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw), [4.5bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-4.5bpw), [4.2bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-4.2bpw), [3.7bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-3.7bpw), [3.4bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-3.4bpw), [2.8bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-2.8bpw), [2.2bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-2.2bpw)
+  - **Block-16 Drafters**: [DFlash2-B16](https://huggingface.co/karwin7664/Qwen4-35B-A3B-KO-DFlash2-B16) (`790 MB`, `vx pull qwen4-dflash2-b16`, recommended), [DMTP-B16](https://huggingface.co/karwin7664/Qwen4-35B-A3B-KO-DMTP-B16) (`vx pull qwen4-dmtp-b16`), [DMTP-v4](https://huggingface.co/karwin7664/Qwen4-35B-A3B-KO-DMTP-v4) (`vx pull qwen4-dmtp-v4`)
+  - **FITQ-128 & `Q8_0`**: [FITQ-4.2bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-4.2bpw) (`vx pull qwen4-4.2bpw`), [FITQ-4.5bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-4.5bpw), [FITQ-2.2bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-2.2bpw), [Q8_0](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-Q8_0) (`38.13 GB` core)
+- **Qwen3.8-Flash-Next (`120B MoE`, bundled `mtp.vxd`)**:
+  - **VTQ 1.0**: [3.4bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-VTQ-3.4bpw) (`55.05 GB`, `vx pull flash-vtq-3.4bpw`, canonical `64 GB` / `1×` / `2×` baseline), [5.1bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-VTQ-5.1bpw) (`96 GB`), [4.2bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-VTQ-4.2bpw) (`80 GB` `1+4` Hybrid), [2.2bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-VTQ-2.2bpw) (`48 GB`)
+  - **FITQ-128 & `NL3`**: [FITQ-3.4bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-FITQ-3.4bpw) (`vx pull flash-3.4bpw`), [NL3-CNY256](https://huggingface.co/karwin7664/VX-P6-Uncensored-NL3-CNY256) (`55.5 GB`), [NL3-XXS](https://huggingface.co/karwin7664/VX-P6-Uncensored-NL3-XXS) (`46.5 GB`)
+- **Mistral 5 (`NemoChonk-Nano-95B-A7B-Preview`, `mistral5` + `mistral5_mtp`)**:
+  - Routed MoE experts in `VTQ 1.0` (`VTQ_T2..T5`), dense/attention/head in `Q8_0`/`F16`/`BF16`/`F32`; sidecar `mistral5_mtp` auto-discovered via `mistral5.mtp.file`
+- Complete catalog: **[docs/MODELS.md](docs/MODELS.md)**
+
+</details>
+
+### 3. Inspect Hardware, Chat, or Start the HTTP Server
+
+```bash
+# 1. Inspect detected V100 GPUs, public VX_* env vars, and 3-tier memory plan
+./build-volta/vx probe
+./build-volta/vx env
+./build-volta/vx plan ./models/qwen4-vtq51/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw-00001-of-00003.gguf --notice
+
+# 2. Interactive terminal chat (strict lossless greedy)
+./build-volta/vx chat /path/to/model-00001.gguf \
+  --stages auto --lang-guard auto --temperature 0 --no-relax
+
+# 3. OpenAI / Anthropic / Ollama HTTP server on 127.0.0.1:8080 (with /metrics & streaming tool calls)
+./build-volta/vx serve /path/to/model-00001.gguf \
+  --stages auto --lang-guard auto \
+  --temperature 0.6 --top-p 0.90 --top-k 30 --min-p 0.05 \
+  --host 127.0.0.1 --port 8080
+```
+
+> [!TIP]
+> **Output Quality & Language Guard:**
+> - **Pure-Korean chat** *(zero unwanted English/foreign leaks; auto-disarms on code/EN)*: `--lang-guard auto-ko-only`
+> - **Global English-only** *(blocks Hangul/CJK + auto-selects pure-EN 64K draft vocab)*: `--lang-guard auto-en`
+> - Recommended sampler settings (`repetition_penalty=1.0`, optional `--dry-multiplier 0.6`) and client tips: **[docs/QUALITY_GUIDE.md](docs/QUALITY_GUIDE.md)**
+
+---
+
+## Scope & Requirements
+
+VoltaXceed is intentionally specialized for Volta (`sm_70`) rather than a general-purpose framework:
+
+- **GPU**: NVIDIA Volta `sm_70` (`Tesla V100-SXM2 / PCIe 16/32 GB`, `Titan V 12 GB`).
+- **Platform**: Linux `x86_64` (`AVX2`), **CUDA 12.8 / 12.9** *(CUDA 13.x dropped `sm_70`)*, and NVIDIA proprietary driver **`< R590`** *(`nvidia-open` does not support Volta)*.
+- **Supported Architectures**:
+  - **`qwen4exp`**: `Qwen4-35B-A3B` (`40L / 256E`) and `Qwen3.8-Flash-Next` (`48L / 512E`) across **44 weight formats** (`1.5–16 bpw`: `VTQ_T2..T5`, `FITQ-128`, `NL3`/`NL4`, standard GGUF `IQ3_*..Q8_0/BF16`).
+  - **`mistral5`**: `NemoChonk-Nano-95B-A7B-Preview` (`40L`: `32× GDP + 8× Sparse MQA/DSA`, `512E [top-10]` Latent MoE, Tekken v15; `VTQ 1.0` routed experts + `Q8_0`/`F16`/`BF16`/`F32` dense + `mistral5_mtp`).
+- **CI & Reproducibility**: GitHub Actions verifies host builds (`-DVX_CUDA=OFF`, `CTest 12/12`), ASan+UBSan, and `sm_70` CUDA 12.9 compile checks (`-DVX_WERROR=ON`). Physical benchmarks use committed prompts in [`benchmarks/prompts/`](benchmarks/prompts/README.md) (`SHA256SUMS.txt`); see [docs/BENCHMARKS.md](docs/BENCHMARKS.md#6-reproducing-benchmarks--verification-gates).
+
+---
+
+## What's New in `v0.4.4`
+
+- **Default-ON 1-Pass FP16 Tensor-Core S4 Prefill (`pf_hi`)**:
+  - `pf_hi` (`hilo = false`, `KL_mean = 9.87e-3`) is now **ON by default in `--mode default`** across `vx serve`, `vx bench`, `vx chat`, and `vx-prefill`, unlocking full-speed Volta Tensor Core dense + routed MoE prefill out of the box without needing `--opt-in pf_hi`.
+  - Strict modes (`--mode exact`, `--mode lossless`, `--mode reproducible`, `--check-invariance`) and explicit opt-outs (`--disable pf_hi`, `VX_PF_HILO=1`, `VX_PF_HI=0`) continue enforcing exact 2-pass `HiLo` prefill.
+- **Standard `llama.cpp` GGUF Routed MoE cuBLAS Prefill & 120B `w_cache` Fix**:
+  - Extended 4-stream LPT `cublasGemmBatchedEx` MoE prefill (`pipe_gu`, `overlap_dn`, `pingpong`) beyond `VTQ`/`FITQ` to all canonical row-major standard GGUF formats (`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `Q5_1`, `Q5_0`, `Q4_1`, `Q4_0`, `IQ4_XS`, `IQ4_NL`, `F16`, `BF16`, etc.) with dedicated warp-coalesced multi-expert dequantizers (`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_XS`/`Q8_0`/`Q5_1`) and dense `Q5_1`/`Q4_1` cuBLAS support — accelerating standard `120B` GGUFs (`Q5_K+Q5_1`, `Q6_K+Q8_0`) on `4× V100-32GB NVLink`.
+  - Raised `w_cache` row cap (`8192 → 16384`) so `120B` `hc_attn.up` / `hc_ffn.up` (`10240 × 320`) cache cleanly in FP16 ([CHANGELOG.md](CHANGELOG.md)).
+
+<details>
+<summary><b>Previous Release Highlights (<code>v0.4.3</code> · <code>v0.4.2</code> · <code>v0.4.1</code> · <code>v0.4.0</code> · <code>v0.3.9</code> · <code>v0.3.8</code> · <code>v0.3.7</code> · <code>v0.3.6</code> · <code>v0.3.5</code>)</b></summary>
+
+### `v0.4.3` — `4× V100-32GB NVLink` `VX_PF_TPEP_CUBLAS=1` Prefill Hotfix
+- Fixed `cublasSetStream_v2` workspace-reset bug across TP+EP prefill, Mistral 5, and `DFlash2Engine`, added pre-barrier `pf_tpep_cublas_prewarm()` + mid-barrier `no_alloc` guard, fast-abort mapped-host `abort_flag` on NVLink GPU barriers, `x_hi_ext`/`can_hc_f16_io` corruption guards, and model-aware 64K cuBLAS VRAM headroom budgeting.
+
+### `v0.4.2` — 100% Lossless Serve Defaults, Tool/Think Hardening & Fault Isolation
+- Switched `vx serve --mode default` to 100% lossless speculative acceptance (`relax_r=0.0, relax_r_prose=0.0`; opt into `--mode fast` or `--relax`), enforced FP32 KV in `--mode lossless`/`--mode exact` across Qwen4 and Mistral 5, unified thinking/reasoning sync with tool-block `<think>` guards & multi-token speculative budget clamping, isolated recoverable per-request faults, and fixed `KvTier::Ram` overflow, WDDM NVML clamping, and CUDA 13.x `fitq.h`.
+
+### `v0.4.1` — Community Patch Release (`#49/#50/#52/#54/#55/#57/#61/#62`)
+- `auto-ko-only` Qwen reasoning-effort preamble & `<think>` control-tag fixes (`#50`), `4096` All-VRAM PP V-regime prefill chunking (`+20–53%`, `#52`), majority-NUMA shared host mailboxes & `HostL3Reducer` locality (`#54`), multi-GPU `vx-prefill --logits-out`/`--kl-ref` (`#57`), `PfHyperI8sBlk128` wire format (`#55`), public `--mode exact` certification criteria (`#61`), and the release-indexed [Community Benchmarks](docs/COMMUNITY_BENCHMARKS.md) (`#49`, `#62`).
+
+### `v0.4.0` — Native Volta `Mistral 5` (`NemoChonk-Nano-95B-A7B-Preview`) & Asymmetric Hybrid `TP(N)+EP(N+K)`
+- **Dedicated 6-TU Modular `src/mistral5/` Engine**: `40L` hybrid (`32× GDP + 8× Sparse MQA/DSA`, `3`-stream Wide Residual, `512E` Latent MoE on `VTQ 1.0`), `R_BLK=8` register-diet GEMV/LM-head, zero-stack `HMMA.884` VTQ/DSA/GDP prefill, **Tekken v15 (`tekken-num3`)**, and `[THINK]` / parallel `[TOOL_CALLS]` serving.
+- **Multi-Slot (`wb=1..4`) 1-Graph GPU-Fused `MtpChain + Verify`**: Mapped pinned-host `token_embd` (`0 B` VRAM), coalesced `MtpWarmupVerIdx` CUDA Graph warmup, batched 24 B `LL8` argmax bridge, `DFlash2` `SlotSnapshot`, and `/v1/status` (`engine_detail`).
+- **Generalized Asymmetric `TP(N)-NVLink + EP(N+K)-Asym` + `LL128_BF16`**: Keeps all 40 Mixer+Dense layers on the pure `N× NVLink` clique (`LL128_BF16` on `4× NVLink`) while `K` PCIe GPUs run parallel Routed-MoE via Direct-PUSH rings & 2-slice async P2P prefill (`6× V100` `4+2` `5.1bpw`: **`5,200.1 / 4,794.9 / 4,567.1 tok/s`** prefill [`1.97×` vs `TP-EP-6`], **`267.79 tok/s`** lossless, **`449.78 tok/s`** `C=4` adaptive relax, `+2.34 GB`/card KV headroom).
+- **True `S3` CPU+GPU Hybrid Offload**: `60`-thread NUMA-interleaved AVX2+FMA `int8` VTQ CPU MoE (`T=5..32` multi-cell tiles) overlapped with GPU VRAM hits + async LFU/LRU dynamic cache + VRAM-resident MTP CUDA Graph (`1× PCIe`: **`101.85 tok/s`** lossless `11.6×`↑, **`1,639.4 tok/s`** `4K` prefill; `2× PCIe`: **`163.86 tok/s`** lossless `7.4×`↑). Passed `gpu-kcheck` (`bit_diffs=0`) and `C=4` `--check-invariance` (`0` mismatches).
+
+### `v0.3.9` — Wave 1–4 Backport, Adaptive Relax, 7-Mode KV, HiCache & Runtime LoRA
+- **Adaptive Variable Relaxed Acceptance (`VX_ADAPTIVE_RELAX=1`)**: Eliminates high-acceptance static-relax overhead (`4× V100` `EN Struct` **`732.1 tok/s`**, `KO Struct` **`765.6 tok/s`**, `EN Prose` `0` false backoffs; `2× V100 120B` `EN Prose` **`131.6 tok/s +13.1%`**).
+- **Lossless Grammar Jump-Forward (`VX_GRAMMAR_JUMP=1`) & Suffix 2.0**: `4× V100` lossless `EN Guided JSON` **`467.7 tok/s (+21.9%)`**, `KO Guided` **`487.2 tok/s (+19.4%)`**; `SharedSuffixPool` with `--no-reuse` privacy (`KO Struct` **`744.4 tok/s`**).
+- **Low-VRAM Diet, 7-Mode KV, HiCache & APIs**: `DFlash2` Volta `m8n8k4` Q4 (`1× V100` VRAM experts `+11.1%`, misses `-25.6%`), `Q4`+1-bit QJL / `K16V8` / `K8V4` + `KvTier::Ram`, HiCache L2 RAM + L3 NVMe (`.vxp`), Anthropic `/v1/messages`, live `/v1/models/swap`, runtime GGUF LoRA (`/v1/lora`), `--ko-en-penalty`, Top-N-Sigma / XTC, Volta `m8n8k4` fused `lm_head+argmax`, and 12-TU No-RDC builds.
+
+### `v0.3.8` — All-Topology Volta Prefill Wave 1–3 (Up to `+61.6%` Pure-Stock)
+- `128×128` XOR-swizzled `HMMA.884` QSA indexer, 2-stage zero-spill WY GDN, 2D zero-division `Q8_0` dequant + `EPI_SILU_DIV4`, 4-stream LPT concurrent `cuBLAS` MoE + ping-pong double-buffered MoE, persistent `TpEpHostStaging`, and default-on `VX_PF_LASTDEAD=1` (auto-disabled in strict modes).
+- All 18/18 canonical stock cells improved with `100%` identical `next token`: `Qwen4-35B` `4× NVLink2` **`14,531 / 13,756 / 13,525 tok/s`** `pf_hi` (**`15,082 / 15,986 tok/s`** `--mode fast`), `2× PCIe` **`+61.6%`** at `4K`, `120B` **`7,818 / 7,639 tok/s`** `--mode fast`.
+
+### `v0.3.7` / `v0.3.6` / `v0.3.5` — Language Profiles, Precision Presets & VTQ Direct-HMMA Roofline
+- **`v0.3.7`**: Opt-in `--lang-profile ko` (`auto-ko-only` / `force-ko-only`) and pure-stock A/B benchmarks for EN-specialized `DFlash2-B16` (`Qwen4-35B` **`806.46 tok/s`** EN Code; `120B` `4+1` **`570.29 tok/s`**).
+- **`v0.3.6`**: Unified `--mode lossless` / `--mode fast`, per-lever flags (`--route-tau`, `--pf-far-topk`, `--dry-multiplier`), global `--lang-profile ko-en|en|latin`, and pure-EN 64K draft vocabs (`99.86%` EN coverage, `14.4×` fewer OOVs).
+- **`v0.3.5`**: Volta `HMMA.884` causal FlashAttention-2, zero-spill 4-way fused `Gate+Up+SiLU` Direct-`VTQ` MoE prefill, SMEM-staged 128B VTQ dequantizer (`631 GB/s`), Sequence-Parallel `TP-EP` prefill, `chain7`/`chain6` VR MTP (`1× 16GB` `120B` `E[τ]` `3.98 → 7.97`), and GPU/AVX2 `int64` grammar bitmasks.
+
+</details>
+
+---
+
+## Standard Pure Factory-Stock Benchmarks
+
+All results below are **directly measured at 100% factory stock clocks** (`877.5 MHz` HBM2, `<= 1,530 MHz` SM, `300 W` SXM2 / `250 W` PCIe TDP, `ECC DBE = 0`, Best-of-3 excluding warmup, zero env overrides) on the `sparkDash` (EN) + `sparkDash-KO` suites.
+
+- **Mode Disclosure**: Starting in `v0.4.2`, `vx serve` and `vx bench` default to **100% lossless** speculative acceptance (`relax_r=0.0`); the historical `Fast T=0.0` / `Relaxed T=0.0` columns below reflect the pre-`v0.4.2` adaptive relax profile (`--relax 0.30 --relax-prose 0.10`).
+- **Pure Prefill**: Measured TTFT-separated via `vx-prefill` with `pf_hi` (default-on starting in `v0.4.4`; historical `v0.3.8` numbers measured with `--opt-in pf_hi`). With `--mode fast`, `4× NVLink 2.0` reaches **`14,517.8 / 15,082.1 / 15,985.7 tok/s`** (`Qwen4-35B`) and **`6,764.3 / 7,817.8 / 7,639.3 tok/s`** (`120B`).
+- Full 10-domain tables, `v0.3.9` A/B gains, and `KL` 95% CIs: **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**
+
+### 1. Six Canonical `qwen4exp` Topologies (`Qwen4-35B` & `Qwen3.8-Flash-Next 120B`)
+
+| Model (`VTQ 1.0`) | V100 Topology (Stock) | Parallelism & Drafter | **Lossless `T=0.0`** (`Peak` · `Code` · `E[τ]`) | **Lossless `T=0.7`** (`Peak` · `Code`) | **Fast `T=0.0`** (`Peak` · `Code`) | **Pure Prefill `4K / 16K / 32K`** (`tok/s`) |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: |
+| **`Qwen4-35B`** (`5.1bpw`) | **`1× V100-16GB`** (PCIe + RAM) | Single `VR` + AVX2 `i8`, `DFlash2` | **`391.55`** (`291.82`, `7.97`) | **`351.90`** (`229.02`) | **`387.74`** (`288.04`) | **`4,246.9` / `4,720.6` / `4,450.8`** |
+| **`Qwen4-35B`** (`5.1bpw`) | **`2× V100-16GB`** (Pure PCIe) | `TP-EP-2` (`host`, `0` miss, `DFlash2`) | **`530.83`** (`529.51`, `9.11`) | **`470.52`** (`389.19`) | **`531.59`** (`531.14`) | **`5,622.7` / `5,574.7` / `5,564.3`** |
+| **`Qwen4-35B`** (`5.1bpw`) | **`4× V100-16GB`** (NVLink 2.0) | `TP-EP-4` (`0` miss, `DFlash2`) | **`742.02`** (`742.02`, `9.33`) | **`662.74`** (`607.96`) | **`787.69`** (`787.69`) | **`14,530.9` / `13,755.8` / `13,525.0`** |
+| **`Flash-Next 120B`** (`3.4bpw`) | **`1× V100-16GB`** (PCIe + RAM) | Single `VR` + AVX2 `i8`, `mtp.vxd` | **`178.02`** (`115.50`, `7.97`) | **`168.15`** (`103.15`) | **`179.38`** (`112.78`) | **`1,147.9` / `1,914.8` / `1,876.5`** |
+| **`Flash-Next 120B`** (`3.4bpw`) | **`2× V100-16GB`** (Pure PCIe) | `PP-2` (`host` + AVX2 `i8`, `mtp.vxd`) | **`271.43`** (`179.42`, `7.15`) | **`248.68`** (`188.55`) | **`257.35`** (`183.73`) | **`1,503.0` / `2,541.3` / `2,755.2`** |
+| **`Flash-Next 120B`** (`3.4bpw`) | **`4× V100-16GB`** (NVLink 2.0) | `TP-EP-4` (`0` miss, `mtp.vxd`) | **`405.07`** (`344.93`, `7.50`) | **`382.58`** (`346.52`) | **`403.31`** (`377.70`) | **`6,702.4` / `6,533.6` / `6,178.0`** |
+
+> *Why `VTQ-3.4bpw` for `120B`? At `55.05 GB` core (`3.50` effective bpw), it is the highest-precision `VTQ 1.0` tier that fits `100%` All-VRAM on `4× 16 GB` (`64 GB`) V100 rigs with `0` misses and generous `f16` KV headroom.*
+
+### 2. Mistral 5 (`NemoChonk-Nano-95B-A7B-Preview`, `mistral5` + `mistral5_mtp`) Pure-Stock Summary
+
+Directly measured on stock `V100-SXM2-16GB` (`300 W` TDP, `877.5 MHz` HBM2, `ECC DBE = 0`, 6 non-JSON domains of `sparkDash` / `sparkDash-KO`; full tables in **[docs/BENCHMARKS.md](docs/BENCHMARKS.md#25-mistral-5-nemochonk-nano-95b-a7b-preview-verified-pure-stock-volta-sm_70-benchmarks)**):
+
+| Topology (`VTQ 1.0`) | Residency & Parallelism | **RAW `T=0.0`** | **Lossless MTP `T=0.0`** (`Peak` · `Code` · `E[τ]`) | **Lossless MTP `T=0.7`** (`Peak` · `Code`) | **Relaxed `T=0.0`** (`Peak` · `Code`) | **Pure Prefill `4K / 16K / 32K`** (`tok/s`) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| **`1× V100-16GB`** (`4.2bpw`) | `S3` (`21.1–23.2%` VRAM + AVX2 `i8` + MTP Graph) | `74.81` | **`101.85`** (`78.15`, `2.91`) | **`98.12`** (`66.77`) | **`117.27`** (`90.29`) | **`1,639.4` / `1,542.2` / `1,449.9`** |
+| **`2× V100-16GB`** (`4.2bpw`, PCIe) | `TP-EP-2` `S3` (`52.4–55.8%` VRAM + `LL8_BF16`) | `105.93` | **`163.86`** (`144.57`, `2.97`) | **`134.64`** (`119.96`) | **`164.23`** (`155.65`) | **`2,181.7` / `1,969.3` / `1,847.2`** |
+| **`4× V100-16GB`** (`4.2bpw`, NVL2) | `TP-EP-4` (`100%` VRAM, `LL128_BF16`) | `156.67` | **`263.95`** (`263.95`, `3.01`) | **`215.67`** (`215.31`) | **`305.79`** (`278.74`) | **`5,069.0` / `4,695.6` / `4,412.1`** |
+| **`5× Hybrid`** (`5.1bpw`, `1+4`) | `TP4-NVL + EP5-Asym` (`100%` VRAM, `112E` aux) | `152.99` | **`260.94`** (`256.39`, `2.98`) | **`223.02`** (`211.83`) | **`312.96`** (`282.91`) | **`5,031.1` / `4,679.3` / `4,464.4`** |
+| **`6× Hybrid`** (`5.1bpw`, `2+4`) | `TP4-NVL + EP6-Asym` (`100%` VRAM, `192E` aux) | `144.36` | **`267.79`** (`247.55`, `3.04`) | **`216.04`** (`188.34`) | **`302.80`** (`281.01`) | **`5,200.1` / `4,794.9` / `4,567.1`** |
+| **`6× Hybrid`** (`4.2bpw`, `2+4`) | `TP4-NVL + EP6-Asym` (`100%` VRAM, `192E` aux) | — | **`259.96`** (`259.96`, `2.99`) | — | **`301.44`** (`278.97`) | **`5,242.3` / `4,827.3` / `4,602.9`** |
+
+<details>
+<summary><b>Supported Special &amp; Heterogeneous Volta Topologies (<code>32GB</code>, Mixed VRAM, <code>3×</code>, <code>5×/6×</code>, <code>VRS</code> SSD)</b></summary>
+
+- **Single-Card Large / Compact**: `1× V100-32GB` (`100%` All-VRAM `Qwen4 VTQ-4.5/5.1bpw` up to `128K` ctx) and `Titan V 12GB` (`VR` offload or `VTQ-2.2bpw`).
+- **Asymmetric Mixed-VRAM PCIe**: `16 + 32 GB` (`48 GB` `PP-2`) and `16 + 16 + 32 GB` (`64 GB` All-VRAM `PP-3`, `0` misses on `120B 3.4bpw`).
+- **Odd-Count (`3×`) & Cross-NUMA (`SYS`)**: `3× V100` Pure `EP-3` (`--parallel tp_ep`), `2+1` (`TP-EP-2` + dedicated `DFlash2-B16`), and `4×` Cross-NUMA PCIe.
+- **`5×` / `6×` Hybrid & Multi-Replica**: `1+4 NVLink Hybrid` (including `Prefix-S3` for `82.7 GB` `5.1bpw` on `80 GB`), `4+1` / `4+2` Dual-Drafter Lookahead, and Multi-Replica (`--stages "0,1;2,3"`).
+- **3-Tier `VRAM + RAM + NVMe SSD` (`VRS`)**: Direct `O_DIRECT` + `io_uring` async SSD streaming (`vx-tier`) for `Q8_0` / `BF16` (`251 GB`) when host RAM is limited.
+- **Community Profiles**: Indexed by release in **[docs/COMMUNITY_BENCHMARKS.md](docs/COMMUNITY_BENCHMARKS.md)** (copy-paste flags in **[docs/OPTIMAL_SETUP_GUIDE.md](docs/OPTIMAL_SETUP_GUIDE.md)** & **[profiles/volta/README.md](profiles/volta/README.md)**).
+
+</details>
+
+---
+
+## Optimal Setup Cheat-Sheet (`sm_70` V100)
+
+Matching codec (`VTQ` vs `FITQ`), parallelism, and drafter to your V100 rig yields a **`1.3×–2.3×`** speedup:
+
+| V100 Hardware | Best `Qwen4-35B` Pick | Best `Flash-Next 120B` Pick | Key Topology Rule |
+| :--- | :--- | :--- | :--- |
+| **`1× V100-16GB`** | `qwen4-vtq-5.1bpw` / `qwen4-4.2bpw` *(or `vtq-2.2bpw` 0-miss)* | `flash-vtq-3.4bpw` (`>= 96 GB` RAM) | `AVX2 int8` CPU lane runs in parallel with PCIe; `4.2/2.2bpw` raise VRAM hit rate. |
+| **`1× V100-32GB`** | **`qwen4-vtq-4.5bpw`** (`128K` KV) or **`5.1bpw`** | `flash-vtq-3.4bpw` (`VR` offload) | `100%` All-VRAM `VTQ` Direct-`HMMA.884` + co-resident `DFlash2-B16`. |
+| **`2× V100-16GB`** *(PCIe or NVL2)* | **`qwen4-vtq-5.1bpw`** (`--stages 0,1 --parallel tp_ep`) | `flash-vtq-3.4bpw` (`PP-2`) | **Even on pure PCIe**, `TP-EP-2 + DFlash2-B16` is much faster than `PP-2` for Qwen4! |
+| **`4× V100-16GB`** *(64 GB NVL2)* | **`qwen4-vtq-5.1bpw`** (`C=1`: `TP-4`; `C=8+`: `0,1;2,3`) | **`flash-vtq-3.4bpw`** (`0` miss, `TP-4`) | Stay inside the `100%` VRAM cliff (`3.4bpw` `0`-miss beats `3.7bpw` `98%`-VRAM by `+35%`). |
+| **`6× V100-16GB`** *(96 GB NVL2)* | **`qwen4-vtq-5.1bpw`**: **`4+2`** ([1,002 tok/s](docs/SHOWCASE_QWEN4_1000TOK_V100.md)) | **`flash-vtq-5.1bpw`** (`100%` All-VRAM) | `4× TP-EP-4` (`0,1,2,3`) + `2×` Dual `DFlash2-B16` (`VX_DFLASH2_DEVICE=4`, `DEVICE2=5`). |
+
+- Copy-paste launch templates (`1×..6×`), NUMA core rules, and `volta-doctor` clock checklist: **[docs/OPTIMAL_SETUP_GUIDE.md](docs/OPTIMAL_SETUP_GUIDE.md)**
 
 ---
 
 ## Documentation Map
 
 | Document | Contents |
-|---|---|
-| **[docs/SHOWCASE_QWEN4_1000TOK_V100.md](docs/SHOWCASE_QWEN4_1000TOK_V100.md)** | `6× V100` (`4+2`) `VTQ-5.1bpw` `1,002.26 tok/s` single-stream (`886.28` strict lossless, `804.50` `T=0.7` lossless) & `10,148.6 tok/s` `4K` pure prefill showcase + `300 W` factory-stock baseline + reproduction |
-| **[docs/OPTIMAL_SETUP_GUIDE.md](docs/OPTIMAL_SETUP_GUIDE.md)** | Real-world V100 optimal combination guide (`1×–6×` PCIe & NVLink matrices, `VTQ` vs `FITQ`, `TP-EP-2` vs `PP-2`, `4+2` vs Dual-Replica, sampling recipes & system tuning) |
-| **[docs/QUALITY_GUIDE.md](docs/QUALITY_GUIDE.md)** | Output quality setup guide: preventing foreign-script mixing (CJK/Kana/Cyrillic/Vietnamese) and coined/garbled words (`--lang-guard`, `min_p`/`top_k`/`dry_multiplier`, BPW tiers & client settings) |
-| **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** | Maintained 6-configuration pure-stock (`300 W` / `877.5 MHz`) `VTQ 1.0` full 10-domain & `4K/16K/32K` prefill benchmarks, supported special topologies, large-sample `KL` 95% CIs, and reproduction gates |
+| :--- | :--- |
+| **[docs/SHOWCASE_QWEN4_1000TOK_V100.md](docs/SHOWCASE_QWEN4_1000TOK_V100.md)** | `6× V100` (`4+2`) `1,002.26 tok/s` decode & `10,148.6 tok/s` `4K` prefill showcase + stock baseline & recipe |
+| **[docs/OPTIMAL_SETUP_GUIDE.md](docs/OPTIMAL_SETUP_GUIDE.md)** | Real-world `1×–6×` PCIe/NVLink setup matrices, `VTQ` vs `FITQ`, sampling recipes, and system tuning |
+| **[docs/QUALITY_GUIDE.md](docs/QUALITY_GUIDE.md)** | Eliminating foreign-script leaks & coined words (`--lang-guard`, `min_p`/`top_k`/`dry_multiplier`, BPW tiers) |
+| **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** | Full 6-topology 10-domain & `4K/16K/32K` prefill tables, Mistral 5 tables, `KL` 95% CIs, reproduction gates |
+| **[docs/COMMUNITY_BENCHMARKS.md](docs/COMMUNITY_BENCHMARKS.md)** | Community hardware profiles (`V100-32GB`, `Titan V`, dual-socket NUMA) by release + submission guide |
 | **[benchmarks/prompts/README.md](benchmarks/prompts/README.md)** | Committed `.tok` / `.json` benchmark prompt suites, `SHA256SUMS.txt`, and `gen_long_ctx.py` |
-| **[docs/MODELS.md](docs/MODELS.md)** | Complete Qwen3.8-Flash-Next & Qwen4-35B-A3B model/drafter catalog (`VTQ`, `FITQ`, `NL3`, `NL4`, `T4..Q8_0`, `@embedded`, `mtp.vxd`, `DFlash2-B16`, `DMTP`), 3-tier memory, and `vx fetch-mtp` |
-| **[docs/PRECISION_MODES.md](docs/PRECISION_MODES.md)** | `--mode default|reproducible|exact`, Strict vs Relax acceptance rules, default-on vs opt-in lossy items with measured `sm_70` KL, and certified exact kernel coverage |
-| **[docs/CLI_AND_ENV.md](docs/CLI_AND_ENV.md)** | Full build instructions, CLI command reference, `--lang-guard`, HTTP loopback security, key flags, and all 75 supported public `VX_*` environment variables |
-| **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Internal engine design, 3-tier moving market, Volta `sm_70` kernel architecture, directory map, and candid codebase scale / modularization roadmap |
-| **[CHANGELOG.md](CHANGELOG.md)** · **[SECURITY.md](SECURITY.md)** · **[CONTRIBUTING.md](CONTRIBUTING.md)** | Release history (`v0.3.8`), security policy, and contributor guidelines |
+| **[docs/MODELS.md](docs/MODELS.md)** | Complete Qwen4, Flash-Next, and Mistral 5 model/drafter catalog, 3-tier regimes, and `vx fetch-mtp` |
+| **[docs/PRECISION_MODES.md](docs/PRECISION_MODES.md)** | `--mode default\|reproducible\|exact\|lossless\|fast`, strict vs relax rules, and `sm_70` KL disclosures |
+| **[docs/CLI_AND_ENV.md](docs/CLI_AND_ENV.md)** | Detailed build guide, CLI reference, HTTP loopback security, and all 119 public `VX_*` env vars |
+| **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Internal engine design, 3-tier moving market, Volta `sm_70` kernels, and codebase roadmap |
+| **[CHANGELOG.md](CHANGELOG.md)** · **[SECURITY.md](SECURITY.md)** · **[CONTRIBUTING.md](CONTRIBUTING.md)** | Release history (`v0.4.2`), security policy, and contributor guidelines |
+
+---
 
 ## License
-MIT — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Companion models on Hugging Face follow each upstream model's license (with the full `LICENSE` text included in every repo): **Qwen4-35B-A3B** derivatives are released under **Apache-2.0**, and **Qwen3.8-Flash-Next** derivatives are released under the **Qwen Community License 1.0**.
+
+MIT — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Companion Hugging Face models follow each upstream license (`LICENSE` bundled in every repo): **Qwen4-35B-A3B** derivatives are **Apache-2.0**, and **Qwen3.8-Flash-Next** derivatives are **Qwen Community License 1.0**.

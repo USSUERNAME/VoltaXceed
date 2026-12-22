@@ -516,7 +516,7 @@ inline bool parse_d2_config_json(const std::string& model_dir, D2Config& out) {
         }
         if (h.str == "attn_mix" || h.str == "mixed") {
           cand_val = true;
-        } else if (h.str == "hc4_mean" || h.str == "hc4" || h.str == "post_layer") {
+        } else if (h.str == "hc4_mean" || h.str == "hc4" || h.str == "post_layer" || h.str == "wide_res_readout") {
           cand_val = false;
         } else {
           throw std::runtime_error("dflash2: unsupported " + h.key + " '" + h.str + "' in " + cfg_path);
@@ -537,9 +537,14 @@ inline bool parse_d2_config_json(const std::string& model_dir, D2Config& out) {
     out.has_tap_attn_mix = false;
     out.tap_attn_mix = (out.H == 2048);
   }
-  if (!has_tids && out.H == 2048) {
-    // Qwen4-35B-A3B (40 layers, H=2048) DMTP-v3 default tap anchors before +1 attn_mix offset -> {20,24,28,32,36}.
-    out.tap_layers = {19, 23, 27, 31, 35};
+  if (!has_tids) {
+    if (out.H == 2048) {
+      // Qwen4-35B-A3B (40 layers, H=2048) DMTP-v3 default tap anchors before +1 attn_mix offset -> {20,24,28,32,36}.
+      out.tap_layers = {19, 23, 27, 31, 35};
+    } else if (out.H == 3072) {
+      // Mistral 5 / NemoChonk-Nano-95B (40 layers, H=3072) default wide_res_readout tap anchors (all < 39).
+      out.tap_layers = {4, 12, 20, 28, 36};
+    }
   }
   out.loaded_from_file = true;
   return true;
@@ -572,6 +577,7 @@ struct CublasApi {
   Status (*destroy_fn)(Handle) = nullptr;
   Status (*set_stream_fn)(Handle, cudaStream_t) = nullptr;
   Status (*set_math_fn)(Handle, int) = nullptr;
+  Status (*set_ws_fn)(Handle, void*, size_t) = nullptr;
   Status (*gemm_ex_fn)(Handle, int, int, int, int, int, const void*,
                        const void*, int, int, const void*, int, int,
                        const void*, void*, int, int, int, int) = nullptr;
@@ -591,6 +597,7 @@ struct CublasApi {
     destroy_fn = reinterpret_cast<decltype(destroy_fn)>(sym("cublasDestroy_v2"));
     set_stream_fn = reinterpret_cast<decltype(set_stream_fn)>(sym("cublasSetStream_v2"));
     set_math_fn = reinterpret_cast<decltype(set_math_fn)>(sym("cublasSetMathMode"));
+    set_ws_fn = reinterpret_cast<decltype(set_ws_fn)>(sym("cublasSetWorkspace_v2"));
     gemm_ex_fn = reinterpret_cast<decltype(gemm_ex_fn)>(sym("cublasGemmEx"));
     if (!create_fn || !destroy_fn || !set_stream_fn || !gemm_ex_fn) {
       unload();
@@ -618,6 +625,7 @@ struct CublasApi {
     destroy_fn = nullptr;
     set_stream_fn = nullptr;
     set_math_fn = nullptr;
+    set_ws_fn = nullptr;
     gemm_ex_fn = nullptr;
   }
   ~CublasApi() { unload(); }
@@ -1276,8 +1284,9 @@ __global__ void d2_qkv_prep_f16_batch_kernel(const __half* __restrict__ qkv_f16,
   }
 }
 
-// Multi-slot Batched Sliding-Window GQA Attention (4 Q-heads per CTA; works for both 32Q/8KV and 16Q/2KV):
-// Grid = dim3(B, q_heads / 4, n_batch) so all B tokens of (b, qgrp) share V100 L2 cache!
+// Multi-slot Batched Sliding-Window GQA Attention (GQA_GRP in {3, 4} Q-heads per CTA; works for 32Q/8KV, 24Q/8KV, 16Q/2KV):
+// Grid = dim3(B, q_heads / GQA_GRP, n_batch) so all B tokens of (b, qgrp) share V100 L2 cache!
+template <int GQA_GRP = 4>
 __global__ void d2_gqa_attn_batch_kernel(const __half* __restrict__ q_all,        // [n_batch * B, q_heads, 128]
                                          const __half* __restrict__ k_cache_pool, // [kv_slots, max_ctx, kv_heads, 128]
                                          const __half* __restrict__ v_cache_pool, // [kv_slots, max_ctx, kv_heads, 128]
@@ -1288,22 +1297,23 @@ __global__ void d2_gqa_attn_batch_kernel(const __half* __restrict__ q_all,      
                                          int B, int q_heads, int kv_heads, int sliding_window,
                                          __half* __restrict__ out_all,
                                          int kv_ring_mask = 0) {          // [n_batch * B, q_heads, 128]
-  __shared__ float s_q[4][128];
+  static_assert(GQA_GRP == 3 || GQA_GRP == 4, "GQA_GRP must be 3 or 4");
+  __shared__ float s_q[GQA_GRP][128];
   __shared__ float s_m[8];
   __shared__ float s_l[8];
   __shared__ float s_o[8][128];
 
   const int t = static_cast<int>(blockIdx.x);    // 0..B-1
-  const int qgrp = static_cast<int>(blockIdx.y); // 0..(q_heads/4)-1
+  const int qgrp = static_cast<int>(blockIdx.y); // 0..(q_heads/GQA_GRP)-1
   const int b = static_cast<int>(blockIdx.z);    // 0..n_batch-1
   const int tid = static_cast<int>(threadIdx.x); // 0..255
   const int lane = tid & 31;
   const int warp = tid >> 5;
-  const int n_qgrp = q_heads >> 2;
+  const int n_qgrp = q_heads / GQA_GRP;
   if (t >= B || qgrp >= n_qgrp || b >= ctrl->n_batch) return;
 
   const int gqa_ratio = q_heads / kv_heads;
-  const int hq_base = qgrp * 4;
+  const int hq_base = qgrp * GQA_GRP;
   const int hkv = hq_base / gqa_ratio;
 
   const int row = b * B + t;
@@ -1316,7 +1326,7 @@ __global__ void d2_gqa_attn_batch_kernel(const __half* __restrict__ q_all,      
   const __half* v_noise_b = v_noise + static_cast<int64_t>(b * B) * kv_heads * 128;
 
 #pragma unroll
-  for (int idx = tid; idx < 512; idx += 256) {
+  for (int idx = tid; idx < GQA_GRP * 128; idx += 256) {
     const int g = idx >> 7;
     const int d = idx & 127;
     s_q[g][d] = __half2float(q_all[(static_cast<int64_t>(row) * q_heads + hq_base + g) * 128 + d]);
@@ -1331,12 +1341,12 @@ __global__ void d2_gqa_attn_batch_kernel(const __half* __restrict__ q_all,      
 
   const float scale = 0.08838834764831845f;
   const int c4 = lane * 4;
-  float qv[4][4];
-  float ov[4][4];
-  float mi[4];
-  float li[4];
+  float qv[GQA_GRP][4];
+  float ov[GQA_GRP][4];
+  float mi[GQA_GRP];
+  float li[GQA_GRP];
 #pragma unroll
-  for (int g = 0; g < 4; ++g) {
+  for (int g = 0; g < GQA_GRP; ++g) {
     qv[g][0] = s_q[g][c4 + 0];
     qv[g][1] = s_q[g][c4 + 1];
     qv[g][2] = s_q[g][c4 + 2];
@@ -1369,7 +1379,7 @@ __global__ void d2_gqa_attn_batch_kernel(const __half* __restrict__ q_all,      
     const float2 vf1 = __half22float2(*reinterpret_cast<const __half2*>(&vpack.y));
 
 #pragma unroll
-    for (int g = 0; g < 4; ++g) {
+    for (int g = 0; g < GQA_GRP; ++g) {
       float dot = qv[g][0] * kf0.x + qv[g][1] * kf0.y + qv[g][2] * kf1.x + qv[g][3] * kf1.y;
 #pragma unroll
       for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
@@ -1387,7 +1397,7 @@ __global__ void d2_gqa_attn_batch_kernel(const __half* __restrict__ q_all,      
   }
 
 #pragma unroll
-  for (int g = 0; g < 4; ++g) {
+  for (int g = 0; g < GQA_GRP; ++g) {
     if (lane == 0) {
       s_m[warp] = mi[g];
       s_l[warp] = li[g];
@@ -1891,8 +1901,9 @@ __global__ void d2_swiglu_interleaved_kernel(const float* __restrict__ gu_f32, _
   }
 }
 
-// Non-causal Sliding-Window GQA Attention (4 Q-heads per CTA; works for both 32Q/8KV and 16Q/2KV, head_dim=128).
-// Grouped 4-Q-head / 8-warp kernel: grid=(q_heads/4, B), block=256 (8 warps) -> 4x fewer KV reads + __expf!
+// Non-causal Sliding-Window GQA Attention (GQA_GRP in {3, 4} Q-heads per CTA; works for 32Q/8KV, 24Q/8KV, 16Q/2KV, head_dim=128).
+// Grouped Q-head / 8-warp kernel: grid=(q_heads/GQA_GRP, B), block=256 (8 warps) -> GQA_GRP x fewer KV reads + __expf!
+template <int GQA_GRP = 4>
 __global__ void d2_gqa_attn_kernel(const __half* __restrict__ q_all,      // [B, q_heads, 128]
                                    const __half* __restrict__ k_cache,    // [max_ctx, kv_heads, 128]
                                    const __half* __restrict__ v_cache,    // [max_ctx, kv_heads, 128]
@@ -1902,20 +1913,21 @@ __global__ void d2_gqa_attn_kernel(const __half* __restrict__ q_all,      // [B,
                                    int ctx_len_arg, int start_pos_arg, int sliding_window,
                                    __half* __restrict__ out_all,
                                    int kv_ring_mask = 0) {        // [B, q_heads, 128]
-  __shared__ float s_q[4][128];
+  static_assert(GQA_GRP == 3 || GQA_GRP == 4, "GQA_GRP must be 3 or 4");
+  __shared__ float s_q[GQA_GRP][128];
   __shared__ float s_m[8];
   __shared__ float s_l[8];
   __shared__ float s_o[8][128];
 
-  const int qgrp = static_cast<int>(blockIdx.x); // 0..(q_heads/4)-1
+  const int qgrp = static_cast<int>(blockIdx.x); // 0..(q_heads/GQA_GRP)-1
   const int t = static_cast<int>(blockIdx.y);    // 0..B-1
   const int tid = static_cast<int>(threadIdx.x); // 0..255
   const int lane = tid & 31;
   const int warp = tid >> 5; // 0..7
-  if (qgrp >= (q_heads >> 2) || t >= B) return;
+  if (qgrp >= (q_heads / GQA_GRP) || t >= B) return;
 
   const int gqa_ratio = q_heads / kv_heads;
-  const int hq_base = qgrp * 4;
+  const int hq_base = qgrp * GQA_GRP;
   const int hkv = hq_base / gqa_ratio;
 
   const int ctx_len = ctrl ? ctrl->ctx_len : ctx_len_arg;
@@ -1924,9 +1936,9 @@ __global__ void d2_gqa_attn_kernel(const __half* __restrict__ q_all,      // [B,
   k_cache += kv_slot_off;
   v_cache += kv_slot_off;
 
-  // Cooperatively load all 4 Q-heads for this subgroup (512 floats / 256 threads = 2/thread)
+  // Cooperatively load all GQA_GRP Q-heads for this subgroup
 #pragma unroll
-  for (int idx = tid; idx < 512; idx += 256) {
+  for (int idx = tid; idx < GQA_GRP * 128; idx += 256) {
     const int g = idx >> 7;
     const int d = idx & 127;
     s_q[g][d] = __half2float(q_all[(static_cast<int64_t>(t) * q_heads + hq_base + g) * 128 + d]);
@@ -1941,12 +1953,12 @@ __global__ void d2_gqa_attn_kernel(const __half* __restrict__ q_all,      // [B,
 
   const float scale = 0.08838834764831845f; // 1 / sqrt(128)
   const int c4 = lane * 4;
-  float qv[4][4];
-  float ov[4][4];
-  float mi[4];
-  float li[4];
+  float qv[GQA_GRP][4];
+  float ov[GQA_GRP][4];
+  float mi[GQA_GRP];
+  float li[GQA_GRP];
 #pragma unroll
-  for (int g = 0; g < 4; ++g) {
+  for (int g = 0; g < GQA_GRP; ++g) {
     qv[g][0] = s_q[g][c4 + 0];
     qv[g][1] = s_q[g][c4 + 1];
     qv[g][2] = s_q[g][c4 + 2];
@@ -1979,7 +1991,7 @@ __global__ void d2_gqa_attn_kernel(const __half* __restrict__ q_all,      // [B,
     const float2 vf1 = __half22float2(*reinterpret_cast<const __half2*>(&vpack.y));
 
 #pragma unroll
-    for (int g = 0; g < 4; ++g) {
+    for (int g = 0; g < GQA_GRP; ++g) {
       float dot = qv[g][0] * kf0.x + qv[g][1] * kf0.y + qv[g][2] * kf1.x + qv[g][3] * kf1.y;
 #pragma unroll
       for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
@@ -1997,7 +2009,7 @@ __global__ void d2_gqa_attn_kernel(const __half* __restrict__ q_all,      // [B,
   }
 
 #pragma unroll
-  for (int g = 0; g < 4; ++g) {
+  for (int g = 0; g < GQA_GRP; ++g) {
     if (lane == 0) {
       s_m[warp] = mi[g];
       s_l[warp] = li[g];
@@ -5791,7 +5803,8 @@ __global__ void d2_candidate_select_kernel(const float* __restrict__ unary,     
                                            int32_t anchor_token_arg, int M, int rank, int vocab,
                                            int32_t* __restrict__ out_tokens,      // [32]
                                            float* __restrict__ out_probs,         // [32]
-                                           const float* __restrict__ row_mass = nullptr) { // [M] optional Z_full mass
+                                           const float* __restrict__ row_mass = nullptr, // [M] optional Z_full mass
+                                           float sel_pcap = 0.0f) {               // optional unary-anchored prob cap mult
   __shared__ alignas(16) float s_ph[256];
   __shared__ float s_scores[kTopK];
   __shared__ int32_t s_pred;
@@ -5881,6 +5894,19 @@ __global__ void d2_candidate_select_kernel(const float* __restrict__ unary,     
       float e = ok_e ? __expf(my_s - best_s) : 0.0f;
 #pragma unroll
       for (int off = 8; off > 0; off >>= 1) e += __shfl_xor_sync(0xffffffffu, e, off);
+      float eu = 0.0f;
+      if (sel_pcap > 0.0f && out_probs) {
+        const float my_u = (lane < kTopK && isfinite(unary[pos * kTopK + lane])) ? unary[pos * kTopK + lane] : -INFINITY;
+        float max_u = my_u;
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+          const float ou = __shfl_xor_sync(0xffffffffu, max_u, off);
+          if (ou > max_u) max_u = ou;
+        }
+        eu = (lane < kTopK && isfinite(my_u) && isfinite(max_u)) ? __expf(my_u - max_u) : 0.0f;
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) eu += __shfl_xor_sync(0xffffffffu, eu, off);
+      }
       if (lane == 0) {
         const int32_t tok = has_best ? cands[pos * kTopK + best_k] : -1;
         out_tokens[pos] = tok;
@@ -5889,7 +5915,11 @@ __global__ void d2_candidate_select_kernel(const float* __restrict__ unary,     
           const float mass = (row_mass && isfinite(row_mass[pos]) && row_mass[pos] >= 0.0f)
               ? fminf(1.0f, row_mass[pos])
               : 1.0f;
-          const float p1 = (has_best && isfinite(e) && e > 0.0f) ? (mass / e) : 0.0f;
+          float p1 = (has_best && isfinite(e) && e > 0.0f) ? (mass / e) : 0.0f;
+          if (sel_pcap > 0.0f && isfinite(eu) && eu > 0.0f) {
+            const float p1_u = mass / eu;
+            p1 = fminf(p1, fminf(mass, p1_u * sel_pcap));
+          }
           out_probs[pos] = p1;
           out_probs[16 + pos] = (has_sec && p1 > 0.0f) ? (p1 * __expf(sec_s - best_s)) : 0.0f;
         }
@@ -5910,7 +5940,8 @@ __global__ void d2_candidate_select_batch_kernel(const float* __restrict__ unary
                                                  int M_per, int rank, int vocab,
                                                  int32_t* __restrict__ out_tokens_all,  // [n_batch, 32]
                                                  float* __restrict__ out_probs_all,     // [n_batch, 32]
-                                                 const float* __restrict__ row_mass_all = nullptr) {
+                                                 const float* __restrict__ row_mass_all = nullptr,
+                                                 float sel_pcap = 0.0f) {
   __shared__ alignas(16) float s_ph[256];
   __shared__ float s_scores[kTopK];
   __shared__ int32_t s_pred;
@@ -6011,6 +6042,19 @@ __global__ void d2_candidate_select_batch_kernel(const float* __restrict__ unary
       float e = ok_e ? __expf(my_s - best_s) : 0.0f;
 #pragma unroll
       for (int off = 8; off > 0; off >>= 1) e += __shfl_xor_sync(0xffffffffu, e, off);
+      float eu = 0.0f;
+      if (sel_pcap > 0.0f && out_probs) {
+        const float my_u = (lane < kTopK && isfinite(unary[pos * kTopK + lane])) ? unary[pos * kTopK + lane] : -INFINITY;
+        float max_u = my_u;
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+          const float ou = __shfl_xor_sync(0xffffffffu, max_u, off);
+          if (ou > max_u) max_u = ou;
+        }
+        eu = (lane < kTopK && isfinite(my_u) && isfinite(max_u)) ? __expf(my_u - max_u) : 0.0f;
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) eu += __shfl_xor_sync(0xffffffffu, eu, off);
+      }
       if (lane == 0) {
         const int32_t tok = has_best ? cands[pos * kTopK + best_k] : -1;
         out_tokens[pos] = tok;
@@ -6019,7 +6063,11 @@ __global__ void d2_candidate_select_batch_kernel(const float* __restrict__ unary
           const float mass = (row_mass && isfinite(row_mass[pos]) && row_mass[pos] >= 0.0f)
               ? fminf(1.0f, row_mass[pos])
               : 1.0f;
-          const float p1 = (has_best && isfinite(e) && e > 0.0f) ? (mass / e) : 0.0f;
+          float p1 = (has_best && isfinite(e) && e > 0.0f) ? (mass / e) : 0.0f;
+          if (sel_pcap > 0.0f && isfinite(eu) && eu > 0.0f) {
+            const float p1_u = mass / eu;
+            p1 = fminf(p1, fminf(mass, p1_u * sel_pcap));
+          }
           out_probs[pos] = p1;
           out_probs[16 + pos] = (has_sec && p1 > 0.0f) ? (p1 * __expf(sec_s - best_s)) : 0.0f;
         }
@@ -6117,6 +6165,8 @@ class DFlash2Engine {
 
   CublasApi cublas;
   CublasApi::Handle handle = nullptr;
+  void* cublas_ws = nullptr;
+  size_t cublas_ws_bytes = 0;
   cudaStream_t st = nullptr;
   cudaEvent_t sync_ev = nullptr;
   bool m32_dyn_smem_ok = false;
@@ -6187,6 +6237,8 @@ class DFlash2Engine {
   cudaGraphExec_t ingest_graph_exec[kMaxBatchReqs][17] = {};
   std::map<int, cudaGraphExec_t> batch_graph_exec;
   bool use_zfull = false;
+  bool zfull_explicit = false;
+  float sel_prob_cap_mult = 0.0f;
 
   static constexpr int kMaxPeers = 4;
   struct PeerHeadShard {
@@ -6316,7 +6368,9 @@ class DFlash2Engine {
       if (g) cudaGraphExecDestroy(g);
     }
     batch_graph_exec.clear();
+    if (st) { (void)cudaStreamSynchronize(st); }
     if (handle && cublas.destroy_fn) { cublas.destroy_fn(handle); handle = nullptr; }
+    if (cublas_ws) { cudaFree(cublas_ws); cublas_ws = nullptr; cublas_ws_bytes = 0; }
     if (sync_ev) { cudaEventDestroy(sync_ev); sync_ev = nullptr; }
     if (st) { cudaStreamDestroy(st); st = nullptr; }
     m32_dyn_smem_ok = false;
@@ -6695,11 +6749,15 @@ class DFlash2Engine {
       throw std::runtime_error("dflash2: unsupported conv_group_size=" + std::to_string(cfg.conv_group_size) +
                                " (expected 16 for GDCC kernel)");
     }
-    if (cfg.q_heads <= 0 || cfg.kv_heads <= 0 || (cfg.q_heads % 4) != 0 ||
-        (cfg.q_heads % cfg.kv_heads) != 0 || ((cfg.q_heads / cfg.kv_heads) % 4) != 0) {
+    const int gqa_ratio = (cfg.kv_heads > 0) ? (cfg.q_heads / cfg.kv_heads) : 0;
+    const bool gqa_ok = (cfg.q_heads > 0 && cfg.kv_heads > 0 &&
+                         (cfg.q_heads % cfg.kv_heads) == 0 &&
+                         (((cfg.q_heads % 4) == 0 && (gqa_ratio % 4) == 0) ||
+                          ((cfg.q_heads % 3) == 0 && gqa_ratio == 3)));
+    if (!gqa_ok) {
       throw std::runtime_error("dflash2: unsupported head geometry Q=" + std::to_string(cfg.q_heads) +
                                " KV=" + std::to_string(cfg.kv_heads) +
-                               " (requires Q%4==0, Q%KV==0, and (Q/KV)%4==0)");
+                               " (requires Q%KV==0 and either Q%4==0,(Q/KV)%4==0 or Q%3==0,(Q/KV)==3)");
     }
     if (cfg.sel_rank <= 0 || cfg.sel_rank > 256 || (cfg.sel_rank % 16) != 0) {
       throw std::runtime_error("dflash2: unsupported selector_rank=" + std::to_string(cfg.sel_rank) +
@@ -6745,13 +6803,38 @@ class DFlash2Engine {
                                      : 0ULL;
     const uint64_t eff_vram_b = vx::spec::dflash2::effective_draft_vram_bytes(dev, phys_vram_b);
     use_zfull = false;
-    if (const char* zf = std::getenv("VX_DFLASH2_ZFULL"); zf && *zf) use_zfull = (std::atoi(zf) != 0);
+    zfull_explicit = false;
+    if (const char* zf = std::getenv("VX_DFLASH2_ZFULL"); zf && *zf) {
+      use_zfull = (std::atoi(zf) != 0);
+      zfull_explicit = true;
+    }
+    sel_prob_cap_mult = (kH >= 3072) ? 1.40f : 0.0f;
+    if (const char* spc = std::getenv("VX_DFLASH2_SEL_PCAP"); spc && *spc) {
+      sel_prob_cap_mult = std::max(0.0f, static_cast<float>(std::atof(spc)));
+    }
     D2_CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
     D2_CK(cudaEventCreateWithFlags(&sync_ev, cudaEventDisableTiming));
     if (cublas.try_load()) {
       if (cublas.create_fn(&handle) != 0) throw std::runtime_error("dflash2: cublasCreate failed");
-      cublas.set_stream_fn(handle, st);
+      if (cublas.set_stream_fn(handle, st) != 0) throw std::runtime_error("dflash2: cublasSetStream failed");
       if (cublas.set_math_fn && cc_major >= 7) cublas.set_math_fn(handle, CublasApi::MATH_TC);
+      if (cublas.set_ws_fn) {
+        constexpr size_t kD2CublasWsBytes = 4ULL << 20;
+        size_t free_b = 0, tot_b = 0;
+        if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess && free_b >= (64ULL << 20)) {
+          if (cudaMalloc(&cublas_ws, kD2CublasWsBytes) == cudaSuccess) {
+            if (cublas.set_ws_fn(handle, cublas_ws, kD2CublasWsBytes) == 0) {
+              cublas_ws_bytes = kD2CublasWsBytes;
+            } else {
+              (void)cudaFree(cublas_ws);
+              cublas_ws = nullptr;
+            }
+          } else {
+            (void)cudaGetLastError();
+            cublas_ws = nullptr;
+          }
+        }
+      }
     } else if (!quant_q8) {
       cublas.load();  // throw descriptive error when FP16 cuBLAS path is strictly required
     }
@@ -7080,6 +7163,9 @@ class DFlash2Engine {
       }
       head_f16.N = static_cast<int>(head_n);
       vocab_head = head_f16.N;
+      if (!zfull_explicit && kH >= 3072 && vocab_head <= 65536) {
+        use_zfull = true;
+      }
       head_f16.K = kH;
       head_f16.use_q8 = false;
       head_f16.use_q4 = false;
@@ -7398,10 +7484,23 @@ class DFlash2Engine {
         cudaGraph_t g = nullptr;
         cudaGraphExec_t ge = nullptr;
         D2_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
-        enqueue_batch_standalone_body(nb, B, R_tot, M_per, M_tot);
-        D2_CK(cudaStreamEndCapture(st, &g));
-        D2_CK(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0));
-        cudaGraphDestroy(g);
+        try {
+          enqueue_batch_standalone_body(nb, B, R_tot, M_per, M_tot);
+          D2_CK(cudaStreamEndCapture(st, &g));
+          D2_CK(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0));
+          cudaGraphDestroy(g);
+          g = nullptr;
+        } catch (...) {
+          cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+          if (cudaStreamIsCapturing(st, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
+            cudaGraph_t abandon = nullptr;
+            (void)cudaStreamEndCapture(st, &abandon);
+            if (abandon) cudaGraphDestroy(abandon);
+          }
+          if (g) cudaGraphDestroy(g);
+          if (ge) cudaGraphExecDestroy(ge);
+          throw;
+        }
         batch_graph_exec[gkey] = ge;
       }
       pos_ring_used = 0;
@@ -8328,8 +8427,11 @@ class DFlash2Engine {
         d2_gqa_flash_wmma_kernel<20, 16, 2><<<dim3(4, 20), 128, 0, st>>>(
             d_q_f16, d_k_cache[l], d_v_cache[l], d_k_f16, d_v_f16, B, d_ctrl, 0, 0, kWindow, d_splitk_buf, kv_ring_mask);
         d2_gqa_flash_reduce_kernel<20, 16><<<dim3(16, B), 128, 0, st>>>(d_splitk_buf, B, d_attn_f16);
+      } else if (((kQHeads / kKVHeads) % 4) == 0) {
+        d2_gqa_attn_kernel<4><<<dim3(kQHeads / 4, B), 256, 0, st>>>(
+            d_q_f16, d_k_cache[l], d_v_cache[l], d_k_f16, d_v_f16, B, kQHeads, kKVHeads, d_ctrl, 0, 0, kWindow, d_attn_f16, kv_ring_mask);
       } else {
-        d2_gqa_attn_kernel<<<dim3(kQHeads / 4, B), 256, 0, st>>>(
+        d2_gqa_attn_kernel<3><<<dim3(kQHeads / 3, B), 256, 0, st>>>(
             d_q_f16, d_k_cache[l], d_v_cache[l], d_k_f16, d_v_f16, B, kQHeads, kKVHeads, d_ctrl, 0, 0, kWindow, d_attn_f16, kv_ring_mask);
       }
       if (B <= 16 && kH <= 4096 && can_mma64(L.o_proj) && (L.o_proj.K % 256 == 0) &&
@@ -8447,7 +8549,7 @@ class DFlash2Engine {
       matmul_f32(sel_hproj, d_norm_f16, M_tc, d_hs_f32);
       d2_candidate_select_kernel<<<1, 512, 0, st>>>(
           d_top_v, d_top_i, d_hs_f32, d_pred_cb, d_succ_cb, d_ctrl, 0, M, kSelRank, kVocab, d_out_toks, d_out_probs,
-          do_zfull ? d_row_mass : nullptr);
+          do_zfull ? d_row_mass : nullptr, sel_prob_cap_mult);
       D2_CK(cudaMemcpyAsync(h_out_toks, d_out_toks, static_cast<size_t>(16 + M) * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
       D2_CK(cudaMemcpyAsync(h_out_probs, d_out_probs, static_cast<size_t>(16 + M) * sizeof(float), cudaMemcpyDeviceToHost, st));
     }
@@ -8519,7 +8621,7 @@ class DFlash2Engine {
     if (use_selector) {
       d2_candidate_select_kernel<<<1, 512, 0, st>>>(
           d_top_v, d_top_i, d_hs_f32, d_pred_cb, d_succ_cb, d_ctrl, 0, M, kSelRank, kVocab, d_out_toks, d_out_probs,
-          do_zfull ? d_row_mass : nullptr);
+          do_zfull ? d_row_mass : nullptr, sel_prob_cap_mult);
       D2_CK(cudaMemcpyAsync(h_out_toks, d_out_toks, static_cast<size_t>(16 + M) * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
       D2_CK(cudaMemcpyAsync(h_out_probs, d_out_probs, static_cast<size_t>(16 + M) * sizeof(float), cudaMemcpyDeviceToHost, st));
     }
@@ -8724,10 +8826,12 @@ class DFlash2Engine {
                                    bool need_h2d_copy, cudaEvent_t wait_ev,
                                    int32_t* out_toks, float* out_probs = nullptr, int guard_on = -1,
                                    int32_t* out_alt_toks = nullptr, float* out_alt_probs = nullptr,
-                                   int32_t* out_topi = nullptr) {
+                                   int32_t* out_topi = nullptr, int slot = 0) {
     const int B = std::min(block_size, max_block);
     const int M = B - 2;
     if (!is_dmtp || M <= 0 || t1_token < 0) return;
+    const int sl = (slot >= 0 && slot < kv_slots) ? slot : 0;
+    const size_t hid_off = static_cast<size_t>(sl) * static_cast<size_t>(kH);
     D2_CK(cudaSetDevice(dev));
 
     if (wait_ev) {
@@ -8738,16 +8842,20 @@ class DFlash2Engine {
       }
     }
     if (need_h2d_copy) {
-      D2_CK(cudaMemcpyAsync(d_mtp_hid, h_mtp_hid, static_cast<size_t>(kH) * sizeof(float), cudaMemcpyHostToDevice, st));
+      D2_CK(cudaMemcpyAsync(d_mtp_hid, h_mtp_hid + hid_off, static_cast<size_t>(kH) * sizeof(float),
+                            cudaMemcpyHostToDevice, st));
+    } else if (sl > 0) {
+      D2_CK(cudaMemcpyAsync(d_mtp_hid, d_mtp_hid + hid_off, static_cast<size_t>(kH) * sizeof(float),
+                            cudaMemcpyDeviceToDevice, st));
     }
 
     h_ctrl->anchor = anchor_token;
     h_ctrl->start_pos = start_pos;
     h_ctrl->ctx_len = ctx_len;
     h_ctrl->t1_token = t1_token;
-    h_ctrl->guard_on = (guard_on >= 0) ? guard_on : slot_guard_on[0];
-    h_ctrl->slot = 0;
-    h_ctrl->kv_slot_offset = 0;
+    h_ctrl->guard_on = (guard_on >= 0) ? guard_on : slot_guard_on[sl];
+    h_ctrl->slot = sl;
+    h_ctrl->kv_slot_offset = static_cast<int64_t>(sl) * static_cast<int64_t>(kv_slot_stride);
     D2_CK(cudaMemcpyAsync(d_ctrl, h_ctrl, sizeof(D2DraftCtrl), cudaMemcpyHostToDevice, st));
 
     auto copy_outputs = [&]() {
@@ -8901,8 +9009,12 @@ class DFlash2Engine {
             d_k_f16, d_v_f16, B, d_bctrl, kWindow, d_splitk_buf, kv_ring_mask);
         d2_gqa_flash_reduce_batch_kernel<5, 32><<<dim3(32, B, n_batch), 128, 0, st>>>(
             d_splitk_buf, B, n_batch, d_attn_f16);
+      } else if (((kQHeads / kKVHeads) % 4) == 0) {
+        d2_gqa_attn_batch_kernel<4><<<dim3(B, kQHeads / 4, n_batch), 256, 0, st>>>(
+            d_q_f16, d_k_cache[l], d_v_cache[l], static_cast<int64_t>(kv_slot_stride),
+            d_k_f16, d_v_f16, d_bctrl, B, kQHeads, kKVHeads, kWindow, d_attn_f16, kv_ring_mask);
       } else {
-        d2_gqa_attn_batch_kernel<<<dim3(B, kQHeads / 4, n_batch), 256, 0, st>>>(
+        d2_gqa_attn_batch_kernel<3><<<dim3(B, kQHeads / 3, n_batch), 256, 0, st>>>(
             d_q_f16, d_k_cache[l], d_v_cache[l], static_cast<int64_t>(kv_slot_stride),
             d_k_f16, d_v_f16, d_bctrl, B, kQHeads, kKVHeads, kWindow, d_attn_f16, kv_ring_mask);
       }
@@ -8996,7 +9108,7 @@ class DFlash2Engine {
     matmul_f32(sel_hproj, d_norm_f16, M_tot, d_hs_f32);
     d2_candidate_select_batch_kernel<<<n_batch, 512, 0, st>>>(
         d_top_v, d_top_i, d_hs_f32, d_pred_cb, d_succ_cb, d_bctrl, M_score, kSelRank, kVocab, d_out_toks, d_out_probs,
-        do_zfull ? d_row_mass : nullptr);
+        do_zfull ? d_row_mass : nullptr, sel_prob_cap_mult);
     D2_CK(cudaMemcpyAsync(h_out_toks, d_out_toks, static_cast<size_t>(n_batch) * 32 * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
     D2_CK(cudaMemcpyAsync(h_out_probs, d_out_probs, static_cast<size_t>(n_batch) * 32 * sizeof(float), cudaMemcpyDeviceToHost, st));
   }
@@ -9152,8 +9264,12 @@ class DFlash2Engine {
             d_k_f16, d_v_f16, B, d_bctrl, kWindow, d_splitk_buf, kv_ring_mask);
         d2_gqa_flash_reduce_batch_kernel<5, 32><<<dim3(32, B, n_batch), 128, 0, st>>>(
             d_splitk_buf, B, n_batch, d_attn_f16);
+      } else if (((kQHeads / kKVHeads) % 4) == 0) {
+        d2_gqa_attn_batch_kernel<4><<<dim3(B, kQHeads / 4, n_batch), 256, 0, st>>>(
+            d_q_f16, d_k_cache[l], d_v_cache[l], static_cast<int64_t>(kv_slot_stride),
+            d_k_f16, d_v_f16, d_bctrl, B, kQHeads, kKVHeads, kWindow, d_attn_f16, kv_ring_mask);
       } else {
-        d2_gqa_attn_batch_kernel<<<dim3(B, kQHeads / 4, n_batch), 256, 0, st>>>(
+        d2_gqa_attn_batch_kernel<3><<<dim3(B, kQHeads / 3, n_batch), 256, 0, st>>>(
             d_q_f16, d_k_cache[l], d_v_cache[l], static_cast<int64_t>(kv_slot_stride),
             d_k_f16, d_v_f16, d_bctrl, B, kQHeads, kKVHeads, kWindow, d_attn_f16, kv_ring_mask);
       }
@@ -9246,7 +9362,7 @@ class DFlash2Engine {
     matmul_f32(sel_hproj, d_norm_f16, M_tot, d_hs_f32);
     d2_candidate_select_batch_kernel<<<n_batch, 512, 0, st>>>(
         d_top_v, d_top_i, d_hs_f32, d_pred_cb, d_succ_cb, d_bctrl, M_per, kSelRank, kVocab, d_out_toks, d_out_probs,
-        do_zfull ? d_row_mass : nullptr);
+        do_zfull ? d_row_mass : nullptr, sel_prob_cap_mult);
     D2_CK(cudaMemcpyAsync(h_out_toks, d_out_toks, static_cast<size_t>(n_batch) * 32 * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
     D2_CK(cudaMemcpyAsync(h_out_probs, d_out_probs, static_cast<size_t>(n_batch) * 32 * sizeof(float), cudaMemcpyDeviceToHost, st));
   }

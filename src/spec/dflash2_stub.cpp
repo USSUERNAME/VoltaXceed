@@ -39,6 +39,8 @@ bool init_session_peer_tp(Session*, const std::vector<int>&) { return false; }
 bool destroy_session(Session*) { return true; }
 void reset_req(Session*, int) {}
 void invalidate_req(Session*, int) {}
+bool snapshot_req(Session*, int, SlotSnapshot& out) { out = {}; return false; }
+bool restore_req(Session*, int, const SlotSnapshot&) { return false; }
 
 void on_commit(Session*, int, const void*, const int*, const int*, const int32_t*, int, bool, cudaStream_t) {}
 void on_commit_batch(Session*, const void*, const CommitItem*, int, bool, cudaStream_t) {}
@@ -65,7 +67,7 @@ void observe_verify_ms(Session*, int, int, double, int) {}
 bool propose_dmtp_chain(Session*, int, int32_t, int, int32_t, float, int, int32_t, bool,
                         std::vector<int32_t>&, std::vector<float>&, double*,
                         std::vector<DmtpFreeSlotBranch>*, int, int, const std::vector<int>*,
-                        std::vector<int32_t>*) { return false; }
+                        std::vector<int32_t>*, bool) { return false; }
 int select_grammar_cutoff(const Session*, const std::vector<float>& probs, bool, float, int cap) {
   return std::min(static_cast<int>(probs.size()), std::max(0, cap));
 }

@@ -166,8 +166,24 @@ bool is_chat_role_header_bytes(const uint8_t* bytes, size_t len) {
 }
 
 bool looks_like_special_token(const std::string& s) {
-  return s.size() >= 4 && s.front() == '<' && s.back() == '>' &&
-         (s[1] == '|' || s.rfind("<|", 0) == 0);
+  if (s.size() >= 4 && s.front() == '<' && s.back() == '>') {
+    if (s[1] == '|' || s.rfind("<|", 0) == 0) return true;
+    static constexpr std::string_view kFwOpen = "<\xEF\xBD\x9C";
+    static constexpr std::string_view kFwClose = "\xEF\xBD\x9C>";
+    if (s.size() >= kFwOpen.size() + kFwClose.size() &&
+        s.compare(0, kFwOpen.size(), kFwOpen) == 0 &&
+        s.compare(s.size() - kFwClose.size(), kFwClose.size(), kFwClose) == 0) {
+      return true;
+    }
+  }
+  if (s.size() >= 6 && s.front() == '[' && s.back() == ']') {
+    if (s == "[THINK]" || s == "[/THINK]" || s == "[TOOL_CALLS]" ||
+        s == "[INST]" || s == "[/INST]" || s == "[SYSTEM_PROMPT]" || s == "[/SYSTEM_PROMPT]" ||
+        s == "[CALL_ID]" || s == "[ARGS]" || s == "[TOOL_RESULTS]" || s == "[/TOOL_RESULTS]") {
+      return true;
+    }
+  }
+  return false;
 }
 
 bool is_exempt_unit_lower(std::string_view lower) {
@@ -402,6 +418,8 @@ std::vector<std::string_view> extract_user_turns(std::string_view text) {
   scan_marker("<|im_start|>user\n", "<|im_end|>");
   if (turns.empty()) scan_marker("<|im_start|>user\r\n", "<|im_end|>");
   if (turns.empty()) scan_marker("<|start_header_id|>user<|end_header_id|>", "<|eot_id|>");
+  if (turns.empty()) scan_marker("<\xEF\xBD\x9C" "User\xEF\xBD\x9C>", "<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>");
+  if (turns.empty()) scan_marker("[INST]", "[/INST]");
   return turns;
 }
 
@@ -422,13 +440,20 @@ std::string_view extract_system_turn(std::string_view text) {
 }
 
 std::string_view strip_trailing_assistant_prompt(std::string_view text) {
+  static constexpr std::string_view kFwAsst = "<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>";
+  static constexpr std::string_view kFwEos = "<\xEF\xBD\x9C" "end\xE2\x96\x81of\xE2\x96\x81sentence\xEF\xBD\x9C>";
   if (const size_t p = text.rfind("<|im_start|>assistant"); p != std::string_view::npos) {
     text = text.substr(0, p);
   } else if (const size_t p2 = text.rfind("<|start_header_id|>assistant"); p2 != std::string_view::npos) {
     text = text.substr(0, p2);
+  } else if (const size_t p3 = text.rfind(kFwAsst); p3 != std::string_view::npos) {
+    text = text.substr(0, p3);
   }
   while (text.size() >= 10 && text.substr(text.size() - 10) == "<|im_end|>") {
     text.remove_suffix(10);
+  }
+  while (text.size() >= kFwEos.size() && text.substr(text.size() - kFwEos.size()) == kFwEos) {
+    text.remove_suffix(kFwEos.size());
   }
   return text;
 }
@@ -564,8 +589,11 @@ LangGuardMask build_lang_guard_mask_from_tokens(const std::vector<std::string>& 
   for (int32_t tid = 0; tid < out.vocab; ++tid) {
     out.tok_utf8_off[static_cast<size_t>(tid)] = static_cast<uint32_t>(out.tok_utf8_pool.size());
     const std::string& tok_s = tokens[static_cast<size_t>(tid)];
+    const bool think_tag = tok_s == "<think>" || tok_s == "</think>";
     const bool is_ctrl = (special_floor >= 0 && tid >= special_floor) ||
-                         (static_cast<size_t>(tid) < token_types.size() && token_types[static_cast<size_t>(tid)] == 3) ||
+                         (static_cast<size_t>(tid) < token_types.size() &&
+                          (token_types[static_cast<size_t>(tid)] == 3 ||
+                           (token_types[static_cast<size_t>(tid)] == 4 && think_tag))) ||
                          looks_like_special_token(tok_s);
     if (tok_s.empty()) {
       if (is_ctrl) out.control_bits[static_cast<size_t>(tid >> 5)] |= (1u << (tid & 31));
@@ -762,6 +790,29 @@ LangGuardMask load_lang_guard_mask_file(const std::filesystem::path& path, int32
   return out;
 }
 
+static bool is_qwen_reasoning_preamble(std::string_view body) {
+  constexpr std::string_view prefix = "Reasoning effort is set to ";
+  const auto first = body.find_first_not_of(" \t\r\n");
+  if (first == body.npos) return false;
+  body.remove_prefix(first);
+  body = body.substr(0, body.find_last_not_of(" \t\r\n") + 1);
+  if (!body.starts_with(prefix)) return false;
+  body.remove_prefix(prefix.size());
+  const auto dot = body.find('.');
+  if (dot == body.npos) return false;
+  const auto effort = body.substr(0, dot);
+  if (effort != "off" && effort != "minimal" && effort != "low" && effort != "medium" &&
+      effort != "high" && effort != "xhigh") return false;
+  body.remove_prefix(dot + 1);
+  const auto next = body.find_first_not_of(" \t\r\n");
+  if (next == body.npos) return true;
+  if (next == 0) return false;
+  body.remove_prefix(next);
+  return body == "Please think carefully through the task, validate key assumptions, consider plausible alternatives, "
+                 "and prioritize correctness, consistency, and clarity in the final answer." ||
+         body == "Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.";
+}
+
 bool should_enable_lang_guard(LangGuardMode mode, const LangGuardMask& mask,
                               const std::vector<int32_t>& prompt_tokens) {
   if (mode == LangGuardMode::Off || mask.empty()) return false;
@@ -775,7 +826,17 @@ bool should_enable_lang_guard(LangGuardMode mode, const LangGuardMask& mask,
     const int32_t tok = prompt_tokens[i];
     if (mask.profile == LangGuardProfile::KoOnly) {
       if (mask.is_hangul(tok)) seen_hangul = true;
-      if (i > 0 && mask.is_control(prompt_tokens[i - 1]) && mask.is_role(tok)) continue;
+      if (i > 0 && mask.is_control(prompt_tokens[i - 1]) && mask.is_role(tok)) {
+        if (mask.token_utf8(prompt_tokens[i - 1]) == "<|im_start|>" && mask.token_utf8(tok) == "system") {
+          size_t end = i + 1;
+          while (end < prompt_tokens.size() && !mask.is_control(prompt_tokens[end]) && end - i <= 512) ++end;
+          if (end < prompt_tokens.size() && mask.token_utf8(prompt_tokens[end]) == "<|im_end|>" &&
+              is_qwen_reasoning_preamble(decode_tokens_slice(mask, prompt_tokens, i + 1, end))) {
+            i = end;
+          }
+        }
+        continue;
+      }
     }
     if (mask.is_trigger_banned(tok)) return false;
   }
