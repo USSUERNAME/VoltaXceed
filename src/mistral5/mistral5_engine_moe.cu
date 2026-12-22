@@ -141,65 +141,64 @@ void Mistral5Engine::Impl::run_mqa_dsa(int R, int max_kv_len, bool is_prefill_si
     const int n_kv_layers = is_mtp ? 1 : Rk.n_mqa_local;
     void* kv_k_pool = is_mtp ? Rk.d_mtp_kv_k : Rk.d_kv_k;
     void* kv_v_pool = is_mtp ? Rk.d_mtp_kv_v : Rk.d_kv_v;
+    __half* kv_k_sc = is_mtp ? Rk.d_mtp_kv_k_scale : Rk.d_kv_k_scale;
+    __half* kv_v_sc = is_mtp ? Rk.d_mtp_kv_v_scale : Rk.d_kv_v_scale;
     void* idx_k_pool = is_mtp ? Rk.d_mtp_idx_k : Rk.d_idx_k;
 
     if (prof_on && r == s1_beg()) prof_begin();
     const bool det = det_mode();
-    kern::launch_m5_linear(&Rk.cublas, m.attn_q.type, m.attn_q.ptr, Rk.d_x_mix, Rk.d_q_mqa,
-                           R, Rk.Q_l * 256, D, D, Rk.Q_l * 256, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
-    kern::launch_m5_linear(&Rk.cublas, m.attn_k.type, m.attn_k.ptr, Rk.d_x_mix, Rk.d_k_mqa,
-                           R, 256, D, D, 256, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
-    kern::launch_m5_linear(&Rk.cublas, m.attn_v.type, m.attn_v.ptr, Rk.d_x_mix, Rk.d_v_mqa,
-                           R, 256, D, D, 256, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
-    kern::launch_m5_linear(&Rk.cublas, m.idx_k.type, m.idx_k.ptr, Rk.d_x_mix, Rk.d_k_idx_raw,
-                           R, idx_D, D, D, idx_D, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+    launch_linear(Rk, m.attn_q, Rk.d_x_mix, Rk.d_q_mqa, R, D, Rk.Q_l * 256, false, det);
+    launch_linear(Rk, m.attn_k, Rk.d_x_mix, Rk.d_k_mqa, R, D, 256, false, det);
+    launch_linear(Rk, m.attn_v, Rk.d_x_mix, Rk.d_v_mqa, R, D, 256, false, det);
+    launch_linear(Rk, m.idx_k, Rk.d_x_mix, Rk.d_k_idx_raw, R, D, idx_D, false, det);
     kern::launch_m5_layernorm(Rk.d_k_idx_raw, m.idx_k_norm_w, m.idx_k_norm_b, ln_eps,
                               Rk.d_k_idx, R, idx_D, Rk.stream);
     if (prof_on && r == s1_beg()) prof_end(prof.mqa_proj);
 
     if (prof_on && r == s1_beg()) prof_begin();
     kern::launch_m5_kv_append(Rk.d_k_mqa, Rk.d_v_mqa, Rk.d_k_idx,
-                              kv_k_pool, kv_v_pool, idx_k_pool,
+                              kv_k_pool, kv_v_pool, idx_k_pool, kv_k_sc, kv_v_sc,
                               Rk.d_slot_ids, Rk.d_pos_ids, R, cfg.max_context, n_kv_layers, eff_kv_l,
-                              kv_is_f32, Rk.stream);
+                              kv_mode, Rk.stream);
 
     const int32_t* sparse_ptr = nullptr;
     if (need_sparse) {
       ensure_dsa_scratch(Rk, R);
       kern::launch_m5_layernorm(Rk.d_x_mix, m.idx_q_norm_w, m.idx_q_norm_b, ln_eps,
                                 Rk.d_q_ln, R, D, Rk.stream);
-      kern::launch_m5_linear(&Rk.cublas, m.idx_q_b.type, m.idx_q_b.ptr, Rk.d_q_ln, Rk.d_idx_q,
-                             R, idx_H * idx_D, D, D, idx_H * idx_D, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
-      kern::launch_m5_linear(&Rk.cublas, m.idx_proj.type, m.idx_proj.ptr, Rk.d_x_mix, Rk.d_idx_w,
-                             R, idx_H, D, D, idx_H, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+      launch_linear(Rk, m.idx_q_b, Rk.d_q_ln, Rk.d_idx_q, R, D, idx_H * idx_D, false, det);
+      launch_linear(Rk, m.idx_proj, Rk.d_x_mix, Rk.d_idx_w, R, D, idx_H, false, det);
       kern::launch_m5_dsa_topk(Rk.d_idx_q, Rk.d_idx_w, idx_k_pool,
                                Rk.d_slot_ids, Rk.d_pos_ids, R, cfg.max_context, n_kv_layers, eff_kv_l,
-                               idx_H, idx_D, idx_topk, kv_is_f32,
+                               idx_H, idx_D, idx_topk, kv_is_f32(),
                                Rk.d_idx_scores, Rk.d_idx_topk, Rk.stream,
                                det, is_prefill_single, max_kv_len);
       sparse_ptr = Rk.d_idx_topk;
     }
 
     if (is_prefill_single && R > 64 && !det) {
-      const size_t kv_eb = kv_is_f32 ? sizeof(float) : sizeof(__half);
-      const size_t slot_off = (static_cast<size_t>(pf_slot) * n_kv_layers + eff_kv_l) * cfg.max_context * 256 * kv_eb;
+      const size_t slot_tok_off = (static_cast<size_t>(pf_slot) * n_kv_layers + eff_kv_l) * cfg.max_context;
+      const size_t k_off = slot_tok_off * kv_k_span_bytes(kv_mode, 256ULL);
+      const size_t v_off = slot_tok_off * kv_v_span_bytes(kv_mode, 256ULL);
+      const __half* k_sc_slot = kv_k_sc ? (kv_k_sc + slot_tok_off * 4ULL) : nullptr;
+      const __half* v_sc_slot = kv_v_sc ? (kv_v_sc + slot_tok_off * 4ULL) : nullptr;
       kern::launch_m5_mqa_prefill(Rk.d_q_mqa,
-                                  static_cast<const uint8_t*>(kv_k_pool) + slot_off,
-                                  static_cast<const uint8_t*>(kv_v_pool) + slot_off,
-                                  sparse_ptr, idx_topk, R, pf_pos0, Rk.Q_l, kv_is_f32,
+                                  static_cast<const uint8_t*>(kv_k_pool) + k_off,
+                                  static_cast<const uint8_t*>(kv_v_pool) + v_off,
+                                  k_sc_slot, v_sc_slot,
+                                  sparse_ptr, idx_topk, R, pf_pos0, Rk.Q_l, kv_mode,
                                   Rk.d_attn_out, Rk.stream);
     } else {
-      kern::launch_m5_mqa_decode(Rk.d_q_mqa, kv_k_pool, kv_v_pool,
+      kern::launch_m5_mqa_decode(Rk.d_q_mqa, kv_k_pool, kv_v_pool, kv_k_sc, kv_v_sc,
                                  Rk.d_slot_ids, Rk.d_pos_ids, sparse_ptr, idx_topk,
                                  R, Rk.Q_l, cfg.max_context, n_kv_layers, eff_kv_l,
-                                 max_kv_len, kv_is_f32, Rk.d_split_attn, Rk.d_attn_out, Rk.stream,
+                                 max_kv_len, kv_mode, Rk.d_split_attn, Rk.d_attn_out, Rk.stream,
                                  det ? 1 : 0);
     }
     if (prof_on && r == s1_beg()) prof_end(prof.mqa_attn);
 
     if (prof_on && r == s1_beg()) prof_begin();
-    kern::launch_m5_linear(&Rk.cublas, m.attn_output.type, m.attn_output.ptr, Rk.d_attn_out, Rk.d_ar_buf,
-                           R, D, Rk.Q_l * 256, Rk.Q_l * 256, D, false, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+    launch_linear(Rk, m.attn_output, Rk.d_attn_out, Rk.d_ar_buf, R, Rk.Q_l * 256, D, false, det);
     if (prof_on && r == s1_beg()) prof_end(prof.mqa_proj);
   }
   if (!is_mtp && sc_la.active && !sc_la.cpu_kicked) {
@@ -219,8 +218,7 @@ void Mistral5Engine::Impl::enqueue_resident_moe_routed_chunk(RankCtx& Rk, const 
   const int32_t* cell_nb = m.is_ragged ? Rk.d_exp_cell_nb : nullptr;
 
   if (prof_on && r == s1_beg()) prof_begin();
-  kern::launch_m5_linear(&Rk.cublas, m.gate_inp.type, m.gate_inp.ptr, x_sc_sub, Rk.d_router_logits,
-                         rb, E, D, D, E, false, cfg.exact_mode, use_det, nullptr, Rk.stream);
+  launch_linear(Rk, m.gate_inp, x_sc_sub, Rk.d_router_logits, rb, D, E, false, use_det, false);
   kern::launch_m5_router_topk_bucket_resident(
       Rk.d_router_logits, m.exp_bias, rb, E, K_top,
       bias_in_logits, weights_norm, routed_scale,
@@ -238,8 +236,7 @@ void Mistral5Engine::Impl::enqueue_resident_moe_routed_chunk(RankCtx& Rk, const 
   if (lff <= 0) return;
 
   if (prof_on && r == s1_beg()) prof_begin();
-  kern::launch_m5_linear(&Rk.cublas, m.routed_down.type, m.routed_down.ptr, x_sc_sub, Rk.d_z_in,
-                         rb, D_lat, D, D, D_lat, false, cfg.exact_mode, use_det, Rk.d_q8_x, Rk.stream);
+  launch_linear(Rk, m.routed_down, x_sc_sub, Rk.d_z_in, rb, D, D_lat, false, use_det);
   const int ng_max = std::min(rb * K_top, m.E_l);
   const int cells_max = rb * K_top;
   const bool use_pf_f16 = !use_det && vtq_prefill_f16 && (rb >= 64) && ensure_vtq_f16_scratch(Rk);
@@ -361,8 +358,7 @@ void Mistral5Engine::Impl::enqueue_resident_moe_rank(int r, int R, int layer_idx
     // 3) Fold PCIe aux exact FP32 z_out (0 us wait!) -> 4x NVLink LL128_BF16 AllReduce!
     static_assert(sizeof(kern::VtqAct128) == 36 * sizeof(uint32_t), "VtqAct128 u32 stride mismatch");
     const float* x_routed = m.shortcut_moe ? Rk.d_x_sc : Rk.d_x_ffn;
-    kern::launch_m5_linear(&Rk.cublas, m.gate_inp.type, m.gate_inp.ptr, x_routed, Rk.d_router_logits,
-                           R, E, D, D, E, false, cfg.exact_mode, det_reduce, nullptr, Rk.stream);
+    launch_linear(Rk, m.gate_inp, x_routed, Rk.d_router_logits, R, D, E, false, det_reduce, false);
     kern::launch_m5_router_topk_bucket_resident(
         Rk.d_router_logits, m.exp_bias, R, E, K_top,
         bias_in_logits, weights_norm, routed_scale,
@@ -376,8 +372,7 @@ void Mistral5Engine::Impl::enqueue_resident_moe_rank(int r, int R, int layer_idx
         m.is_ragged ? m.d_vram_dn_off : nullptr,
         m.is_ragged ? Rk.d_exp_ff_active : nullptr,
         m.is_ragged ? Rk.d_exp_cell_nb : nullptr);
-    kern::launch_m5_linear(&Rk.cublas, m.routed_down.type, m.routed_down.ptr, x_routed, Rk.d_z_in,
-                           R, D_lat, D, D, D_lat, false, cfg.exact_mode, det_reduce, Rk.d_q8_x, Rk.stream);
+    launch_linear(Rk, m.routed_down, x_routed, Rk.d_z_in, R, D, D_lat, false, det_reduce);
     kern::launch_m5_moe_vtq_quant_act(Rk.d_z_in, Rk.d_z_xq, R, D_lat, Rk.stream);
     if (Rk.owns_ep_aux_peers) {
       for (int ar = ep_aux_beg(); ar < ep_aux_end(); ++ar) {
@@ -390,11 +385,9 @@ void Mistral5Engine::Impl::enqueue_resident_moe_rank(int r, int R, int layer_idx
       }
     }
     // Shared Expert (hidden completely behind PCIe aux MoE!)
-    kern::launch_m5_linear(&Rk.cublas, m.sh_up.type, m.sh_up.ptr, Rk.d_x_ffn, Rk.d_ff_h,
-                           R, Rk.SF_l, D, D, Rk.SF_l, false, cfg.exact_mode, det_reduce, Rk.d_q8_x, Rk.stream);
+    launch_linear(Rk, m.sh_up, Rk.d_x_ffn, Rk.d_ff_h, R, D, Rk.SF_l, false, det_reduce);
     kern::launch_m5_clamped_relu2_inplace(Rk.d_ff_h, static_cast<int64_t>(R) * Rk.SF_l, clamp_c, Rk.stream);
-    kern::launch_m5_linear(&Rk.cublas, m.sh_down.type, m.sh_down.ptr, Rk.d_ff_h, Rk.d_ar_buf + static_cast<size_t>(R) * D_lat,
-                           R, D, Rk.SF_l, Rk.SF_l, D, false, cfg.exact_mode, det_reduce, Rk.d_q8_x, Rk.stream);
+    launch_linear(Rk, m.sh_down, Rk.d_ff_h, Rk.d_ar_buf + static_cast<size_t>(R) * D_lat, R, Rk.SF_l, D, false, det_reduce);
     // Local routed VTQ experts (also overlapped with PCIe aux MoE!)
     enqueue_resident_moe_vtq_body(Rk, m, r, 0, R, det_reduce, false);
     if (Rk.owns_ep_aux_peers) {
@@ -409,11 +402,9 @@ void Mistral5Engine::Impl::enqueue_resident_moe_rank(int r, int R, int layer_idx
   } else {
     // 1. Shared Expert (writes directly to d_ar_buf + R * D_lat)
     if (prof_on && r == s1_beg()) prof_begin();
-    kern::launch_m5_linear(&Rk.cublas, m.sh_up.type, m.sh_up.ptr, Rk.d_x_ffn, Rk.d_ff_h,
-                           R, Rk.SF_l, D, D, Rk.SF_l, false, cfg.exact_mode, det_reduce, Rk.d_q8_x, Rk.stream);
+    launch_linear(Rk, m.sh_up, Rk.d_x_ffn, Rk.d_ff_h, R, D, Rk.SF_l, false, det_reduce);
     kern::launch_m5_clamped_relu2_inplace(Rk.d_ff_h, static_cast<int64_t>(R) * Rk.SF_l, clamp_c, Rk.stream);
-    kern::launch_m5_linear(&Rk.cublas, m.sh_down.type, m.sh_down.ptr, Rk.d_ff_h, Rk.d_ar_buf + static_cast<size_t>(R) * D_lat,
-                           R, D, Rk.SF_l, Rk.SF_l, D, false, cfg.exact_mode, det_reduce, Rk.d_q8_x, Rk.stream);
+    launch_linear(Rk, m.sh_down, Rk.d_ff_h, Rk.d_ar_buf + static_cast<size_t>(R) * D_lat, R, Rk.SF_l, D, false, det_reduce);
     if (prof_on && r == s1_beg()) prof_end(prof.moe_shared);
 
     // 2. Routed Experts: slice cleanly whenever R * K_top exceeds scratch capacity (fixes chunk=2048 host-sync!)
@@ -447,8 +438,7 @@ void Mistral5Engine::Impl::enqueue_resident_moe_rank(int r, int R, int layer_idx
                                     Rk.d_ar_buf, static_cast<int64_t>(R) * (D_lat + D), Rk.stream, ll8_pack_mode);
     }
     kern::launch_m5_rmsnorm(Rk.d_ar_buf, m.routed_norm, rms_eps, Rk.d_z_norm, R, D_lat, Rk.stream);
-    kern::launch_m5_linear(&Rk.cublas, m.routed_up.type, m.routed_up.ptr, Rk.d_z_norm, Rk.d_u_routed,
-                           R, D, D_lat, D_lat, D, false, cfg.exact_mode, det_reduce, Rk.d_q8_x, Rk.stream);
+    launch_linear(Rk, m.routed_up, Rk.d_z_norm, Rk.d_u_routed, R, D_lat, D, false, det_reduce);
   }
 }
 
@@ -505,7 +495,8 @@ void Mistral5Engine::Impl::begin_sc_lookahead(int R, int layer_idx, int r_beg, i
 
   VX_CK(cudaSetDevice(RL.dev));
   const size_t z_out_bytes = static_cast<size_t>(R) * static_cast<size_t>(D_lat) * sizeof(float);
-  const bool use_route_stream = (R < 16);
+  const bool has_sc_lora = (m0.gate_inp.lora_slot >= 0 || m0.routed_down.lora_slot >= 0);
+  const bool use_route_stream = (R < 16) && !has_sc_lora;
   if (use_route_stream) {
     // Decode/Verify (R < 16): pure CUDA GEMV kernels on dedicated RL.route_stream (ZERO cuBLAS contention!)
     VX_CK(cudaEventRecord(RL.sc_ready, RL.stream));
@@ -519,15 +510,13 @@ void Mistral5Engine::Impl::begin_sc_lookahead(int R, int layer_idx, int r_beg, i
                            R, D_lat, D, D, D_lat, false, false, false, RL.d_q8_x_route, RL.route_stream);
     VX_CK(cudaEventRecord(RL.router_ready, RL.route_stream));
   } else {
-    // Prefill (R >= 16): cuBLAS Tensor Cores at head of RL.stream before mixer (zero cuBLAS race!),
+    // Prefill (R >= 16) or LoRA on router/routed_down: run at head of RL.stream before mixer (zero cuBLAS/d_lora_tmp race!),
     // immediately kicking D2H onto RL.copy_stream while GPU runs the entire GDP/MQA mixer!
-    kern::launch_m5_linear(&RL.cublas, m0.gate_inp.type, m0.gate_inp.ptr, RL.d_x_sc, RL.d_router_logits,
-                           R, E, D, D, E, false, false, false, nullptr, RL.stream);
+    launch_linear(RL, m0.gate_inp, RL.d_x_sc, RL.d_router_logits, R, D, E, false, false, false);
     kern::launch_m5_router_topk(RL.d_router_logits, m0.exp_bias, R, E, K_top,
                                 bias_in_logits, weights_norm, routed_scale,
                                 RL.d_top_ids, RL.d_top_w, RL.stream);
-    kern::launch_m5_linear(&RL.cublas, m0.routed_down.type, m0.routed_down.ptr, RL.d_x_sc, RL.d_z_in,
-                           R, D_lat, D, D, D_lat, false, false, false, RL.d_q8_x, RL.stream);
+    launch_linear(RL, m0.routed_down, RL.d_x_sc, RL.d_z_in, R, D, D_lat, false, false);
     VX_CK(cudaEventRecord(RL.router_ready, RL.stream));
   }
   VX_CK(cudaStreamWaitEvent(RL.copy_stream, RL.router_ready, 0));
@@ -954,13 +943,11 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
             const float* x_sc_sub = (m_o.shortcut_moe ? RO.d_x_sc : RO.d_x_ffn) + static_cast<size_t>(r0) * D;
             VX_CK(cudaSetDevice(RO.dev));
             if (prof_on && r == s1_beg()) prof_begin();
-            kern::launch_m5_linear(&RO.cublas, m_o.gate_inp.type, m_o.gate_inp.ptr, x_sc_sub, RO.d_router_logits,
-                                   half, E, D, D, E, false, false, false, nullptr, RO.stream);
+            launch_linear(RO, m_o.gate_inp, x_sc_sub, RO.d_router_logits, half, D, E, false, false, false);
             kern::launch_m5_router_topk(RO.d_router_logits, m_o.exp_bias, half, E, K_top,
                                         bias_in_logits, weights_norm, routed_scale,
                                         RO.d_top_ids, RO.d_top_w, RO.stream);
-            kern::launch_m5_linear(&RO.cublas, m_o.routed_down.type, m_o.routed_down.ptr, x_sc_sub, RO.d_z_in,
-                                   half, D_lat, D, D, D_lat, false, false, false, RO.d_q8_x, RO.stream);
+            launch_linear(RO, m_o.routed_down, x_sc_sub, RO.d_z_in, half, D, D_lat, false, false);
             kern::launch_m5_moe_vtq_rot_f16(RO.d_z_in, RO.d_z_rot_f16, half, D_lat, false, 0.0f, RO.stream);
             VX_CK(cudaEventRecord(RO.router_ready, RO.stream));
             VX_CK(cudaStreamWaitEvent(RO.copy_stream, RO.router_ready, 0));
@@ -981,14 +968,12 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
             const MoeLayerWeights& m_o = RO.layers[static_cast<size_t>(layer_idx)].moe;
             const float* x_sc_s1 = (m_o.shortcut_moe ? RO.d_x_sc : RO.d_x_ffn) + static_cast<size_t>(r0 + half) * D;
             VX_CK(cudaSetDevice(RO.dev));
-            kern::launch_m5_linear(&RO.cublas, m_o.gate_inp.type, m_o.gate_inp.ptr, x_sc_s1, RO.d_router_logits,
-                                   rem, E, D, D, E, false, false, false, nullptr, RO.stream);
+            launch_linear(RO, m_o.gate_inp, x_sc_s1, RO.d_router_logits, rem, D, E, false, false, false);
             kern::launch_m5_router_topk(RO.d_router_logits, m_o.exp_bias, rem, E, K_top,
                                         bias_in_logits, weights_norm, routed_scale,
                                         RO.d_top_ids + static_cast<size_t>(half) * K_top,
                                         RO.d_top_w + static_cast<size_t>(half) * K_top, RO.stream);
-            kern::launch_m5_linear(&RO.cublas, m_o.routed_down.type, m_o.routed_down.ptr, x_sc_s1, RO.d_z_in,
-                                   rem, D_lat, D, D, D_lat, false, false, false, RO.d_q8_x, RO.stream);
+            launch_linear(RO, m_o.routed_down, x_sc_s1, RO.d_z_in, rem, D, D_lat, false, false);
             kern::launch_m5_moe_vtq_rot_f16(RO.d_z_in, RO.d_z_rot_f16 + static_cast<size_t>(half) * D_lat,
                                             rem, D_lat, false, 0.0f, RO.stream);
             VX_CK(cudaEventRecord(RO.ep_in_ready2, RO.stream));
@@ -1087,12 +1072,9 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
               VX_CK(cudaSetDevice(Rk.dev));
               const MoeLayerWeights& m = Rk.layers[static_cast<size_t>(layer_idx)].moe;
               if (prof_on && r == s1_beg()) prof_begin();
-              kern::launch_m5_linear(&Rk.cublas, m.sh_up.type, m.sh_up.ptr, Rk.d_x_ffn, Rk.d_ff_h,
-                                     R, Rk.SF_l, D, D, Rk.SF_l, false, false, false, Rk.d_q8_x, Rk.stream);
+              launch_linear(Rk, m.sh_up, Rk.d_x_ffn, Rk.d_ff_h, R, D, Rk.SF_l, false, false);
               kern::launch_m5_clamped_relu2_inplace(Rk.d_ff_h, static_cast<int64_t>(R) * Rk.SF_l, clamp_c, Rk.stream);
-              kern::launch_m5_linear(&Rk.cublas, m.sh_down.type, m.sh_down.ptr, Rk.d_ff_h,
-                                     Rk.d_ar_buf + static_cast<size_t>(R) * D_lat,
-                                     R, D, Rk.SF_l, Rk.SF_l, D, false, false, false, Rk.d_q8_x, Rk.stream);
+              launch_linear(Rk, m.sh_down, Rk.d_ff_h, Rk.d_ar_buf + static_cast<size_t>(R) * D_lat, R, Rk.SF_l, D, false, false);
               if (prof_on && r == s1_beg()) prof_end(prof.moe_shared);
             }
           }
@@ -1152,8 +1134,7 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
           float* ar_sub = RO.d_ar_buf + static_cast<size_t>(r0) * D_lat;
           VX_CK(cudaSetDevice(RO.dev));
           if (prof_on && r == s1_beg()) prof_begin();
-          kern::launch_m5_linear(&RO.cublas, m_o.gate_inp.type, m_o.gate_inp.ptr, x_sc_sub, RO.d_router_logits,
-                                 rb, E, D, D, E, false, cfg.exact_mode, det_reduce, nullptr, RO.stream);
+          launch_linear(RO, m_o.gate_inp, x_sc_sub, RO.d_router_logits, rb, D, E, false, det_reduce, false);
           kern::launch_m5_router_topk_bucket_resident(
               RO.d_router_logits, m_o.exp_bias, rb, E, K_top,
               bias_in_logits, weights_norm, routed_scale,
@@ -1168,8 +1149,7 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
               m_o.is_ragged ? RO.d_exp_ff_active : nullptr,
               m_o.is_ragged ? RO.d_exp_cell_nb : nullptr);
           if (prof_on && r == s1_beg()) prof_end(prof.moe_route);
-          kern::launch_m5_linear(&RO.cublas, m_o.routed_down.type, m_o.routed_down.ptr, x_sc_sub, RO.d_z_in,
-                                 rb, D_lat, D, D, D_lat, false, cfg.exact_mode, det_reduce, RO.d_q8_x, RO.stream);
+          launch_linear(RO, m_o.routed_down, x_sc_sub, RO.d_z_in, rb, D, D_lat, false, det_reduce);
           if (aux_pf_f16) {
             kern::launch_m5_moe_vtq_rot_f16(RO.d_z_in, RO.d_z_rot_f16, rb, D_lat, false, 0.0f, RO.stream);
           } else if (cfg.exact_mode) {
@@ -1267,12 +1247,9 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
             VX_CK(cudaSetDevice(Rk.dev));
             const MoeLayerWeights& m = Rk.layers[static_cast<size_t>(layer_idx)].moe;
             if (prof_on && r == s1_beg()) prof_begin();
-            kern::launch_m5_linear(&Rk.cublas, m.sh_up.type, m.sh_up.ptr, Rk.d_x_ffn, Rk.d_ff_h,
-                                   R, Rk.SF_l, D, D, Rk.SF_l, false, cfg.exact_mode, det_reduce, Rk.d_q8_x, Rk.stream);
+            launch_linear(Rk, m.sh_up, Rk.d_x_ffn, Rk.d_ff_h, R, D, Rk.SF_l, false, det_reduce);
             kern::launch_m5_clamped_relu2_inplace(Rk.d_ff_h, static_cast<int64_t>(R) * Rk.SF_l, clamp_c, Rk.stream);
-            kern::launch_m5_linear(&Rk.cublas, m.sh_down.type, m.sh_down.ptr, Rk.d_ff_h,
-                                   Rk.d_ar_buf + static_cast<size_t>(R) * D_lat,
-                                   R, D, Rk.SF_l, Rk.SF_l, D, false, cfg.exact_mode, det_reduce, Rk.d_q8_x, Rk.stream);
+            launch_linear(Rk, m.sh_down, Rk.d_ff_h, Rk.d_ar_buf + static_cast<size_t>(R) * D_lat, R, Rk.SF_l, D, false, det_reduce);
             if (prof_on && r == s1_beg()) prof_end(prof.moe_shared);
           }
         }
@@ -1317,8 +1294,7 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
       if (prof_on && r == s1_beg()) prof_begin();
       const MoeLayerWeights& m = is_mtp ? Rk.mtp.moe : Rk.layers[static_cast<size_t>(layer_idx)].moe;
       kern::launch_m5_rmsnorm(Rk.d_ar_buf, m.routed_norm, rms_eps, Rk.d_z_norm, R, D_lat, Rk.stream);
-      kern::launch_m5_linear(&Rk.cublas, m.routed_up.type, m.routed_up.ptr, Rk.d_z_norm, Rk.d_u_routed,
-                             R, D, D_lat, D_lat, D, false, cfg.exact_mode, det_reduce, Rk.d_q8_x, Rk.stream);
+      launch_linear(Rk, m.routed_up, Rk.d_z_norm, Rk.d_u_routed, R, D_lat, D, false, det_reduce);
       if (prof_on && r == s1_beg()) prof_end(prof.moe_vtq);
     }
     return;
@@ -1392,14 +1368,12 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
     const MoeLayerWeights& m0 = is_mtp ? RL.mtp.moe : RL.layers[static_cast<size_t>(layer_idx)].moe;
     const float* x_routed0 = m0.shortcut_moe ? RL.d_x_sc : RL.d_x_ffn;
     if (prof_on && r_beg == s1_beg()) prof_begin();
-    kern::launch_m5_linear(&RL.cublas, m0.gate_inp.type, m0.gate_inp.ptr, x_routed0, RL.d_router_logits,
-                           R, E, D, D, E, false, cfg.exact_mode, det_reduce, nullptr, RL.stream);
+    launch_linear(RL, m0.gate_inp, x_routed0, RL.d_router_logits, R, D, E, false, det_reduce, false);
     kern::launch_m5_router_topk(RL.d_router_logits, m0.exp_bias, R, E, K_top,
                                 bias_in_logits, weights_norm, routed_scale,
                                 RL.d_top_ids, RL.d_top_w, RL.stream);
     if (need_cpu_z_in) {
-      kern::launch_m5_linear(&RL.cublas, m0.routed_down.type, m0.routed_down.ptr, x_routed0, RL.d_z_in,
-                             R, D_lat, D, D, D_lat, false, cfg.exact_mode, det_reduce, RL.d_q8_x, RL.stream);
+      launch_linear(RL, m0.routed_down, x_routed0, RL.d_z_in, R, D, D_lat, false, det_reduce);
     }
     if (prof_on && r_beg == s1_beg()) prof_end(prof.moe_route);
     VX_CK(cudaEventRecord(RL.router_ready, RL.stream));
@@ -1425,16 +1399,13 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
 
     if (prof_on && r == s1_beg()) prof_begin();
     VX_CK(cudaMemsetAsync(Rk.d_ar_buf, 0, z_out_bytes, Rk.stream));
-    kern::launch_m5_linear(&Rk.cublas, m.sh_up.type, m.sh_up.ptr, Rk.d_x_ffn, Rk.d_ff_h,
-                           R, Rk.SF_l, D, D, Rk.SF_l, false, cfg.exact_mode, det_reduce, Rk.d_q8_x, Rk.stream);
+    launch_linear(Rk, m.sh_up, Rk.d_x_ffn, Rk.d_ff_h, R, D, Rk.SF_l, false, det_reduce);
     kern::launch_m5_clamped_relu2_inplace(Rk.d_ff_h, static_cast<int64_t>(R) * Rk.SF_l, clamp_c, Rk.stream);
-    kern::launch_m5_linear(&Rk.cublas, m.sh_down.type, m.sh_down.ptr, Rk.d_ff_h, Rk.d_ar_buf + static_cast<size_t>(R) * D_lat,
-                           R, D, Rk.SF_l, Rk.SF_l, D, false, cfg.exact_mode, det_reduce, Rk.d_q8_x, Rk.stream);
+    launch_linear(Rk, m.sh_down, Rk.d_ff_h, Rk.d_ar_buf + static_cast<size_t>(R) * D_lat, R, Rk.SF_l, D, false, det_reduce);
     if (prof_on && r == s1_beg()) prof_end(prof.moe_shared);
 
     if (r > r_beg || (!need_cpu_z_in && !use_la)) {
-      kern::launch_m5_linear(&Rk.cublas, m.routed_down.type, m.routed_down.ptr, x_routed_r, Rk.d_z_in,
-                             R, D_lat, D, D, D_lat, false, cfg.exact_mode, det_reduce, Rk.d_q8_x, Rk.stream);
+      launch_linear(Rk, m.routed_down, x_routed_r, Rk.d_z_in, R, D, D_lat, false, det_reduce);
     } else if (la_used_route_stream) {
       // Ensure RL.route_stream finished writing RL.d_z_in before RL.stream quantizes it!
       VX_CK(cudaStreamWaitEvent(Rk.stream, Rk.router_ready, 0));
@@ -2231,8 +2202,7 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
     VX_CK(cudaSetDevice(Rk.dev));
     const MoeLayerWeights& m = is_mtp ? Rk.mtp.moe : Rk.layers[static_cast<size_t>(layer_idx)].moe;
     kern::launch_m5_rmsnorm(Rk.d_ar_buf, m.routed_norm, rms_eps, Rk.d_z_norm, R, D_lat, Rk.stream);
-    kern::launch_m5_linear(&Rk.cublas, m.routed_up.type, m.routed_up.ptr, Rk.d_z_norm, Rk.d_u_routed,
-                           R, D, D_lat, D_lat, D, false, cfg.exact_mode, det_reduce, Rk.d_q8_x, Rk.stream);
+    launch_linear(Rk, m.routed_up, Rk.d_z_norm, Rk.d_u_routed, R, D_lat, D, false, det_reduce);
   }
   if (prof_s3_on) s3_prof.ar_ms += ms_since(s3_ta0);
 
