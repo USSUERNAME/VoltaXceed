@@ -7120,16 +7120,65 @@ int main(int argc, char** argv) {
       // 5) 4x16GB NVLink 2.0 full mesh -> recommends TP-EP-4
       {
         auto pin34 = pin_base;
-        pin34.routed_expert = 50'000'000'000ull;
+        pin34.dense = 4670000000ULL;
+        pin34.routed_expert = 50380000000ULL;
+        pin34.tp_dense_sharded = 4470000000ULL;
+        pin34.tp_state_sharded = 110000000ULL;
+        pin34.tp = {16, 48, 32, 4, 128, 128, 4, 248320};
+        pin34.ctx = 4096;
+        pin34.mtp_bytes = 1930000000ULL;
+
+        std::vector<vx::plan::TopologyCard> cs;
+        for (int i = 0; i < 4; ++i) {
+          auto c = mk_card(i, 16, 3, 16, 3, 16, 0, true);
+          c.vram_bytes = 15800000000ULL;
+          cs.push_back(c);
+        }
+
+        auto advice = vx::plan::evaluate_topology_advice(pin34, cs, false, true, true, false);
+        check(advice.recommended_parallel == "tp_ep", "tp_ep recommended");
+        check(advice.tp_ep_vram_fits, "tp_ep vram fits");
+
+        for (int count : {3, 5, 6, 7}) {
+          std::vector<vx::plan::TopologyCard> pci;
+          for (int i = 0; i < count; ++i) {
+            pci.push_back(mk_card(i, 33, 3, 16, 3, 16, 0));
+          }
+          const auto a = vx::plan::evaluate_topology_advice(pin34, pci, false, false, false, false);
+          check(a.tp_ep_vram_fits && a.recommended_parallel == "pp", "non-power-of-two PCIe ranks prefer PP");
+        }
+
+        pin34.tp.q_heads = 31;
+        auto bad = vx::plan::evaluate_topology_advice(pin34, cs, false, true, true, false);
+        check(!bad.tp_ep_vram_fits, "q_heads=31 must fail fit");
+
+        pin34 = {};
+        pin34.dense = 1000;
+        pin34.routed_expert = 4000;
+        pin34.kv_page = 64;
+        pin34.kv_bytes_per_token = 10;
+        pin34.requests = 2;
+        pin34.state_bytes = 100;
+        pin34.ctx = 65;
+        pin34.per_card_fixed = 0;
         pin34.mtp_bytes = 0;
-        const std::vector<vx::plan::TopologyCard> cs = {
-            mk_card(0, 20, 3, 16, 3, 16, 0, true), mk_card(1, 20, 3, 16, 3, 16, 0, true),
-            mk_card(2, 20, 3, 16, 3, 16, 0, true), mk_card(3, 20, 3, 16, 3, 16, 0, true)};
-        const auto adv = vx::plan::evaluate_topology_advice(pin34, cs, false, /*full_nv=*/true, true, false);
-        check(adv.link_class == vx::plan::LinkClass::NvLinkMesh && adv.recommended_parallel == "tp_ep" &&
-                  adv.recommended_flags == "--parallel tp_ep",
-              "PASS topology: 4x NVLink mesh recommends --parallel tp_ep");
+        pin34.workspace_bytes = 0;
+
+        cs.clear();
+        for (int i = 0; i < 4; ++i) {
+          auto c = mk_card(i, 16, 3, 16, 3, 16, 0, true);
+          c.vram_bytes = 4760;
+          cs.push_back(c);
+        }
+
+        auto fit = vx::plan::evaluate_topology_advice(pin34, cs, false, true, true, false);
+        check(fit.tp_ep_vram_fits, "4760 per card must fit");
+
+        cs.back().vram_bytes = 4759;
+        auto nofit = vx::plan::evaluate_topology_advice(pin34, cs, false, true, true, false);
+        check(!nofit.tp_ep_vram_fits, "4759 last card must fail");
       }
+
       // 6) 5x Hybrid NVLink + PCIe + ACS warning -> recommends hybrid (--parallel auto) and surfaces ACS warning
       {
         const std::vector<vx::plan::TopologyCard> cs = {

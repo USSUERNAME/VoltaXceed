@@ -1,3 +1,4 @@
+#include "plan/tp_shape.h"
 #include "plan/ledger.h"
 
 #include "core/ggml_types.h"
@@ -242,6 +243,24 @@ Inputs inputs_from_model(const model::ModelBinding& mb, int kv_k_bytes, int kv_v
   in.kv_bytes_per_token = sb.kv_per_token;
   in.kv_page = kc.kv_page;
   in.state_bytes = sb.gdn_per_request + sb.conv_per_request + sb.ple_per_request + sb.ring_per_request;
+  in.tp.k_heads = mb.hp.ssm_group;
+  in.tp.v_heads = mb.hp.ssm_dt_rank;
+  in.tp.q_heads = mb.hp.n_head;
+  in.tp.kv_heads = mb.hp.n_head_kv;
+  in.tp.hc_count = mb.hp.hc_count;
+  in.tp.vocab = mb.hp.n_vocab;
+  in.tp.vd = (mb.hp.ssm_dt_rank > 0) ? (mb.hp.ssm_inner / mb.hp.ssm_dt_rank) : 0;
+  in.tp.hd = hp.key_length;
+  const char* env_shc_in = std::getenv("VX_TP_SHARD_HC");
+  const bool shc_in = env_shc_in && *env_shc_in && std::atoi(env_shc_in) != 0;
+  in.tp_state_sharded = sb.gdn_per_request + sb.conv_per_request;
+  for (const auto& t : mb.tensors) {
+      if (t.info && t.category == model::Category::Dense &&
+          (t.layer < 0 || tp_shardable_dense(t.info->name, shc_in))) {
+          in.tp_dense_sharded += t.info->nbytes;
+      }
+  }
+
   in.hit_curve = default_hit_curve();
   in.hit_curve_label = "replay routing traces, short context [exploratory]";
   return in;
@@ -899,17 +918,36 @@ TopologyAdvice evaluate_topology_advice(const Inputs& in, const std::vector<Topo
     adv.link_class = LinkClass::SameNodePcie;
   }
 
-  // Estimate whether TP-EP / EP full per-rank VRAM residency fits:
-  // each rank replicates dense weights + per_card_fixed + KV/state + 1/N of routed experts (+ MTP on last rank).
-  const uint64_t kv_total =
-      static_cast<uint64_t>(std::max(0, in.ctx)) * static_cast<uint64_t>(std::max(1, in.requests)) *
-      in.kv_bytes_per_token;
-  const uint64_t expert_slice = (in.routed_expert + static_cast<uint64_t>(n) - 1ull) / static_cast<uint64_t>(n);
-  const uint64_t base_rank_need = in.per_card_fixed + in.dense + kv_total + in.state_bytes + in.workspace_bytes + expert_slice;
-  uint64_t min_vram = cards[0].vram_bytes;
-  for (const auto& c : cards) min_vram = std::min(min_vram, c.vram_bytes);
-  const uint64_t last_rank_need = base_rank_need + in.mtp_bytes;
-  const bool fits_tp_ep = (min_vram >= base_rank_need) && (cards.back().vram_bytes >= last_rank_need);
+  // Use the split planner eligibility checks and count only shardable tensors.
+  auto ceil_div = [](uint64_t bytes, int ranks) -> uint64_t {
+      return (bytes + static_cast<uint64_t>(ranks) - 1) / static_cast<uint64_t>(ranks);
+  };
+  const bool power_two = (n & (n - 1)) == 0;
+  const char* env_shc = std::getenv("VX_TP_SHARD_HC");
+  const bool shc = env_shc && *env_shc && std::atoi(env_shc) != 0;
+  const bool tp = power_two && tp_dense_supported(in.tp, n, shc, true);
+  const uint64_t dense_sharded = std::min(in.tp_dense_sharded, in.dense);
+  const uint64_t dense = in.dense - dense_sharded +
+      (tp ? ceil_div(dense_sharded, n) : dense_sharded);
+  const uint64_t state_sharded = std::min(in.tp_state_sharded, in.state_bytes);
+  const uint64_t state = (in.state_bytes - state_sharded +
+      (tp ? ceil_div(state_sharded, n) : state_sharded)) *
+      static_cast<uint64_t>(std::max(1, in.requests));
+  const uint64_t kv = kv_size(in, in.ctx) /
+      static_cast<uint64_t>(tp ? std::min(n, in.tp.kv_heads) : 1);
+  const uint64_t experts = ceil_div(in.routed_expert, n);
+  uint64_t base_rank_need = dense + state + kv + experts +
+      in.per_card_fixed + in.workspace_bytes;
+  const char* env_tpm = std::getenv("VX_TP_MTP");
+  const bool tp_mtp_on = tp && (!env_tpm || !*env_tpm || std::atoi(env_tpm) != 0);
+  if (tp_mtp_on && in.mtp_bytes > 0)
+      base_rank_need += ceil_div(in.mtp_bytes, n) + 120000000ULL;
+  const uint64_t last_rank_need = base_rank_need + (tp_mtp_on ? 0 : in.mtp_bytes);
+  uint64_t min_vram = std::numeric_limits<uint64_t>::max();
+  for (const auto& c : cards)
+      min_vram = std::min(min_vram, c.vram_bytes);
+  const bool fits_tp_ep = (min_vram >= base_rank_need) &&
+                          (cards.back().vram_bytes >= last_rank_need);
   adv.tp_ep_vram_fits = fits_tp_ep;
 
   const bool narrow_pcie = (min_width > 0 && min_width <= 4);
@@ -945,15 +983,14 @@ TopologyAdvice evaluate_topology_advice(const Inputs& in, const std::vector<Topo
     adv.summary += "]";
   }
 
-  // Build stage list string (prefer majority NUMA node first for HostL3Reducer locality).
   int maj_node = -1, maj_cnt = 0;
   for (const auto& kv : node_counts) {
     if (kv.second > maj_cnt) { maj_cnt = kv.second; maj_node = kv.first; }
   }
   if (adv.link_class == LinkClass::CrossSocketSysPcie && node_counts.size() >= 2 &&
-      cards[0].numa_node >= 0 && cards[0].numa_node != maj_node) {
+      maj_cnt * 2 > n && cards[0].numa_node >= 0 && cards[0].numa_node != maj_node) {
     adv.warnings.push_back(std::format(
-        "Stage 0 (GPU {}) sits on minority NUMA {}; place majority NUMA {} GPUs first in --stages to reduce QPI/UPI traffic",
+        "Stage 0 (GPU {}) sits on minority NUMA {}; TP-EP automatically places the host mailbox and HostL3Reducer on majority NUMA {}",
         cards[0].index, cards[0].numa_node, maj_node));
   }
 
@@ -967,14 +1004,14 @@ TopologyAdvice evaluate_topology_advice(const Inputs& in, const std::vector<Topo
       adv.recommended_parallel = "pp";
       adv.recommended_flags = "--parallel pp";
       adv.rationale = std::format(
-          "TP-EP per-rank VRAM need (~{:.1f} GB incl. replicated dense) exceeds min card VRAM ({:.1f} GB); use PP",
+          "TP-EP per-rank VRAM need (~{:.1f} GB estimated) exceeds min card VRAM ({:.1f} GB); use PP",
           gb(last_rank_need), gb(min_vram));
       adv.warnings.push_back(adv.rationale);
     }
   } else if (adv.link_class == LinkClass::HybridNvLinkPcie) {
     adv.recommended_parallel = "hybrid";
     adv.recommended_flags = "--parallel auto";
-    adv.rationale = "Mixed NVLink + PCIe topology; --parallel auto selects Hybrid PP + NVLink TP-EP";
+    adv.rationale = "Mixed NVLink + PCIe topology; --parallel auto selects Hybrid NVLink + PCIe topology";
   } else if (adv.link_class == LinkClass::CrossSocketSysPcie) {
     adv.recommended_parallel = "pp";
     adv.recommended_flags = "--parallel pp --stage-link host";
@@ -1002,10 +1039,10 @@ TopologyAdvice evaluate_topology_advice(const Inputs& in, const std::vector<Topo
           "Per-rank TP-EP VRAM need (~{:.1f} GB) exceeds min card VRAM ({:.1f} GB); use PP-{}",
           gb(last_rank_need), gb(min_vram), n);
       adv.warnings.push_back(adv.rationale);
-    } else if (n == 3) {
+    } else if (!power_two || (!tp && in.tp.q_heads > 0)) {
       adv.recommended_parallel = "pp";
       adv.recommended_flags = "--parallel pp --stage-link host";
-      adv.rationale = "Odd-rank 3x Pure-PCIe runs pure EP-3 (replicated attention); PP-3 typically wins on decode & long prefill";
+      adv.rationale = std::format("Pure-PCIe EP-{} replicates attention. Prefer PP-{} for decode and long prefill", n, n);
     } else {
       adv.recommended_parallel = "tp_ep";
       adv.recommended_flags = "--parallel tp_ep --stage-link host";

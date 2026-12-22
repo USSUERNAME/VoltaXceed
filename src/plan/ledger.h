@@ -47,6 +47,20 @@ struct Inputs {
   std::vector<std::pair<double, double>> hit_curve;
   std::string hit_curve_label;
   uint64_t workspace_bytes = 0;  // selected subset's additional device workspace, excluded from fixed/state/MTP above
+  struct TpShape {
+    int k_heads = 0;
+    int v_heads = 0;
+    int q_heads = 0;
+    int kv_heads = 0;
+    int vd = 0;
+    int hd = 0;
+    int hc_count = 0;
+    int vocab = 0;
+  };
+
+  TpShape tp{};
+  uint64_t tp_dense_sharded = 0;
+  uint64_t tp_state_sharded = 0;
 };
 
 struct Result {

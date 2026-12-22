@@ -574,16 +574,24 @@ int cmd_plan(const Args& a) {
       }
     }
     if (!a.has("cards")) {
-      for (const auto& g : r.gpus)
-        if (g.error.empty() && dev_selected(g.index)) {
-          const bool ctx_created = std::any_of(r.links.begin(), r.links.end(),
-                                               [&](const auto& l) { return l.gpu == g.index; });
-          const uint64_t eff_vram =
-              plan::effective_card_vram_budget(g.vram_total, g.vram_free, g.driver_model, g.index,
-                                               nullptr, ctx_created);
-          in.cards.push_back({eff_vram, "GPU " + std::to_string(g.index) + " " + g.name, g.integrated});
-          probed_card_devs.push_back(g.index);
-        }
+      if (sel_devs.empty()) {
+        for (const auto& g : r.gpus)
+          if (g.error.empty()) sel_devs.push_back(g.index);
+      }
+      for (const auto id : sel_devs) {
+        const auto it = std::find_if(r.gpus.begin(), r.gpus.end(),
+                                     [&](const auto& g) { return g.index == id && g.error.empty(); });
+        if (it == r.gpus.end())
+          fail("GPU {} unavailable", id);
+        const auto& g = *it;
+        const bool ctx_created = std::any_of(r.links.begin(), r.links.end(),
+                                             [&](const auto& l) { return l.gpu == g.index; });
+        const uint64_t eff_vram =
+            plan::effective_card_vram_budget(g.vram_total, g.vram_free, g.driver_model, g.index,
+                                             nullptr, ctx_created);
+        in.cards.push_back({eff_vram, "GPU " + std::to_string(g.index) + " " + g.name, g.integrated});
+        probed_card_devs.push_back(g.index);
+      }
       in.per_card_fixed = 1100000000ull;  // vram_free already excludes the context; keep workspace [assumption]
       const auto rp = platform::ram_probe();
       in.ram_total = rp.cg_limit > 0 ? std::min(r.mem.total, rp.cg_limit) : r.mem.total;
@@ -646,12 +654,17 @@ int cmd_plan(const Args& a) {
     std::vector<plan::TopologyCard> tcards;
     std::vector<int> devs;
     std::vector<double> solo_h2d;
-    for (const auto& g : probed_res->gpus) {
-      if (std::find(probed_card_devs.begin(), probed_card_devs.end(), g.index) == probed_card_devs.end()) continue;
+    for (size_t k = 0; k < probed_card_devs.size(); ++k) {
+      const auto it = std::find_if(probed_res->gpus.begin(), probed_res->gpus.end(),
+        [&](const auto& g) { return g.index == probed_card_devs[k] && g.error.empty(); });
+      if (it == probed_res->gpus.end()) {
+        fail("GPU {} unavailable", probed_card_devs[k]);
+      }
+      const auto& g = *it;
       plan::TopologyCard tc;
       tc.index = g.index;
       tc.name = g.name;
-      tc.vram_bytes = in.cards[tcards.size()].vram;
+      tc.vram_bytes = in.cards.at(k).vram;
       tc.pcie_gen = g.pcie_gen;
       tc.pcie_width = g.pcie_width;
       tc.pcie_gen_max = g.pcie_gen_max;
